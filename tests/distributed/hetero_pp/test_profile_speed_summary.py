@@ -371,8 +371,9 @@ def test_timing_table_rejects_missing_or_invalid_device_intervals(tmp_path, defe
 
 @pytest.mark.parametrize("collect_exit", [0, 42])
 @pytest.mark.parametrize("pp_size, nnodes", [(4, 2), (2, 1), (2, 2)])
+@pytest.mark.parametrize("ttft", [False, True])
 def test_profile_automatically_summarizes_only_after_success(
-    tmp_path, collect_exit, pp_size, nnodes
+    tmp_path, collect_exit, pp_size, nnodes, ttft
 ):
     fixture = tmp_path / "fixture"
     write_trace(fixture, pp_size=pp_size)
@@ -412,6 +413,7 @@ def test_profile_automatically_summarizes_only_after_success(
             "FIXTURE": str(fixture),
             "PROFILE_GPU_MEMORY_UTILIZATION": "0.7",
             "PROFILE_MAX_NUM_SEQS": "8",
+            "PROFILE_TTFT_CONCURRENCY": "48" if ttft else "",
         },
         capture_output=True,
         text=True,
@@ -419,6 +421,9 @@ def test_profile_automatically_summarizes_only_after_success(
     )
     assert result.returncode == collect_exit, result.stderr
     captured = calls.read_text().splitlines()
+    if ttft:
+        assert captured.pop(0) == "-c from scipy.optimize import milp"
+        assert "--calibration-width 4" in captured[0]
     assert "--comm-timing ack" in captured[0]
     assert "--gpu-memory-utilization 0.7" in captured[0]
     assert "--max-num-seqs 8" in captured[0]
@@ -434,8 +439,13 @@ def test_profile_automatically_summarizes_only_after_success(
         assert len(captured) == 1 and not summaries
     else:
         assert len(captured) == 2 and len(summaries) == 1
-        assert "--skip-run" in captured[1]
-        assert "--objective latency --workload prefill" in captured[1]
+        if ttft:
+            assert "vllm.distributed.pp_ttft_partition" in captured[1]
+            assert "--requests 150 --concurrency 48 --batch-pattern auto" in captured[1]
+            assert captured[1].endswith("/ttft_plan.json")
+        else:
+            assert "--skip-run" in captured[1]
+            assert "--objective latency --workload prefill" in captured[1]
+            assert f"--pipeline-parallel-size {pp_size}" in captured[1]
         assert "stage0->1" in result.stdout
         assert ("stage1->2" in result.stdout) == (pp_size == 4)
-        assert f"--pipeline-parallel-size {pp_size}" in captured[1]

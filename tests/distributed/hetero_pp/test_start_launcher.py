@@ -37,6 +37,16 @@ def test_profile_host_sync_reaches_the_real_profile_subprocess(model):
     assert plan["serve_command"] is None
 
 
+def test_ttft_profile_enables_gloo_collection_without_second_flag(model):
+    result = invoke(
+        model, "--profile-ttft", "48", "--profile-compute-timing", "host-sync"
+    )
+    assert result.returncode == 0, result.stderr
+    launch = json.loads(result.stdout)
+    assert launch["serve_command"] is None
+    assert launch["profile_environment"]["PROFILE_TTFT_CONCURRENCY"] == "48"
+
+
 @pytest.mark.parametrize("profile", [(), ("--profile",)])
 def test_core_fractions_bind_to_the_same_stage_plan_for_serving_and_profile(
     model, profile

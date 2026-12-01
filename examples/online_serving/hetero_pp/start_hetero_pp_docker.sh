@@ -50,6 +50,7 @@ usage() {
   --npu-core-fractions A,B,C,D
                        按 PP stage 0–3 指定核心比例，例如 1,1,1/2,1/4
   --profile           Gloo 或 HCCL：head 采集/打印统计/生成 DP，不启动 API
+  --profile-ttft C    采集后按客户端并发 C 推荐平均 TTFT 最小的分层（150 条模拟请求）
   --verify-overlap    仅 Gloo 在线：head 自动验证 Stage 0/1 NPU 批次重叠
   --async-scheduling / --no-async-scheduling
   --enable-chunked-prefill / --no-enable-chunked-prefill
@@ -87,6 +88,9 @@ while (($#)); do
     --dry-run) dry_run=true; shift ;;
     --shell) debug_shell=true; shift ;;
     --profile) profile=true; shift ;;
+    --profile-ttft)
+      [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die '--profile-ttft 需要正整数并发数'
+      profile=true; forward+=("--profile-ttft" "$2"); shift 2 ;;
     --verify-overlap) verify_overlap=true; shift ;;
     --async-scheduling|--no-async-scheduling|--enable-chunked-prefill|--no-enable-chunked-prefill|--model-runner-v1)
       forward+=("$1"); shift ;;

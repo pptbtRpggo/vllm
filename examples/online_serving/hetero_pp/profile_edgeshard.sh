@@ -353,6 +353,19 @@ esac
 
 export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
 export VLLM_USE_V2_MODEL_RUNNER=0
+calibration=()
+if [[ -n "${PROFILE_TTFT_CONCURRENCY:-}" ]]; then
+  [[ "$PROFILE_TTFT_CONCURRENCY" =~ ^[1-9][0-9]*$ ]] || { echo '目标并发须为正整数' >&2; exit 2; }
+  "$PY" -c 'from scipy.optimize import milp' || { echo '平均 TTFT 规划需要 head Python 含 SciPy >= 1.9' >&2; exit 2; }
+  slots=${PROFILE_MAX_NUM_SEQS:-4}
+  tokens=${PROFILE_MAX_NUM_BATCHED_TOKENS:-256}
+  width=$((tokens / 64))
+  if ((slots < width)); then width=$slots; fi
+  if ((PROFILE_TTFT_CONCURRENCY < width)); then width=$PROFILE_TTFT_CONCURRENCY; fi
+  ((width >= 1)) || { echo '平均 TTFT 采集需要 token budget 至少为 64' >&2; exit 2; }
+  calibration=(--calibration-width "$width")
+  echo "平均 TTFT 规划：客户端并发 ${PROFILE_TTFT_CONCURRENCY}，采集每轮最多 ${width} 条，每条输入 64 token。"
+fi
 # 由 pp-profile 分配本轮 session 和 trace 配置，避免继承旧采集环境。
 unset VLLM_PP_STAGE_TRACE VLLM_PP_TRACE_SESSION VLLM_PP_COMPUTE_MODEL VLLM_PP_COMPUTE_TIMING
 
@@ -369,7 +382,7 @@ echo '1/3 采集 prefill 至首 token 的成本（每请求输出 1 token；请�
   --compute-model layer-measured --comm-timing ack \
   --compute-timing "$PROFILE_COMPUTE_TIMING" \
   --input-len 64 --output-len 1 --num-prompts 4 \
-  --num-iters-warmup 8 --num-iters 16 --seed 7 \
+  --num-iters-warmup 8 --num-iters 16 --seed 7 ${calibration[@]+"${calibration[@]}"} \
   --dtype float16 --enforce-eager --no-async-scheduling \
   --max-model-len "${PROFILE_MAX_MODEL_LEN:-512}" \
   --max-num-batched-tokens "${PROFILE_MAX_NUM_BATCHED_TOKENS:-256}" \
@@ -382,6 +395,17 @@ echo '1/3 采集 prefill 至首 token 的成本（每请求输出 1 token；请�
 echo '2/3 打印 prefill 的 stage 计算、链路交接耗时及有效速率表（不占 NPU）'
 profile_statistics "$TRACE" 2>&1 | tee -a "$TRACE.log"
 
+if [[ -n "${PROFILE_TTFT_CONCURRENCY:-}" ]]; then
+  echo '3/3 用采集到的批大小组成 150 条请求，最小化预测平均 TTFT'
+  "$PY" -m vllm.distributed.pp_ttft_partition "$TRACE" \
+    --hetero-plan "$PLAN" \
+    --requests 150 --concurrency "$PROFILE_TTFT_CONCURRENCY" --batch-pattern auto \
+    --output "$TRACE/ttft_plan.json" 2>&1 | tee -a "$TRACE.log"
+  echo "平均 TTFT 分层结果：$TRACE/ttft_plan.json"
+  echo "回测两种分层时都沿用以下采集参数："
+  echo "--max-model-len ${PROFILE_MAX_MODEL_LEN:-512} --max-num-batched-tokens ${PROFILE_MAX_NUM_BATCHED_TOKENS:-256} --max-num-seqs ${PROFILE_MAX_NUM_SEQS:-4} --gpu-memory-utilization ${PROFILE_GPU_MEMORY_UTILIZATION:-0.5} --block-size ${PROFILE_BLOCK_SIZE:-128} --num-gpu-blocks-override ${PROFILE_NUM_GPU_BLOCKS:-64}"
+  exit 0
+fi
 echo '3/3 仅以 prefill latency 做离线 DP 推荐（不占 NPU）'
 "$PY" -m vllm.entrypoints.cli.main pp-profile \
   --hetero-plan "$PLAN" --trace-dir "$TRACE" --pp-transport "$PROFILE_TRANSPORT" \

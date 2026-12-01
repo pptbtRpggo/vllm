@@ -519,3 +519,50 @@ HTTP 是最后的服务复验，不能替代前面的 profiler 完整性和 prof
 因此，本轮这条四卡 910B 功能链路已有完整证据。v4 的中间候选仍单独保留，
 不能当最终方案；不同轮次的候选变化也不证明稳定最优。
 仍未验证 Qwen2、310P、跨物理主机网络或性能收益。
+
+## 固定组批下最小化平均 TTFT（离线）
+
+**从原启动脚本直接使用。** 在原先跑通的命令中，把 `--profile` 换成
+`--profile-ttft 48` 即可按客户端并发 48 规划。单机只运行一次，双机两端
+使用相同模式。保留原模型、设备、传输方式、限核和计算计时选项。
+head 的 Python 需要提供 `scipy.optimize.milp`（SciPy ≥ 1.9）。
+
+采集沿用 32 条预热、64 条正式输入，每条输入 64 token、输出一个 token。
+每轮提交的请求数受客户端并发、`--max-num-seqs` 和 token budget 约束。
+采集包含单请求以覆盖尾批。规划时用实测过的批大小拼出 150 条请求，优先取
+能拼满剩余请求的最大批。并发 48 表示客户端最多有 48 条请求同时在途；
+例如服务端 `--max-num-seqs 4` 时仍然最多按 4 条请求同时入场建模。
+这是固定组批假设，实际 GSM8K 的输入长度与组批可不同。
+
+head 打印推荐的 `--layers` 和复测容量参数，详细结果在本轮
+`profiles/edgeshard_*/ttft_plan.json` 的 `optimum.partition`。
+结束 profile 后，分别用均分层数与推荐层数启动普通服务。两轮使用相同设备顺序、
+算力额度、容量、模板和计时以外的执行配置。每次 API 就绪后，在能访问
+head 服务的 EvalScope 环境里运行同一条命令：
+
+```bash
+bash examples/online_serving/hetero_pp/benchmark_gsm8k.sh \
+  --parallel 48 --number 150 --warmup-num 0 --max-tokens 1
+```
+
+用成功/失败数确认两轮样本可比，再看客户端平均 TTFT；P90/P99 可另外比较。
+原来的 `--profile` 仍然生成 EdgeShard 的 latency DP 结果。
+
+已有逐层 prefill trace 时，可以固定 batch 顺序，比较不同切分下所有请求的平均首 token 延迟。入口使用 SciPy 的 HiGHS 混合整数求解器（SciPy ≥ 1.9），按原设备顺序分配连续层，并检查原有显存约束。以下命令在仓库根目录运行。
+
+```bash
+.venv/bin/python -m vllm.distributed.pp_ttft_partition "$TRACE_DIR" \
+  --requests 150 --concurrency 4 --batch-pattern 3x64,1x64 \
+  --output output/ttft_plan.json
+```
+
+`3x64,1x64` 表示三条 64-token 输入成一批，再单条成一批，循环至 150 条。最后一批按剩余请求数截短。每种形状（含尾批）都要有各 rank 配对的非预热、完整 prompt 样本。程序按形状估计各卡的固定开销、每层平均耗时及链路服务时间。`--compare 12,12,12,12` 可添加要对照的切法，默认会列出采集时的切法。
+
+模型假设每条请求生成一个 token，初始发出并发数条请求，收到完整响应即刻补发。每批等其成员全部到达后才能进入流水线。每张卡和每条有向链路分别按 FIFO 工作，链路允许与计算重叠。`--inflight` 指定最多有几批在途，默认等于 PP 数。JSON 保存各形状的校准样本数、各批各资源的完成时刻和逐请求 TTFT。推荐只针对给定组批和成本模型，实机效果需另行验证。
+
+以下自包含算例采用假设耗时，复现并发 48、固定七批 30/18/30/18/30/18/6 的比较：
+
+```bash
+.venv/bin/python -m examples.online_serving.hetero_pp.fixed_batch_ttft_example \
+  --output output/ttft_example_48.json
+```

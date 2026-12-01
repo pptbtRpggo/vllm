@@ -140,6 +140,9 @@ def argument_parser():
         help="采集并生成 EdgeShard DP 推荐，不启动 API",
     )
     parser.add_argument(
+        "--profile-ttft", type=int, metavar="C", help="按客户端并发 C 做平均 TTFT 分层"
+    )
+    parser.add_argument(
         "--verify-overlap",
         action="store_true",
         help="Gloo 在线验证；head 自动发请求并检查 Stage 0/1 NPU kernel 重叠",
@@ -187,6 +190,10 @@ def _valid_sha256(value: str) -> bool:
 
 
 def validate_options(args):
+    if args.profile_ttft is not None:
+        if args.profile_ttft < 1:
+            raise ValueError("--profile-ttft 需要正整数并发数")
+        args.profile = True
     args.transport = args.transport or ("hccl" if args.pp_size == 2 else "gloo")
     if args.pp_size == 2 and args.transport != "hccl":
         raise ValueError("PP2 使用原生 HCCL")
@@ -494,6 +501,8 @@ def profile_head_command(args, role):
             for name, default, key in _PROFILE_OPTIONS
         }
     )
+    if args.profile_ttft is not None:
+        environment["PROFILE_TTFT_CONCURRENCY"] = str(args.profile_ttft)
     return ["bash", str(Path(__file__).with_name("profile_edgeshard.sh"))], environment
 
 

@@ -72,7 +72,7 @@ def invoke(environment, *arguments):
         ("141.147.135.54", ("--head", "53", "--peer", "54"), ["6"], "1", "2"),
     ],
 )
-@pytest.mark.parametrize("profile", [(), ("--profile",)])
+@pytest.mark.parametrize("profile", [(), ("--profile",), ("--profile-ttft", "48")])
 def test_pp2_vnpu_docker_launches_the_correct_local_ranks(
     environment, local, topology, devices, rank, nnodes, profile
 ):
@@ -135,6 +135,9 @@ def test_pp2_vnpu_docker_launches_the_correct_local_ranks(
         assert command[-1].endswith("profile_edgeshard.sh")
         assert launch["profile_environment"]["PROFILE_NNODES"] == nnodes
         assert launch["profile_environment"]["PROFILE_PP_SIZE"] == "2"
+        assert launch["profile_environment"].get("PROFILE_TTFT_CONCURRENCY") == (
+            "48" if "--profile-ttft" in profile else None
+        )
     else:
         assert command[command.index("--pipeline-parallel-size") + 1] == "2"
         assert command[command.index("--nnodes") + 1] == nnodes

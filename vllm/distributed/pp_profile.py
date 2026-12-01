@@ -93,6 +93,7 @@ def build_profile_workload(
     vocab_size: int = 32000,
     num_iters: int = 1,
     num_iters_warmup: int = 0,
+    calibration_width: int | None = None,
 ):
     """Create deterministic, disjoint synthetic warmup and measured prompts."""
     for name, value in (
@@ -124,11 +125,28 @@ def build_profile_workload(
 
     measured = [fresh() for _ in range(num_iters)]
     warmup = [fresh() for _ in range(num_iters_warmup)]
+    if calibration_width is not None:
+        if calibration_width < 1:
+            raise ValueError("calibration_width must be positive")
+
+        def calibration_rounds(rounds):
+            prompts = [p for group in rounds for p in group]
+            if not prompts:
+                return []
+            # Measure a singleton separately so any remainder can be modeled.
+            body = prompts[:-1]
+            return [
+                body[start : start + calibration_width]
+                for start in range(0, len(body), calibration_width)
+            ] + [prompts[-1:]]
+
+        measured = calibration_rounds(measured)
+        warmup = calibration_rounds(warmup)
     return ProfileWorkload(
         measured[0],
         output_len,
-        num_iters,
-        num_iters_warmup,
+        len(measured),
+        len(warmup),
         warmup_prompts=warmup[0] if warmup else None,
         iteration_prompts=measured,
         warmup_iteration_prompts=warmup,
@@ -959,6 +977,7 @@ def profile_pp_partition(
     comm_timing=None,
     compute_timing=None,
     pp_transport=None,
+    calibration_width=None,
 ):
     """Collect/validate bound staged traces and optionally run fixed-order DP."""
     topology = _load_topology(hetero_plan)
@@ -1025,6 +1044,7 @@ def profile_pp_partition(
                 vocab_size=vocab_size,
                 num_iters=num_iters,
                 num_iters_warmup=num_iters_warmup,
+                calibration_width=calibration_width,
             )
             if transport == _NATIVE_TRANSPORT:
                 if args.max_num_seqs is None or args.max_num_batched_tokens is None:
@@ -1328,6 +1348,14 @@ def add_cli_args(parser):
     parser.add_argument("--num-prompts", type=int, default=16)
     parser.add_argument("--num-iters", type=int, default=3)
     parser.add_argument("--num-iters-warmup", type=int, default=1)
+    parser.add_argument(
+        "--calibration-width",
+        type=int,
+        help=(
+            "Regroup the same calibration prompts in rounds up to this width, "
+            "including a separate singleton for TTFT tail batches."
+        ),
+    )
     parser.add_argument("--vocab-size", type=int, default=32000)
     parser.add_argument(
         "--objective",
@@ -1383,6 +1411,7 @@ def run_from_cli_args(args):
         output_len=args.output_len,
         num_iters=args.num_iters,
         num_iters_warmup=args.num_iters_warmup,
+        calibration_width=getattr(args, "calibration_width", None),
         seed=getattr(args, "seed", 0) or 0,
         vocab_size=args.vocab_size,
         objective=args.objective,
