@@ -212,3 +212,20 @@ def test_bound_collector_trace_to_auto_ttft_recommendation(tmp_path):
     assert len(result["optimum"]["request_ttft_ms"]) == 150
     assert result["calibration"][0]["requests"] == 2
     assert result["optimum"]["mean_ttft_ms"] <= result["comparisons"][0]["mean_ttft_ms"]
+
+    from examples.online_serving.hetero_pp.replan_ttft import main as replan
+
+    reports = tmp_path / "offline"
+    replan([str(trace), str(reports), "12:150", "96:300", "48:600"])
+    for c, n in [(12, 150), (96, 300), (48, 600)]:
+        report = json.loads((reports / f"ttft_c{c}_n{n}.json").read_text())
+        assert (report["concurrency"], report["requests"]) == (c, n)
+        assert len(report["optimum"]["request_ttft_ms"]) == n
+        assert report["max_active_requests"] == result["max_active_requests"]
+        assert report["assumptions"]["live_validation"] is False
+    assert not list(trace.glob("ttft_c*.json"))
+    memory_path = trace / "pp_memory_profile.json"
+    memory_path.write_bytes(memory_path.read_bytes() + b" ")
+    with pytest.raises(ValueError, match="SHA256"):
+        replan([str(trace), str(reports), "24:300"])
+    assert not (reports / "ttft_c24_n300.json").exists()

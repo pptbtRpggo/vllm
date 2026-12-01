@@ -51,6 +51,10 @@ usage() {
                        按 PP stage 0–3 指定核心比例，例如 1,1,1/2,1/4
   --profile           Gloo 或 HCCL：head 采集/打印统计/生成 DP，不启动 API
   --profile-ttft C    采集后按客户端并发 C 推荐平均 TTFT 最小的分层（150 条模拟请求）
+  --replan-ttft DIR C:N [C:N ...]
+                       放在第一个参数，只在 head 上用已有 trace 离线重算。例如：
+    bash start_hetero_pp_docker.sh --replan-ttft /路径/edgeshard_本轮 12:150 96:300 48:600
+                       每组为 并发数:总请求数，可附 --image、--python、--log-dir 或 --dry-run
   --verify-overlap    仅 Gloo 在线：head 自动验证 Stage 0/1 NPU 批次重叠
   --async-scheduling / --no-async-scheduling
   --enable-chunked-prefill / --no-enable-chunked-prefill
@@ -81,6 +85,55 @@ usage() {
 EOF
 }
 die() { echo "错误：$*" >&2; exit 2; }
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+repo="$(cd -- "$script_dir/../../.." && pwd)"
+
+if [[ ${1:-} == --replan-ttft ]]; then
+  [[ -n ${2:-} && $2 != -* ]] || die '--replan-ttft 需要已有的 edgeshard_... 采样目录'
+  # The collection container may own this directory with mode 0700. Docker's
+  # bind mount and the offline reader check it under the original image user.
+  trace="$2"
+  [[ "$trace" == /* ]] || trace="$(pwd -P)/$trace"
+  shift 2
+  scenarios=()
+  interpreter=python
+  while (($#)); do
+    case "$1" in
+      --dry-run) dry_run=true ;;
+      --image|--python|--log-dir)
+        [[ -n ${2:-} && $2 != -* ]] || die "$1 缺少参数"
+        case "$1" in
+          --image) image="$2" ;; --python) interpreter="$2" ;; --log-dir) log_dir="$2" ;;
+        esac
+        shift ;;
+      *)
+        [[ $1 =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]] || die "需要 并发数:总请求数，例如 96:300，收到 $1"
+        scenarios+=("$1") ;;
+    esac
+    shift
+  done
+  [[ -n "${scenarios[*]-}" ]] || die '至少指定一组 并发数:总请求数，例如 96:300'
+  [[ "$log_dir" == /* ]] || log_dir="$(pwd -P)/$log_dir"
+  [[ "$repo$trace$log_dir" != *,* ]] || die 'Docker 挂载路径不能含逗号'
+  image="${image:-$image_910b}"
+  [[ "$image" != -* ]] || die '无效镜像名'
+  result="$log_dir/ttft_replan_preview"
+  if ! "$dry_run"; then
+    (umask 077; mkdir -p -- "$log_dir")
+    result="$(mktemp -d "$log_dir/ttft_replan_XXXXXX")"
+    echo "宿主机结果目录：$result"
+  fi
+  command=(docker run --rm --network none
+    -e HOME=/tmp -e TORCH_DEVICE_BACKEND_AUTOLOAD=0
+    --mount "type=bind,src=$repo,dst=/work/vllm,readonly" -w /work/vllm
+    --mount "type=bind,src=$trace,dst=$trace,readonly"
+    --mount "type=bind,src=$result,dst=/work/ttft_results"
+    --entrypoint "$interpreter" "$image" -m examples.online_serving.hetero_pp.replan_ttft
+    "$trace" /work/ttft_results "${scenarios[@]}")
+  if "$dry_run"; then printf '%q ' "${command[@]}"; echo; exit 0; fi
+  exec "${command[@]}"
+fi
+
 name="${CONTAINER_NAME:-}"
 while (($#)); do
   case "$1" in
@@ -211,8 +264,6 @@ if ! "$debug_shell"; then
   [[ -d "$model" ]] || die "模型目录不存在：$model"
   model="$(cd -- "$model" && pwd -P)"
 fi
-script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-repo="$(cd -- "$script_dir/../../.." && pwd)"
 [[ "$repo" != *,* && "$model" != *,* ]] || die "Docker bind mount 路径不能含逗号"
 
 command -v ip >/dev/null || die "需要 ip 命令识别本机 IPv4/路由；与 npu-smi 无关"

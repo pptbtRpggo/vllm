@@ -18,6 +18,56 @@ ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / "examples/online_serving/hetero_pp/start_hetero_pp_docker.sh"
 
 
+def test_offline_replan_needs_only_trace_and_scenarios(tmp_path):
+    logs = tmp_path / "new logs"
+    trace = tmp_path / "captured trace"
+    result = subprocess.run(
+        [
+            "bash",
+            str(SCRIPT),
+            "--replan-ttft",
+            str(trace),
+            "12:150",
+            "96:300",
+            "48:600",
+            "--log-dir",
+            str(logs),
+            "--image",
+            "existing:profile",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    command = shlex.split(result.stdout)
+    assert command[:3] == ["docker", "run", "--rm"]
+    assert command[command.index("--network") + 1] == "none"
+    assert command[command.index("--entrypoint") + 2] == "existing:profile"
+    assert "--device" not in command
+    assert f"type=bind,src={trace},dst={trace},readonly" in command
+    assert command[-6:] == [
+        "examples.online_serving.hetero_pp.replan_ttft",
+        str(trace),
+        "/work/ttft_results",
+        "12:150",
+        "96:300",
+        "48:600",
+    ]
+    assert not logs.exists()
+
+
+@pytest.mark.parametrize("cases", [[], ["0:300"], ["48:0"], ["48"], ["--profile"]])
+def test_offline_replan_rejects_invalid_cases_before_docker(tmp_path, cases):
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--replan-ttft", str(tmp_path), *cases],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2
+    assert "并发数:总请求数" in result.stderr
+
+
 @pytest.fixture
 def environment(tmp_path):
     ip = tmp_path / "ip"

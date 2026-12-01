@@ -552,6 +552,23 @@ bash examples/online_serving/hetero_pp/benchmark_gsm8k.sh \
 用成功/失败数确认两轮样本可比，再看客户端平均 TTFT；P90/P99 可另外比较。
 原来的 `--profile` 仍然生成 EdgeShard 的 latency DP 结果。
 
+**同一份采样可以在 head 宿主机上重算多组并发和请求数。** 在项目根目录运行：
+
+```bash
+bash examples/online_serving/hetero_pp/start_hetero_pp_docker.sh \
+  --replan-ttft /实际日志目录/profiles/edgeshard_本轮 12:150 96:300 48:600
+```
+
+`96:300` 表示客户端并发 96、共 300 条模拟请求。脚本启动一个 CPU 规划容器，
+只读加载已完成的 trace 和内存配置，核对 rank 文件与内存配置的 SHA256。
+无需启动 peer、Ray 或推理服务。使用自定义采集镜像时在命令末尾加
+`--image 镜像名`，其中的 Python 需要有 SciPy ≥ 1.9。
+终端逐组打印推荐层数、预测平均 TTFT 和实际用于规划的批大小。
+结果保存在打印出的宿主机目录 `$HOME/vllm_hetero_pp_logs/ttft_replan_*/`，
+每组一份 JSON。可用 `--log-dir 目录` 指定输出根目录。
+若采样中最大的批是 12 条，并发 96 的规划仍只使用已采到的批大小，
+要比较更大单批的效果，需要相应大小的采样。
+
 已有逐层 prefill trace 时，可以固定 batch 顺序，比较不同切分下所有请求的平均首 token 延迟。入口使用 SciPy 的 HiGHS 混合整数求解器（SciPy ≥ 1.9），按原设备顺序分配连续层，并检查原有显存约束。以下命令在仓库根目录运行。
 
 ```bash
