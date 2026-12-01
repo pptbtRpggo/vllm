@@ -211,13 +211,14 @@ bash examples/online_serving/hetero_pp/start_hetero_pp_docker.sh \
 `--trace-root` 现在可省略，默认结果保存在各自宿主机本轮日志目录的 `profiles/` 下；
 master 的目录汇总全部四个 rank。需要换目录时用 `--trace-root /本机已有可写目录`，
 两机可以是不同目录。终端和 `start/profile.log` 会打印实际结果路径。
-显存默认 0.8；采集默认 KV block size=128、固定 64 blocks，可显式覆盖。
+采集显存比例默认 0.8，KV block size 默认 128。固定块数至少为 64，同时满足
+`ceil(采集上下文 / block_size) × max_num_seqs`。可以显式指定块数。
 全流程上限默认 3600 秒，可用 `--profile-timeout` 修改。
 
 采集内部加载模型，不启动 HTTP API，也不自动发 EvalScope 请求。
 完成后停止自己的 worker 容器，查看 `recommended_hetero_plan.json` 的四个层数，
 以 `--layers L0,L1,L2,L3` 重新运行正常部署（去掉 `--profile`）。
-保持相同执行/KV 配置，例如 `--block-size 128 --num-gpu-blocks-override 64`，
+两种分层回测时保持同一组正式服务参数，
 先核对输出正确性，再用 [EvalScope](hetero_pp_evalscope_zh.md) 与原分区对照测性能。
 DP 推荐不代表已经实测更快。详情见 [profiling 指南](edgeshard_v023_zh.md)。
 
@@ -329,10 +330,9 @@ FP16、eager、PP4/TP1、V1 runner 和同步调度，开启 chunked prefill，�
 HCCL 普通服务可显式传 `--async-scheduling` 开启异步调度，或传
 `--no-enable-chunked-prefill` 关闭分块 prefill。
 
-`--profile` 是独立的小规模采集模式，省略容量参数时仍使用上下文 512、token
-budget 256、序列上限 4、显存比例 0.8，并保持 chunked prefill 开启、prefix
-caching 关闭。若要按采集配置验证推荐分层的性能，启动普通服务时应显式传入相同
-配置，不应把采用不同默认配置的新测量与原采集直接等同。
+`--profile` 和 `--profile-ttft` 按普通服务的在线配置解析 token budget 和序列上限。
+部署命令显式给定其中一项时，采集也传相同参数。两项均省略时直接复用在线默认值。
+采集仍默认上下文 512、显存比例 0.8，开启 chunked prefill，关闭前缀缓存。
 
 默认值位置：本项目的参数转发在 `examples/online_serving/hetero_pp/start_hetero_pp.py`
 和 `serve.sh`；vLLM 自身的默认值来源为 `vllm/config/model.py`（上下文推导）、

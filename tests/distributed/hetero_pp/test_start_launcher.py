@@ -98,7 +98,8 @@ def test_native_hccl_profile_uses_one_plan_and_two_mp_roles(model, ip):
         assert "--headless" in command and "--no-async-scheduling" in command
         assert command.count("--no-enable-prefix-caching") == 1
         assert command[command.index("--worker-cls") + 1].endswith("Native910BWorker")
-        assert command[command.index("--num-gpu-blocks-override") + 1] == "64"
+        assert "--native-profile-peer" in command
+        assert "--num-gpu-blocks-override" not in command
 
 
 def test_overlap_verification_selects_head_profiler_and_small_batches(model):
@@ -522,13 +523,31 @@ def test_service_forwards_explicit_capacity_and_batch_overrides(model):
         assert command[command.index(flag) + 1] == value
 
 
-def test_profile_keeps_its_bounded_capacity_and_batch_defaults(model):
-    result = invoke(model, "--profile")
-    assert result.returncode == 0, result.stderr
+@pytest.mark.parametrize("mode", [("--profile",), ("--profile-ttft", "48")])
+@pytest.mark.parametrize("transport", ["gloo", "hccl"])
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        (),
+        ("--max-num-seqs", "1"),
+        ("--max-num-batched-tokens", "512"),
+        ("--max-num-seqs", "8", "--max-num-batched-tokens", "1024"),
+    ],
+)
+def test_profile_resolves_the_same_arguments_as_serving(
+    model, mode, transport, overrides
+):
+    common = ("--transport", transport, *overrides)
+    live = invoke(model, *common)
+    result = invoke(model, *common, *mode)
+    assert live.returncode == result.returncode == 0, result.stderr
+    command = json.loads(live.stdout)["serve_command"]
     settings = json.loads(result.stdout)["profile_environment"]
+    assert (
+        json.loads(settings["PROFILE_SERVE_ARGV"])
+        == command[4 if transport == "hccl" else 3 :]
+    )
     assert settings["PROFILE_MAX_MODEL_LEN"] == "512"
-    assert settings["PROFILE_MAX_NUM_BATCHED_TOKENS"] == "256"
-    assert settings["PROFILE_MAX_NUM_SEQS"] == "4"
     assert settings["PROFILE_GPU_MEMORY_UTILIZATION"] == "0.8"
 
 

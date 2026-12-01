@@ -494,6 +494,25 @@ class ProfileControllerTests(unittest.TestCase):
         )
         self.assertTrue((self.directory / "pp_memory_profile.json").exists())
 
+    def test_batch_limit_mismatch_is_reported_before_first_request(self):
+        for key in ("max_num_batched_tokens", "max_num_seqs"):
+            with self.subTest(key=key):
+                args = engine_args()
+                setattr(args, key, 7)
+                engine = FixtureEngine()
+                directory = self.directory / key
+                with self.assertRaisesRegex(ValueError, f"profile {key}=.*requested 7"):
+                    self.mod.profile_pp_partition(
+                        dump_dir=directory,
+                        hetero_plan=topology(),
+                        engine_args=args,
+                        llm_factory=lambda engine=engine: engine,
+                        memory_profile=memory_profile(),
+                        collect_only=True,
+                    )
+                self.assertTrue(engine.closed)
+                self.assertFalse(any(call[0] == "generate" for call in engine.calls))
+
     def test_only_measured_rounds_contribute_to_edge_shard_costs(self):
         engine = FixtureEngine()
         plan = self.mod.profile_pp_partition(

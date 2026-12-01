@@ -311,7 +311,7 @@ TRACE_ROOT 为本地结果根目录；采集结束后自动通过 worker RPC 回
 流程：每轮 4 条合成输入。8 轮预热（32 条）+ 16 轮正式采集（64 条）。
 每请求只输出首个 token，不做后续 decode。
 只统计 prefill 的 stage 和相邻链路成本并做 latency DP，排除预热，保存汇总与逐步 CSV。
-使用 ACK 测通信，默认固定 64 个 KV blocks；这是小规模流程验证，不是 GSM8K 压测。
+使用 ACK 测通信。采集时按在线 API 的组批上限配置固定 KV blocks。
 统一 --profile 入口会传入上下文、token budget、max seq、显存比例及 KV block 配置。
 不启动/停止 Ray，不安装依赖，不自动切换服务到推荐配置。
 EOF
@@ -327,7 +327,10 @@ if [[ "${1:-}" == --stats-only && $# == 2 ]]; then
   profile_statistics "$2"
   exit 0
 fi
-if (($#)); then echo '未知参数；使用 --help 查看说明。' >&2; exit 2; fi
+native_peer=false
+if [[ "${1:-}" == --native-profile-peer && ${PROFILE_TRANSPORT} == hccl && $# -gt 1 ]]; then
+  native_peer=true; shift
+elif (($#)); then echo '未知参数；使用 --help 查看说明。' >&2; exit 2; fi
 
 [[ -d "$MODEL" ]] || { echo '请设置 MODEL 为可读模型目录。' >&2; exit 2; }
 [[ -r "$PLAN" && -f "$PLAN" ]] || { echo '请设置 PLAN 为当前 PP topology JSON。' >&2; exit 2; }
@@ -340,8 +343,9 @@ case "$PROFILE_TRANSPORT" in
   hccl)
     [[ -n "${PROFILE_MASTER_ADDR:-}" && -n "${PROFILE_MASTER_PORT:-}" ]] ||
       { echo 'HCCL profiling 请用统一启动入口。' >&2; exit 2; }
-    engine_transport+=(--distributed-executor-backend mp --nnodes "$PROFILE_NNODES" --node-rank 0
+    native_args=(--distributed-executor-backend mp --nnodes "$PROFILE_NNODES" --node-rank 0
       --master-addr "$PROFILE_MASTER_ADDR" --master-port "$PROFILE_MASTER_PORT")
+    engine_transport+=("${native_args[@]}")
     ;;
   *) echo 'PROFILE_TRANSPORT 只能是 gloo 或 hccl。' >&2; exit 2 ;;
 esac
@@ -353,18 +357,41 @@ esac
 
 export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
 export VLLM_USE_V2_MODEL_RUNNER=0
+# The unified launcher provides the normal API argv, including individual omissions.
+# A standalone invocation can supply the same deployment overrides via PROFILE_*.
+serving=(--model "$MODEL" --pipeline-parallel-size "$PROFILE_PP_SIZE" --dtype float16
+  --enforce-eager --no-async-scheduling --enable-chunked-prefill --no-enable-prefix-caching)
+if [[ "$PROFILE_TRANSPORT" == hccl ]]; then
+  serving+=("${native_args[@]}" --worker-cls vllm.distributed.hetero_pp.native_worker.Native910BWorker)
+fi
+if [[ -n "${PROFILE_MAX_MODEL_LEN:-}" ]]; then serving+=(--max-model-len "$PROFILE_MAX_MODEL_LEN"); fi
+if [[ -n "${PROFILE_MAX_NUM_BATCHED_TOKENS:-}" ]]; then serving+=(--max-num-batched-tokens "$PROFILE_MAX_NUM_BATCHED_TOKENS"); fi
+if [[ -n "${PROFILE_MAX_NUM_SEQS:-}" ]]; then serving+=(--max-num-seqs "$PROFILE_MAX_NUM_SEQS"); fi
+if [[ -n "${PROFILE_GPU_MEMORY_UTILIZATION:-}" ]]; then serving+=(--gpu-memory-utilization "$PROFILE_GPU_MEMORY_UTILIZATION"); fi
+if [[ -n "${PROFILE_BLOCK_SIZE:-}" ]]; then serving+=(--block-size "$PROFILE_BLOCK_SIZE"); fi
+if [[ -n "${PROFILE_NUM_GPU_BLOCKS:-}" ]]; then serving+=(--num-gpu-blocks-override "$PROFILE_NUM_GPU_BLOCKS"); fi
+if ! config_output=$("$PY" "$REPO/examples/online_serving/hetero_pp/profile_batching.py" \
+  "$PROFILE_TRANSPORT" "${PROFILE_MAX_MODEL_LEN:-512}" "${PROFILE_BLOCK_SIZE:-128}" \
+  "${serving[@]}"); then echo "$config_output" >&2; exit 1; fi
+resolved=$(sed -n 's/^PP_BATCH_LIMITS //p' <<< "$config_output")
+[[ "$resolved" =~ ^[1-9][0-9]*\ [1-9][0-9]*\ [1-9][0-9]*$ ]] || { echo '无法读取服务的组批配置' >&2; exit 2; }
+read -r tokens slots blocks <<< "$resolved"
+batch_options=(--max-num-batched-tokens "$tokens" --max-num-seqs "$slots" --num-gpu-blocks-override "$blocks")
+echo "在线服务组批配置：max_num_batched_tokens=${tokens} max_num_seqs=${slots}；profiling 固定 KV blocks=${blocks}"
+if "$native_peer"; then exec "$@" "${batch_options[@]}"; fi
 calibration=()
+width=$((tokens / 64))
+if ((slots < width)); then width=$slots; fi
 if [[ -n "${PROFILE_TTFT_CONCURRENCY:-}" ]]; then
   [[ "$PROFILE_TTFT_CONCURRENCY" =~ ^[1-9][0-9]*$ ]] || { echo '目标并发须为正整数' >&2; exit 2; }
   "$PY" -c 'from scipy.optimize import milp' || { echo '平均 TTFT 规划需要 head Python 含 SciPy >= 1.9' >&2; exit 2; }
-  slots=${PROFILE_MAX_NUM_SEQS:-4}
-  tokens=${PROFILE_MAX_NUM_BATCHED_TOKENS:-256}
-  width=$((tokens / 64))
-  if ((slots < width)); then width=$slots; fi
   if ((PROFILE_TTFT_CONCURRENCY < width)); then width=$PROFILE_TTFT_CONCURRENCY; fi
   ((width >= 1)) || { echo '平均 TTFT 采集需要 token budget 至少为 64' >&2; exit 2; }
   calibration=(--calibration-width "$width")
   echo "平均 TTFT 规划：客户端并发 ${PROFILE_TTFT_CONCURRENCY}，采集每轮最多 ${width} 条，每条输入 64 token。"
+elif [[ "$PROFILE_TRANSPORT" == hccl ]] && ((width < 4)); then
+  ((width > 0)) || { echo 'HCCL 采集要求一轮能容纳一条 64-token 输入' >&2; exit 2; }
+  calibration=(--calibration-width "$width")
 fi
 # 由 pp-profile 分配本轮 session 和 trace 配置，避免继承旧采集环境。
 unset VLLM_PP_STAGE_TRACE VLLM_PP_TRACE_SESSION VLLM_PP_COMPUTE_MODEL VLLM_PP_COMPUTE_TIMING
@@ -385,10 +412,8 @@ echo '1/3 采集 prefill 至首 token 的成本（每请求输出 1 token；请�
   --num-iters-warmup 8 --num-iters 16 --seed 7 ${calibration[@]+"${calibration[@]}"} \
   --dtype float16 --enforce-eager --no-async-scheduling \
   --max-model-len "${PROFILE_MAX_MODEL_LEN:-512}" \
-  --max-num-batched-tokens "${PROFILE_MAX_NUM_BATCHED_TOKENS:-256}" \
-  --max-num-seqs "${PROFILE_MAX_NUM_SEQS:-4}" \
+  "${batch_options[@]}" \
   --block-size "${PROFILE_BLOCK_SIZE:-128}" \
-  --num-gpu-blocks-override "${PROFILE_NUM_GPU_BLOCKS:-64}" \
   --gpu-memory-utilization "${PROFILE_GPU_MEMORY_UTILIZATION:-0.5}" \
   --enable-chunked-prefill --no-enable-prefix-caching 2>&1 | tee "$TRACE.log"
 
@@ -402,8 +427,7 @@ if [[ -n "${PROFILE_TTFT_CONCURRENCY:-}" ]]; then
     --requests 150 --concurrency "$PROFILE_TTFT_CONCURRENCY" --batch-pattern auto \
     --output "$TRACE/ttft_plan.json" 2>&1 | tee -a "$TRACE.log"
   echo "平均 TTFT 分层结果：$TRACE/ttft_plan.json"
-  echo "回测两种分层时都沿用以下采集参数："
-  echo "--max-model-len ${PROFILE_MAX_MODEL_LEN:-512} --max-num-batched-tokens ${PROFILE_MAX_NUM_BATCHED_TOKENS:-256} --max-num-seqs ${PROFILE_MAX_NUM_SEQS:-4} --gpu-memory-utilization ${PROFILE_GPU_MEMORY_UTILIZATION:-0.5} --block-size ${PROFILE_BLOCK_SIZE:-128} --num-gpu-blocks-override ${PROFILE_NUM_GPU_BLOCKS:-64}"
+  echo "两种分层回测沿用同一正式部署配置。本轮已核对 --max-num-batched-tokens $tokens --max-num-seqs $slots"
   exit 0
 fi
 echo '3/3 仅以 prefill latency 做离线 DP 推荐（不占 NPU）'

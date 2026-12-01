@@ -18,11 +18,16 @@ from typing import Any
 import regex as re
 
 
+def minimum_fixed_blocks(block_size: int, max_model_len: int, max_num_seqs: int) -> int:
+    """Reserve independently block-rounded space for each active sequence."""
+    return ((max_model_len + block_size - 1) // block_size) * max_num_seqs
+
+
 def validate_fixed_block_capacity(
     num_gpu_blocks: int, block_size: int, max_model_len: int, max_num_seqs: int
 ) -> None:
     """Check capacity with independent rounding for every active sequence."""
-    required_blocks = ((max_model_len + block_size - 1) // block_size) * max_num_seqs
+    required_blocks = minimum_fixed_blocks(block_size, max_model_len, max_num_seqs)
     if num_gpu_blocks < required_blocks:
         raise ValueError(
             "cache_policy fixed_blocks capacity is insufficient: "

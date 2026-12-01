@@ -401,7 +401,7 @@ def make_launch(args, node_ip, python, environment, output=None):
     else:
         ray += [f"--address={args.head}:{args.ray_port}"]
     serve = None
-    if role == "head" and not args.profile:
+    if role == "head":
         serve = [
             python,
             "-m",
@@ -462,6 +462,9 @@ def make_launch(args, node_ip, python, environment, output=None):
         if args.num_gpu_blocks_override is not None:
             serve += ["--num-gpu-blocks-override", str(args.num_gpu_blocks_override)]
     profile_command, profile_environment = profile_head_command(args, role)
+    if profile_command:
+        profile_environment["PROFILE_SERVE_ARGV"] = json.dumps(serve[3:])
+        serve = None
     return dict(
         transport="gloo",
         role=role,
@@ -476,16 +479,16 @@ def make_launch(args, node_ip, python, environment, output=None):
 
 _PROFILE_OPTIONS = (
     ("max_model_len", 512, "PROFILE_MAX_MODEL_LEN"),
-    ("max_num_batched_tokens", 256, "PROFILE_MAX_NUM_BATCHED_TOKENS"),
-    ("max_num_seqs", 4, "PROFILE_MAX_NUM_SEQS"),
+    ("max_num_batched_tokens", None, "PROFILE_MAX_NUM_BATCHED_TOKENS"),
+    ("max_num_seqs", None, "PROFILE_MAX_NUM_SEQS"),
     ("gpu_memory_utilization", 0.8, "PROFILE_GPU_MEMORY_UTILIZATION"),
     ("block_size", 128, "PROFILE_BLOCK_SIZE"),
-    ("num_gpu_blocks_override", 64, "PROFILE_NUM_GPU_BLOCKS"),
+    ("num_gpu_blocks_override", None, "PROFILE_NUM_GPU_BLOCKS"),
 )
 
 
 def profile_head_command(args, role):
-    if not args.profile or role != "head":
+    if not args.profile or (role != "head" and args.transport != "hccl"):
         return None, {}
     environment = {
         "MODEL": str(args.model),
@@ -497,7 +500,7 @@ def profile_head_command(args, role):
     }
     environment.update(
         {
-            key: str(getattr(args, name) or default)
+            key: str(getattr(args, name) or default or "")
             for name, default, key in _PROFILE_OPTIONS
         }
     )
@@ -554,9 +557,10 @@ def make_native_launch(args, node_ip, python, environment, plan, role):
         "--worker-cls",
         "vllm.distributed.hetero_pp.native_worker.Native910BWorker",
     ]
-    if not args.profile and args.seed is not None:
+    peer_profile_command = [*command, "--headless", "--seed", "7"]
+    if args.seed is not None:
         command += ["--seed", str(args.seed)]
-    if role == "head" and not args.profile:
+    if role == "head":
         # The peer checks this API for a bounded startup, then remains attached
         # to its own headless worker process. Health is not inference validation.
         command += ["--host", "0.0.0.0", "--port", str(args.api_port)]
@@ -567,20 +571,24 @@ def make_native_launch(args, node_ip, python, environment, plan, role):
         command.append("--headless")
     for name, default, _ in _PROFILE_OPTIONS:
         value = getattr(args, name)
-        if args.profile and value is None:
-            value = default
+        option = "--" + name.replace("_", "-")
         if value is not None:
-            command += ["--" + name.replace("_", "-"), str(value)]
+            command += [option, str(value)]
+        if default is not None:
+            peer_profile_command += [
+                option,
+                str(value if value is not None else default),
+            ]
     profile_command, profile_environment = profile_head_command(args, role)
     if args.profile:
         updates["HETERO_PP_PROFILE_COMPUTE_TIMING"] = args.profile_compute_timing
-        if role == "head":
-            profile_environment.update(
-                PROFILE_MASTER_ADDR=args.head,
-                PROFILE_MASTER_PORT=str(args.master_port),
-            )
-        else:
-            profile_command = command + ["--seed", "7"]
+        profile_environment.update(
+            PROFILE_MASTER_ADDR=args.head,
+            PROFILE_MASTER_PORT=str(args.master_port),
+            PROFILE_SERVE_ARGV=json.dumps(command[4:]),
+        )
+        if role == "worker":
+            profile_command += ["--native-profile-peer", *peer_profile_command]
     return dict(
         transport="hccl",
         role=role,

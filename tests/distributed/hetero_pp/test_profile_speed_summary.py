@@ -19,6 +19,42 @@ SCRIPT = (
 )
 
 
+def test_headless_peer_receives_resolved_limits_before_starting(tmp_path):
+    plan = tmp_path / "plan.json"
+    plan.write_text("{}")
+    interpreter = tmp_path / "resolve"
+    interpreter.write_text('#!/bin/sh\necho "PP_BATCH_LIMITS 2048 256 1024"\n')
+    interpreter.chmod(0o700)
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--native-profile-peer", "echo", "peer", "--headless"],
+        env={
+            **os.environ,
+            "MODEL": str(tmp_path),
+            "PLAN": str(plan),
+            "TRACE_ROOT": str(tmp_path / "unused"),
+            "PY": str(interpreter),
+            "PROFILE_TRANSPORT": "hccl",
+            "PROFILE_MASTER_ADDR": "192.0.2.10",
+            "PROFILE_MASTER_PORT": "29501",
+        },
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    assert result.stdout.splitlines()[-1].split() == [
+        "peer",
+        "--headless",
+        "--max-num-batched-tokens",
+        "2048",
+        "--max-num-seqs",
+        "256",
+        "--num-gpu-blocks-override",
+        "1024",
+    ]
+    assert not (tmp_path / "unused").exists()
+
+
 def write_trace(directory, *, defect=None, compute_timing="event", pp_size=4):
     directory.mkdir()
     rows: list[list[dict]] = [[] for _ in range(pp_size)]
@@ -386,6 +422,8 @@ def test_profile_automatically_summarizes_only_after_success(
     # Replace only the model CLI; run the actual inline statistics unchanged.
     interpreter.write_text(
         "#!/usr/bin/env bash\nset -euo pipefail\n"
+        'if [[ "$1" == */profile_batching.py ]]; then '
+        'echo "PP_BATCH_LIMITS 1024 8 64"; exit; fi\n'
         f'if [[ "$1" == - ]]; then exec {shlex.quote(sys.executable)} "$@"; fi\n'
         'printf "%s\\n" "$*" >> "$CALL_LOG"\n'
         'if [[ " $* " == *" --collect-only "* ]]; then\n'
@@ -423,10 +461,11 @@ def test_profile_automatically_summarizes_only_after_success(
     captured = calls.read_text().splitlines()
     if ttft:
         assert captured.pop(0) == "-c from scipy.optimize import milp"
-        assert "--calibration-width 4" in captured[0]
+        assert "--calibration-width 8" in captured[0]
     assert "--comm-timing ack" in captured[0]
     assert "--gpu-memory-utilization 0.7" in captured[0]
     assert "--max-num-seqs 8" in captured[0]
+    assert "--max-num-batched-tokens 1024" in captured[0]
     assert "--output-len 1 " in captured[0]
     assert "--num-prompts 4 " in captured[0]
     assert "--num-iters-warmup 8 " in captured[0]

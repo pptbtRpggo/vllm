@@ -804,10 +804,19 @@ def _collect(*, directory, topology, args, llm_factory, workload, memory, transp
     llm = None
     supplied_memory = memory is not None
     checkpoint_sha256 = None
+    requested_limits = {
+        key: getattr(args, key, None)
+        for key in ("max_num_batched_tokens", "max_num_seqs")
+    }
     try:
         llm = llm_factory() if llm_factory else _default_llm_factory(args)
         config = llm.llm_engine.vllm_config
         snapshot = _engine_snapshot(config)
+        for key, expected in requested_limits.items():
+            if expected is not None and snapshot[key] != expected:
+                raise ValueError(
+                    f"profile {key}={snapshot[key]} differs from requested {expected}"
+                )
         if transport == _NATIVE_TRANSPORT:
             validate_fixed_kv_capacity(config)
         if memory is not None:

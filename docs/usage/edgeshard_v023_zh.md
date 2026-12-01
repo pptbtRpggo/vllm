@@ -137,9 +137,13 @@ bash examples/online_serving/hetero_pp/start_hetero_pp_docker.sh \
 
 IP、模型路径、设备和内存参数沿用本机已跑通配置；这里的 `53/54` 是示例。
 head 自动采集、回收 peer trace、打印表格和输出 DP。peer 不重复运行采集脚本。
-统一启动入口的普通服务已改为沿用 vLLM 的容量/组批默认值；`--profile` 仍独立
-保留上下文 512、token budget 256、序列数 4、显存比例 0.8 的原采集配置，均可
-显式覆盖。验证推荐方案时，普通服务须显式对齐本轮采集配置。
+普通部署、`--profile` 和 `--profile-ttft` 共用在线 API 的组批规则。
+部署显式设置了 `--max-num-batched-tokens` 或 `--max-num-seqs` 时，采集命令也传相同的参数。
+省略其中任一项时，采集器用本机模型、平台和普通服务的启动参数解析在线默认值。
+日志中的 `在线服务组批配置` 显示两个值；head 会核对 profiling 引擎实际采用的值。
+采集的上下文和显存比例仍默认 512 和 0.8。沿用固定 KV 策略时，默认块数取 64 与
+`ceil(采集上下文 / block_size) × max_num_seqs` 的较大值；显式块数不足会报所需下限。
+比较两种分层时，两轮正式服务的配置应一致。
 Gloo 与 HCCL 的采集和普通服务均通过启动脚本关闭前缀缓存。
 
 ### 两机四张 910B，用 HCCL 对不同核心额度做 profile

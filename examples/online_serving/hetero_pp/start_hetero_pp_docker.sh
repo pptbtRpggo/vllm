@@ -65,12 +65,12 @@ usage() {
   --profile-compute-timing event|host-sync
                        host-sync 为四个 stage 使用逐层同步 CPU 计时，绕开 profiling Event
   --block-size N / --num-gpu-blocks-override N
-                       可选，显式 KV 配置；profiling 默认 128 / 64
+                       profiling 默认 block size 128，块数按上下文和服务的序列上限确定
   --startup-timeout N  转发到容器内启动入口
   --max-model-len N / --max-num-batched-tokens N / --max-num-seqs N
   --gpu-memory-utilization N / --cann-env PATH / --python PATH
                        可选，转发给容器内入口；路径是容器内路径
-                       普通服务容量/组批参数省略时使用 vLLM 默认，不预设 512/256/4
+                       profiling 和普通服务的两个组批上限均沿用在线 API 的配置
   --chat-template codellama-instruct / PATH
                        内置 CodeLlama-Instruct 模板或容器内文件路径；省略沿用 tokenizer
   --dry-run            只显示命令，不启动 Docker，不初始化 NPU
