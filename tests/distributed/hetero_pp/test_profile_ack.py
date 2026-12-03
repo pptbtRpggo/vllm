@@ -33,7 +33,7 @@ class Adjacent:
         return self.channel.send(values, self.rank + 1, sequence)
 
 
-def exchange(rank, rendezvous, directory, scenario):
+def exchange(rank, rendezvous, directory, scenario, size):
     channel_module = load_channel()
     import sys
 
@@ -43,7 +43,7 @@ def exchange(rank, rendezvous, directory, scenario):
         "gloo",
         init_method=rendezvous,
         rank=rank,
-        world_size=4,
+        world_size=size,
         timeout=timedelta(seconds=8),
     )
 
@@ -71,8 +71,9 @@ def exchange(rank, rendezvous, directory, scenario):
             model,
             "cpu",
             rank,
-            4,
+            size,
             comm_timing="ack",
+            compute_timing="host-sync" if size == 3 else "event",
             timeout_s=3,
         )
         runner = NS(
@@ -118,10 +119,10 @@ def exchange(rank, rendezvous, directory, scenario):
             data["residual"] += rank * 2
             if live_profiler:
                 live_profiler.execute(step, lambda: model(torch.ones(1, 2)))
-            if rank < 3:
+            if rank < size - 1:
                 assert link.send(data, sequence) == []
             else:
-                expected = torch.arange(12).half().reshape(3, 4).T + 6
+                expected = torch.arange(12).half().reshape(3, 4).T + sum(range(size))
                 assert torch.equal(data["hidden_states"], expected)
                 assert torch.equal(data["residual"], expected * 2)
                 assert data["empty"].numel() == 0 and data["optional"] is None
@@ -135,7 +136,7 @@ def exchange(rank, rendezvous, directory, scenario):
                 json.loads(s)
                 for s in Path(receipt["trace_path"]).read_text().splitlines()
             ]
-            if rank < 3:
+            if rank < size - 1:
                 assert all(row["send_ack"]["done_received"] for row in saved)
             if rank:
                 assert all(row["recv_ack"]["done_sent"] for row in saved)
@@ -151,13 +152,23 @@ def exchange(rank, rendezvous, directory, scenario):
 
 
 @pytest.mark.parametrize(
-    "scenario",
-    ["normal", "late_peer", "delayed_copy", "wrong_batch", "missing_done", "profile"],
+    "size,scenario",
+    [
+        (3, "profile"),
+        (4, "normal"),
+        (4, "late_peer"),
+        (4, "delayed_copy"),
+        (4, "wrong_batch"),
+        (4, "missing_done"),
+        (4, "profile"),
+    ],
 )
-def test_four_rank_ack_uses_real_data_path_and_rejects_wrong_identity(scenario):
+def test_ack_uses_real_data_path_and_rejects_wrong_identity(size, scenario):
     with tempfile.TemporaryDirectory() as directory:
         mp.spawn(
-            exchange, args=(f"file://{directory}/store", directory, scenario), nprocs=4
+            exchange,
+            args=(f"file://{directory}/store", directory, scenario, size),
+            nprocs=size,
         )
         if scenario in ("wrong_batch", "missing_done"):
             errors = list(Path(directory).glob("error*.json"))
@@ -171,9 +182,9 @@ def test_four_rank_ack_uses_real_data_path_and_rejects_wrong_identity(scenario):
             return
         rows = [
             json.loads((Path(directory) / f"rank{rank}.json").read_text())
-            for rank in range(4)
+            for rank in range(size)
         ]
-        for rank in range(3):
+        for rank in range(size - 1):
             for step in range(2):
                 sent = rows[rank][step]["send_ack"]
                 received = rows[rank + 1][step]["recv_ack"]

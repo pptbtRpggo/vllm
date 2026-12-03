@@ -9,7 +9,7 @@ set -euo pipefail
 IP_PREFIX="${IP_PREFIX:-141.147.135}"
 head="${HEAD_IP:-${HEAD_LAST:-}}"
 peer="${PEER_IP:-${PEER_LAST:-}}"
-head_soc=910b peer_soc="" transport="" pp_size=4
+head_soc="" peer_soc="" middle="" middle_soc="" transport="" pp_size=4
 model="${HOST_MODEL_DIR:-}"
 log_dir="${HOST_LOG_DIR:-${HOME:?需要 HOME 或 HOST_LOG_DIR}/vllm_hetero_pp_logs}"
 image_910b="${IMAGE_910B:-quay.io/ascend/vllm-ascend:v0.23.0-openeuler}"
@@ -25,30 +25,33 @@ forward=()
 
 usage() {
   cat <<'EOF'
-两边宿主机使用同一命令（不依赖宿主机 npu-smi / TorchNPU）：
+各宿主机使用同一入口（不依赖宿主机 npu-smi / TorchNPU）：
   bash start_hetero_pp_docker.sh --head 53 --peer 54 --model /host/model
   bash start_hetero_pp_docker.sh --pp-size 2 --model /host/model --devices 0,1
---head / --peer 可填 IP 最后一个数字；默认前缀 141.147.135，也可填完整 IPv4。
-先在 head 运行，等待时在 peer 运行；两边可使用不同宿主机模型路径。
+  bash start_hetero_pp_docker.sh --pp-size 3 --head 63 --middle 55 --peer 53 --model /host/model --devices 0 --npu-core-fractions 1,1/2,1
+节点 IP 可填最后一个数字，默认前缀 141.147.135，也可填完整 IPv4。
+先在 head 运行，等待时启动其他节点。各宿主机可使用不同的模型目录。
 选项：
   --head VALUE         主端 IP 或末段；也可设置 HEAD_LAST / HEAD_IP
   --peer VALUE         另一个节点 IP 或末段；也可设置 PEER_LAST / PEER_IP
-  --pp-size 2|4        默认 PP4；PP2 用 HCCL，省略两端地址表示单机
-  --head-soc 910b|310p  head 两张卡型号，默认 910b；两边填相同配置
-  --peer-soc 910b|310p  peer 型号：gloo 默认 310p，hccl 默认 910b
-  --transport gloo|hccl 默认 gloo + Ray；hccl 为原生 mp，仅支持两边 910B
+  --middle VALUE       PP3 的中间节点；三个地址按 stage 0、1、2 排列，各一张卡
+  --pp-size 2|3|4      默认 PP4；PP3 用 Gloo；PP2 用 HCCL，省略两端地址表示单机
+  --head-soc 910b|310p  head 型号，PP3 默认 310p，其他默认 910b
+  --middle-soc 910b|310p  PP3 中间卡型号，默认 910b，末端也默认 910b
+  --peer-soc 910b|310p  末端型号：双机 PP4 Gloo 默认 310p，其他默认 910b
+  --transport gloo|hccl PP3/PP4 默认 gloo + Ray；PP2 默认 hccl，原生 mp 仅支持 910B
   --model DIR          本机完整模型目录，挂载到容器 /workspace/model
   --log-dir DIR        宿主机可读日志根目录，默认 $HOME/vllm_hetero_pp_logs
-  --devices 0,1        宿主机本地卡号；双机 PP2 每端传一个卡号
+  --devices 0,1        宿主机本地卡号；三机 PP3 或双机 PP2 每端传一个卡号
   --interface NAME     默认按到对端的路由自动识别
   --image IMAGE        覆盖本机镜像；也可分别设置 IMAGE_910B / IMAGE_310P
   --name NAME          本机容器名，默认 hetero-pp-head / hetero-pp-worker
   --ray-port PORT      默认 16379，两端一致；其他 Ray/Gloo 端口仍动态分配
   --master-port PORT   HCCL/mp 主端端口，默认 29501，两边一致；不启动 Ray
   --api-port PORT      默认 8000；gloo 在 head 回环监听，hccl 在所有网卡监听
-  --layers A,B,C,D     原 910B→310P 默认 18,18,6,6；其他组合按模型总层数均分
-  --npu-core-fractions A,B,C,D
-                       按 PP stage 0–3 指定核心比例，例如 1,1,1/2,1/4
+  --layers LIST        每个 stage 一个层数；双机 910B→310P 默认 18,18,6,6，其他组合均分
+  --npu-core-fractions LIST
+                       每个 stage 一个核心比例，例如三机 PP3 用 1,1/2,1
   --profile           Gloo 或 HCCL：head 采集/打印统计/生成 DP，不启动 API
   --profile-ttft C    采集后按客户端并发 C 推荐平均 TTFT 最小的分层（150 条模拟请求）
   --replan-ttft DIR C:N [C:N ...]
@@ -67,7 +70,7 @@ usage() {
                        head 通过 worker RPC 收回并校验 peer 记录
   --profile-timeout N profiling 全流程上限秒数，默认 3600
   --profile-compute-timing event|host-sync
-                       host-sync 为四个 stage 使用逐层同步 CPU 计时，绕开 profiling Event
+                       host-sync 对每个 stage 逐层同步计时；三机 PP3 含 310P 时默认启用
   --block-size N / --num-gpu-blocks-override N
                        profiling 默认 block size 128，块数按上下文和服务的序列上限确定
   --startup-timeout N  转发到容器内启动入口
@@ -147,10 +150,11 @@ while (($#)); do
     --verify-overlap) verify_overlap=true; shift ;;
     --async-scheduling|--no-async-scheduling|--enable-chunked-prefill|--no-enable-chunked-prefill|--model-runner-v1)
       forward+=("$1"); shift ;;
-    --head|--peer|--head-soc|--peer-soc|--pp-size|--transport|--model|--log-dir|--devices|--interface|--image|--name|--ray-port|--master-port|--api-port|--layers|--npu-core-fractions|--startup-timeout|--max-model-len|--max-num-batched-tokens|--max-num-seqs|--gpu-memory-utilization|--cann-env|--python|--chat-template|--trace-root|--profile-timeout|--profile-compute-timing|--block-size|--num-gpu-blocks-override|--seed|--expected-checkpoint-sha256)
+    --head|--middle|--peer|--head-soc|--middle-soc|--peer-soc|--pp-size|--transport|--model|--log-dir|--devices|--interface|--image|--name|--ray-port|--master-port|--api-port|--layers|--npu-core-fractions|--startup-timeout|--max-model-len|--max-num-batched-tokens|--max-num-seqs|--gpu-memory-utilization|--cann-env|--python|--chat-template|--trace-root|--profile-timeout|--profile-compute-timing|--block-size|--num-gpu-blocks-override|--seed|--expected-checkpoint-sha256)
       (($# >= 2)) && [[ -n "$2" && "$2" != --* ]] || die "$1 缺少参数"
       case "$1" in
         --pp-size) pp_size="$2" ;;
+        --middle) middle="$2" ;; --middle-soc) middle_soc="$2" ;;
         --head) head="$2" ;; --peer) peer="$2" ;; --model) model="$2" ;;
         --head-soc) head_soc="$2" ;; --peer-soc) peer_soc="$2" ;;
         --transport) transport="$2" ;; --master-port) master_port="$2" ;;
@@ -171,11 +175,19 @@ normalize_soc() {
   case "$1" in
     910b|910B) echo 910b ;;
     310p|310P) echo 310p ;;
-    *) die '--head-soc / --peer-soc 只能是 910b 或 310p' ;;
+    *) die 'SoC 参数只能是 910b 或 310p' ;;
   esac
 }
-head_soc="$(normalize_soc "$head_soc")"
-[[ "$pp_size" == 2 || "$pp_size" == 4 ]] || die '--pp-size 只能是 2 或 4'
+[[ "$pp_size" =~ ^[234]$ ]] || die '--pp-size 只能是 2、3 或 4'
+if [[ "$pp_size" == 3 ]]; then
+  [[ -n "$middle" ]] || die '三机 PP3 需要 --middle'
+  [[ "${transport:-gloo}" == gloo ]] || die '三机 PP3 使用 Gloo'
+  head_soc="${head_soc:-310p}" middle_soc="$(normalize_soc "${middle_soc:-910b}")"
+  peer_soc="${peer_soc:-910b}"
+elif [[ -n "$middle" || -n "$middle_soc" ]]; then
+  die '--middle 和 --middle-soc 仅用于三机 PP3'
+fi
+head_soc="$(normalize_soc "${head_soc:-910b}")"
 single_node=false
 if [[ "$pp_size" == 2 ]]; then
   transport="${transport:-hccl}"
@@ -196,6 +208,7 @@ if [[ -n "$npu_core_fractions" ]]; then
   forward+=(--npu-core-fractions "$npu_core_fractions")
 fi
 if "$verify_overlap"; then
+  [[ "$pp_size" != 3 ]] || die '--verify-overlap 需要 stage0/1 位于同一台机器'
   if [[ "$transport" != gloo ]] || "$profile" || "$debug_shell"; then
     die '--verify-overlap 仅用于 Gloo 在线验证'
   fi
@@ -233,12 +246,17 @@ expand_ip() {
 if "$single_node"; then
   if [[ -n "$head" ]]; then head="$(expand_ip "$head")"; fi
 else
-  head="$(expand_ip "$head")" peer="$(expand_ip "$peer")"
+  head="$(expand_ip "$head")"
+  peer="$(expand_ip "$peer")"
   [[ "$head" != "$peer" ]] || die "head 和 peer 不能相同"
+  if [[ -n "$middle" ]]; then
+    middle="$(expand_ip "$middle")"
+    [[ "$middle" != "$head" && "$middle" != "$peer" ]] || die '三机 PP3 需要三个不同的 IP'
+  fi
 fi
-if [[ "$pp_size" == 2 ]] && ! "$single_node"; then
+if [[ "$pp_size" != 4 ]] && ! "$single_node"; then
   devices="${devices:-0}"
-  [[ "$devices" =~ ^(0|[1-9][0-9]*)$ ]] || die "双机 PP2 每端需要一个设备号"
+  [[ "$devices" =~ ^(0|[1-9][0-9]*)$ ]] || die "PP$pp_size 每端需要一个设备号"
 else
   devices="${devices:-0,1}"
   [[ "$devices" =~ ^(0|[1-9][0-9]*),(0|[1-9][0-9]*)$ ]] || die "devices 需为两个设备号，例如 0,1"
@@ -268,7 +286,7 @@ fi
 
 command -v ip >/dev/null || die "需要 ip 命令识别本机 IPv4/路由；与 npu-smi 无关"
 addresses="$(ip -o -4 addr show)" || die "无法查询本机 IPv4"
-owns_head=false owns_peer=false
+owns_head=false owns_peer=false owns_middle=false
 while read -r _ nic family cidr _; do
   [[ "$family" == inet ]] || continue
   address="${cidr%/*}"
@@ -283,13 +301,16 @@ while read -r _ nic family cidr _; do
   if "$single_node"; then continue; fi
   if [[ "$address" == "$head" ]]; then owns_head=true; fi
   if [[ "$address" == "$peer" ]]; then owns_peer=true; fi
+  if [[ "$address" == "$middle" ]]; then owns_middle=true; fi
 done <<< "$addresses"
-if "$owns_head" && ! "$owns_peer"; then
-  role=head local_ip="$head" target="$peer" local_soc="$head_soc"
-elif "$owns_peer" && ! "$owns_head"; then
+if "$owns_head" && ! "$owns_peer" && ! "$owns_middle"; then
+  role=head local_ip="$head" target="${middle:-$peer}" local_soc="$head_soc"
+elif "$owns_middle" && ! "$owns_head" && ! "$owns_peer"; then
+  role=worker local_ip="$middle" target="$head" local_soc="$middle_soc"
+elif "$owns_peer" && ! "$owns_head" && ! "$owns_middle"; then
   role=worker local_ip="$peer" target="$head" local_soc="$peer_soc"
 else
-  die "本机必须且只能拥有 head/peer 中一个 IP；不猜测设备型号"
+  die "本机必须且只能拥有配置节点中的一个 IP（head/peer，PP3 另含 middle）"
 fi
 if [[ "$local_soc" == 910b ]]; then
   image="${image:-$image_910b}"
@@ -380,7 +401,8 @@ while true; do sleep 5 & wait $!; done
   --node-ip "$local_ip" --interface "$interface"
   --ray-port "$ray_port" --api-port "$api_port" --output /work/hetero_logs/start)
 if ! "$single_node"; then command+=(--peer "$peer"); fi
-if [[ "$pp_size" == 2 ]]; then command+=(--pp-size 2); fi
+if [[ "$pp_size" != 4 ]]; then command+=(--pp-size "$pp_size"); fi
+if [[ -n "$middle" ]]; then command+=(--middle "$middle" --middle-soc "$middle_soc"); fi
 if [[ -n "$layers" ]]; then command+=(--layers "$layers"); fi
 if "$profile"; then
   profile_root=/work/hetero_logs/profiles

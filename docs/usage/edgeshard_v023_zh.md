@@ -1,6 +1,6 @@
 # v0.23 的 EdgeShard 式 profiling：采集、规划和手动复验
 
-这里的功能是：**先测四个 PP stage 的实际执行成本，再用动态规划推荐每张卡的层数，
+这里的功能是：**先测各 PP stage 的实际执行成本，再用动态规划推荐每张卡的层数，
 最后关闭采集、按推荐层数重新启动，检查模型是否正确运行。**
 推荐方案是一个需要实机复验的候选，不是“运行规划器就已经证明更快”。
 “EdgeShard 式”指采用按设备成本、通信和内存约束分配连续模型层的方法，
@@ -12,8 +12,10 @@
 
 ## 1. 当前范围与启动前提
 
-CPU/Gloo 入口固定为四个 PP stage、TP=1、FP16、eager、同步调度、原四设备顺序。
-每节点两个 Ray actor，每个 actor 占一张卡。代码准入允许
+310P、半核 910B4、满核 910B4 的三机命令见[三机各一卡的 Gloo PP3](hetero_pp_start_zh.md#三机各一卡的-gloo-pp3)。
+
+CPU/Gloo 入口支持两机各两卡的 PP4 和三机各一卡的 PP3，使用 TP=1、FP16、eager、同步调度。
+每张卡对应一个 Ray actor，设备顺序由启动参数确定。代码准入允许
 `LlamaForCausalLM` / `Qwen2ForCausalLM` 的普通 dense 文本模型；
 本轮实际只验证 CodeLlama-7B-Instruct / Llama，没有 Qwen2 实机验收。
 不在这条入口中做设备子集选择、设备重排、改变 PP 数量、PD、量化、LoRA 或图执行。

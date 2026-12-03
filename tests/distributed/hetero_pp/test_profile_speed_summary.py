@@ -406,7 +406,7 @@ def test_timing_table_rejects_missing_or_invalid_device_intervals(tmp_path, defe
 
 
 @pytest.mark.parametrize("collect_exit", [0, 42])
-@pytest.mark.parametrize("pp_size, nnodes", [(4, 2), (2, 1), (2, 2)])
+@pytest.mark.parametrize("pp_size, nnodes", [(4, 2), (3, 3), (2, 1), (2, 2)])
 @pytest.mark.parametrize("ttft", [False, True])
 def test_profile_automatically_summarizes_only_after_success(
     tmp_path, collect_exit, pp_size, nnodes, ttft
@@ -487,4 +487,5 @@ def test_profile_automatically_summarizes_only_after_success(
             assert "--objective latency --workload prefill" in captured[1]
             assert f"--pipeline-parallel-size {pp_size}" in captured[1]
         assert "stage0->1" in result.stdout
-        assert ("stage1->2" in result.stdout) == (pp_size == 4)
+        assert ("stage1->2" in result.stdout) == (pp_size >= 3)
+        assert ("stage2->3" in result.stdout) == (pp_size == 4)

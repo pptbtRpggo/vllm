@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Explicit opt-in Ray executor for CPU-staged four-stage Ascend PP.
+"""Explicit opt-in Ray executor for CPU-staged Ascend PP.
 
 Ray only carries scheduler/configuration/control and final CPU model results.
 NPU activation tensors never cross Ray serialization. The cluster must already
@@ -11,6 +11,7 @@ import json
 import os
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from typing import Any
@@ -78,9 +79,12 @@ class HeteroPPExecutor(Executor):
             if not ray.is_initialized():
                 ray.init(address="auto")
             nodes = {n["NodeManagerAddress"]: n for n in ray.nodes() if n["Alive"]}
-            for ip in self.plan.nodes:
-                if ip not in nodes or nodes[ip]["Resources"].get("NPU", 0) < 2:
-                    raise ValueError(f"{ip} must be an alive Ray node with two NPUs")
+            required = Counter(stage.node_ip for stage in self.plan.stages)
+            for ip, count in required.items():
+                if ip not in nodes or nodes[ip]["Resources"].get("NPU", 0) < count:
+                    raise ValueError(
+                        f"{ip} must be an alive Ray node with {count} NPUs"
+                    )
             # rank0 hosts the TCP store; do not silently choose an IP on another
             # machine. Run the engine/head on the first plan node.
             head_node = ray.get_runtime_context().get_node_id()
@@ -103,18 +107,21 @@ class HeteroPPExecutor(Executor):
             identities = ray.get(
                 [w.identity.remote() for w in self.workers], timeout=self.timeout_s
             )
-            # Actor allocation order is not device order. Sort each node's two
+            # Actor allocation order is not device order. Sort each node's
             # allocations by actual Ray NPU id before assigning PP ranks.
             ordered: list[Any] = []
-            for ip in self.plan.nodes:
+            for ip, count in required.items():
                 owned = [
                     (w, ident)
                     for w, ident in zip(self.workers, identities)
                     if ident["node_id"] == nodes[ip]["NodeID"]
                 ]
-                if len(owned) != 2 or len({i["device_id"] for _, i in owned}) != 2:
+                if (
+                    len(owned) != count
+                    or len({i["device_id"] for _, i in owned}) != count
+                ):
                     raise ValueError(
-                        "Ray did not reserve two distinct devices per node"
+                        f"Ray did not reserve {count} distinct devices on {ip}"
                     )
                 ordered.extend(
                     w for w, _ in sorted(owned, key=lambda item: item[1]["device_id"])

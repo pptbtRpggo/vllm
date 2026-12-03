@@ -94,8 +94,8 @@ if (manifest.get("complete") is not True
         or manifest.get("comm_timing") != "ack"):
     raise ValueError("速率统计需要完整的 PP ACK profile manifest")
 pp_size = manifest.get("engine_config", {}).get("pipeline_parallel_size", 4)
-if type(pp_size) is not int or (pp_size != 4 and
-        (pp_size != 2 or transport != "native_hccl")):
+supported = (2, 4) if transport == "native_hccl" else (3, 4)
+if type(pp_size) is not int or pp_size not in supported:
     raise ValueError("不支持的 profile stage 数")
 
 # 只加载无 Torch 依赖的配对校验器；离线统计不初始化 NPU/Ray。
@@ -302,7 +302,7 @@ if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
 
 也可用环境变量传入 MODEL、PLAN、RAY_ADDRESS、TRACE_ROOT、PY。
 310P 保守计时：PROFILE_COMPUTE_TIMING=host-sync bash 本脚本
-四个 stage 统一使用 NPU 同步后的 CPU 单调时钟；不读取 profiling Event 时间戳。
+各 stage 统一使用 NPU 同步后的 CPU 单调时钟；不读取 profiling Event 时间戳。
 默认 event；host-sync 包含主机提交/同步成本，结果不可与旧 Event trace 混合。
 PY 是当前能运行异构 vLLM 的 Python 路径；默认当前虚拟环境或项目 .venv。
 Gloo 需要事先连接 Ray；HCCL 使用两端统一入口 --transport hccl --profile。

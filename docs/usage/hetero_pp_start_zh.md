@@ -1,4 +1,4 @@
-# 两边运行同一脚本，启动可配置型号的四卡 PP
+# 用同一脚本启动多机 Ascend PP
 
 入口：`examples/online_serving/hetero_pp/start_hetero_pp.sh`。
 通过 `--transport gloo|hccl` 选择通信路径，默认仍为原来的 CPU/Gloo。
@@ -9,14 +9,45 @@
 单机两卡和双机各一卡用 `--pp-size 2`。两种模式都支持 HCCL、按 stage 设置核心额度
 以及自动 EdgeShard profiling，见 [PP2 命令与回测步骤](edgeshard_v023_zh.md#单机两卡或两机各一卡用-hccl-做-pp2-profile)。
 
+## 三机各一卡的 Gloo PP3
+
+三台机器的 25 Gbps 主机 IP 需互通。按 `--head`、`--middle`、`--peer` 顺序分别连接
+310P、半核 910B4、满核 910B4。三台使用同一份代码和模型，宿主机的模型路径和卡号可分别填写。
+下面的三个 IP 仅作示例，请换成实际的 25G 地址。
+
+```bash
+pp3=(bash examples/online_serving/hetero_pp/start_hetero_pp_docker.sh
+     --pp-size 3 --head 192.0.2.10 --middle 192.0.2.20 --peer 192.0.2.30
+     --model /本机模型目录 --devices 0 --npu-core-fractions 1,1/2,1)
+"${pp3[@]}" --profile
+```
+
+三台都执行上述命令。先启动 head，再启动另外两台。脚本按本机 IP 选择角色和镜像，
+每台只映射一张卡。中间卡由 CANN 对本 worker 的 Cube、Vector 核数各限一半并读回核对。
+启动时会打印本机 IP 和网口；多网口机器可以显式加 `--interface 本机25G网口名`。
+
+默认从均分层数采样，也可加 `--layers A,B,C` 指定一个能在三张卡上装下的初始分层。
+原版 EdgeShard latency 采样使用 32 条预热、64 条正式合成输入，每条输出一个 token。
+PP3 含 310P 时，此入口默认三个 stage 均用 `host-sync` 计时。两段交接各用发送端时钟和
+READY/DONE 回执测量，接收端拷贝完成后返回 DONE。head 打印 `stage0->1`、`stage1->2`，
+并在本轮结果目录写入 `latency_plan.json` 和 `recommended_hetero_plan.json`。
+
+采集结束后在两个 worker 终端按 Ctrl+C 退出本轮容器。三台都在原 shell 执行下一条命令，
+将 A、B、C 换为推荐文件中按顺序排列的三个 `stages[].layers` 数值。普通服务在 head
+的 `127.0.0.1:8000` 接收请求。
+
+```bash
+"${pp3[@]}" --layers A,B,C
+```
+
 ## 选择 Gloo 或原生 HCCL
 
 | 选项 | 执行入口 | stage 间张量通信 | 当前范围 |
 | --- | --- | --- | --- |
-| `--transport gloo`（默认） | 自定义 PP 执行器＋Ray | NPU→CPU→Gloo→CPU→NPU | 下述四种型号组合；支持现有 profiling |
+| `--transport gloo`（PP3、PP4 默认） | 自定义 PP 执行器＋Ray | NPU→CPU→Gloo→CPU→NPU | 三机各一卡 PP3 或两机各两卡 PP4；支持 EdgeShard profiling |
 | `--transport hccl` | 原生 `vllm serve`＋`mp` | Ascend 原生 HCCL 设备通信组 | 910B 的 PP2/PP4，支持 `--profile` |
 
-Gloo 在线服务默认使用 vLLM 的 PP 批队列。四个 stage 可同时容纳四个调度批次，
+Gloo 在线服务默认使用 vLLM 的 PP 批队列，可同时容纳的调度批次数等于 stage 数，
 完成一批后继续提交就绪批次。批内请求和 token 数仍由 vLLM 调度器决定。
 `--profile` 用于 EdgeShard 单批逐层采集。
 

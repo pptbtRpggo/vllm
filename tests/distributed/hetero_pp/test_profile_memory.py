@@ -25,14 +25,14 @@ def load_builder():
     return mod
 
 
-def config():
+def config(size=4):
     return NS(
         model_config=NS(
             model="local-model",
             revision=None,
             dtype="torch.float16",
             quantization=None,
-            get_total_num_hidden_layers=lambda: 4,
+            get_total_num_hidden_layers=lambda: size,
             max_model_len=8,
             hf_config=NS(architectures=["LlamaForCausalLM"]),
         ),
@@ -44,13 +44,13 @@ def config():
             gpu_memory_utilization=0.5,
         ),
         scheduler_config=NS(max_num_seqs=2, max_num_batched_tokens=4),
-        parallel_config=NS(pipeline_parallel_size=4, tensor_parallel_size=1),
+        parallel_config=NS(pipeline_parallel_size=size, tensor_parallel_size=1),
     )
 
 
-def observations():
+def observations(size=4):
     result = []
-    for rank, endpoint in enumerate([20, 0, 0, 30]):
+    for rank, endpoint in enumerate([20, *([0] * (size - 2)), 30]):
         result.append(
             dict(
                 pp_rank=rank,
@@ -95,23 +95,16 @@ class MemoryBuilderTests(unittest.TestCase):
         self.assertEqual(profile.devices[0].estimate(0, 1, 4)["required_bytes"], 712)
         profile.validate_engine_config(config())
 
-    def test_pp2_preserves_input_and_output_storage_on_the_new_endpoints(self):
-        cfg = config()
-        cfg.parallel_config.pipeline_parallel_size = 2
-        cfg.model_config.get_total_num_hidden_layers = lambda: 2
-        head, _, _, tail = observations()
-        tail["pp_rank"] = 1
-        tail["layer_storage_bytes"] = {"1": 100}
-        tail["kv_cache_specs"] = {
-            "model.layers.1.self_attn.attn": next(iter(tail["kv_cache_specs"].values()))
-        }
-        profile = self.mod.build_fixed_block_memory_profile(
-            [head, tail], cfg, safety_margin_bytes=64
-        )
-        self.assertEqual(profile.pp_size, 2)
-        self.assertEqual(profile.devices[0].first_stage_bytes, 20)
-        self.assertEqual(profile.devices[1].last_stage_bytes, 30)
-        self.assertEqual(profile.devices[1].runtime_bytes, 400)
+    def test_pp2_pp3_preserve_endpoint_storage(self):
+        for size in (2, 3):
+            with self.subTest(size=size):
+                profile = self.mod.build_fixed_block_memory_profile(
+                    observations(size), config(size), safety_margin_bytes=64
+                )
+                self.assertEqual(profile.pp_size, size)
+                self.assertEqual(profile.devices[0].first_stage_bytes, 20)
+                self.assertEqual(profile.devices[-1].last_stage_bytes, 30)
+                self.assertEqual(profile.devices[-1].runtime_bytes, 400)
 
     def test_peer_budget_setting_cannot_be_replaced_with_head_setting(self):
         data = observations()

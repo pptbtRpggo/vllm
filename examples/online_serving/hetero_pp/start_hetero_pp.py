@@ -41,32 +41,33 @@ from check_cpu_gloo import (
 
 def argument_parser():
     parser = argparse.ArgumentParser(
-        description="Ascend PP 与 EdgeShard：双机 PP4 或单机/双机 PP2"
+        description="Ascend PP 与 EdgeShard：双机 PP4、三机 Gloo PP3 或单机/双机 PP2"
     )
     parser.add_argument("--head", help="主端 IPv4；单机 PP2 可省略")
     parser.add_argument("--peer", help="另一个节点 IPv4；单机 PP2 省略")
-    parser.add_argument("--pp-size", type=int, choices=(2, 4), default=4)
+    parser.add_argument("--middle", help="三机 Gloo PP3 的中间节点 IPv4")
+    parser.add_argument("--pp-size", type=int, choices=(2, 3, 4), default=4)
     parser.add_argument(
         "--transport",
         choices=("gloo", "hccl"),
-        help="PP4 默认 gloo；PP2 默认 hccl。HCCL 使用原生 mp 和 910B。",
+        help="PP3/PP4 默认 gloo；PP2 默认 hccl。HCCL 使用原生 mp 和 910B。",
     )
     parser.add_argument(
         "--head-soc",
         type=str.lower,
         choices=("910b", "310p"),
-        default="910b",
-        help="head 两张卡的型号，默认 910b",
+        help="head 型号，PP3 默认 310p，其他默认 910b",
     )
+    parser.add_argument("--middle-soc", type=str.lower, choices=("910b", "310p"))
     parser.add_argument(
         "--peer-soc",
         type=str.lower,
         choices=("910b", "310p"),
         default=None,
-        help="peer 两张卡的型号；gloo 默认 310p，hccl 默认 910b",
+        help="末端型号；双机 PP4 Gloo 默认 310p，其他默认 910b",
     )
     parser.add_argument(
-        "--model", required=True, type=Path, help="两端同路径的本地完整模型"
+        "--model", required=True, type=Path, help="各节点同路径的完整模型"
     )
     parser.add_argument(
         "--layers", help="各 stage 层数；原 910B→310P 默认 18,18,6,6，其他组合均分"
@@ -159,7 +160,6 @@ def argument_parser():
     parser.add_argument(
         "--profile-compute-timing",
         choices=("event", "host-sync"),
-        default="event",
         help="profiling 计算计时；host-sync 为所有 stage 使用逐层同步 CPU 计时",
     )
     parser.add_argument(
@@ -176,11 +176,14 @@ def parse_npu_core_fractions(value):
         fractions = [Fraction(part.strip()) for part in value.split(",")]
     except (ValueError, ZeroDivisionError):
         raise argparse.ArgumentTypeError(
-            "--npu-core-fractions 需要四个有效比例，例如 1,1,1/2,1/4"
+            "--npu-core-fractions 需要四个（PP4）、三个（PP3）或两个（PP2）有效比例"
         ) from None
-    if len(fractions) not in (2, 4) or any(not 0 < ratio <= 1 for ratio in fractions):
+    if len(fractions) not in (2, 3, 4) or any(
+        not 0 < ratio <= 1 for ratio in fractions
+    ):
         raise argparse.ArgumentTypeError(
-            "--npu-core-fractions 需要四个（PP4）或两个（PP2）比例，每项满足 0 < x <= 1"
+            "--npu-core-fractions 需要四个（PP4）、三个（PP3）或两个（PP2）比例，"
+            "每项满足 0 < x <= 1"
         )
     return tuple(map(str, fractions))
 
@@ -189,12 +192,37 @@ def _valid_sha256(value: str) -> bool:
     return len(value) == 64 and all(c in "0123456789abcdef" for c in value)
 
 
+def node_layout(args):
+    """Return ordered (address, SoC, number of local stages) entries."""
+    if args.pp_size == 3:
+        return [
+            (args.head, args.head_soc, 1),
+            (args.middle, args.middle_soc, 1),
+            (args.peer, args.peer_soc, 1),
+        ]
+    if args.peer is None:
+        return [(args.head, args.head_soc, args.pp_size)]
+    return [
+        (args.head, args.head_soc, args.pp_size // 2),
+        (args.peer, args.peer_soc, args.pp_size // 2),
+    ]
+
+
 def validate_options(args):
     if args.profile_ttft is not None:
         if args.profile_ttft < 1:
             raise ValueError("--profile-ttft 需要正整数并发数")
         args.profile = True
     args.transport = args.transport or ("hccl" if args.pp_size == 2 else "gloo")
+    if args.pp_size == 3:
+        if args.transport != "gloo" or not all((args.head, args.middle, args.peer)):
+            raise ValueError("三机 PP3 需要 Gloo 和 --head、--middle、--peer")
+        args.middle_soc = args.middle_soc or "910b"
+        if args.verify_overlap:
+            raise ValueError("--verify-overlap 需要 stage0/1 位于同一台机器")
+    elif args.middle or args.middle_soc:
+        raise ValueError("--middle 和 --middle-soc 仅用于三机 PP3")
+    args.head_soc = args.head_soc or ("310p" if args.pp_size == 3 else "910b")
     if args.pp_size == 2 and args.transport != "hccl":
         raise ValueError("PP2 使用原生 HCCL")
     if (args.pp_size == 4 or args.peer) and (not args.head or not args.peer):
@@ -203,7 +231,7 @@ def validate_options(args):
         args.npu_core_fractions is not None
         and len(args.npu_core_fractions) != args.pp_size
     ):
-        expected = "两个" if args.pp_size == 2 else "四个"
+        expected = {2: "两个", 3: "三个", 4: "四个"}[args.pp_size]
         raise ValueError(f"--npu-core-fractions 需要{expected}比例，与 PP stage 数一致")
     if args.verify_overlap and (args.profile or args.transport != "gloo"):
         raise ValueError("--verify-overlap 仅用于 Gloo 在线验证")
@@ -214,9 +242,11 @@ def validate_options(args):
     ):
         raise ValueError("--verify-overlap 需要至少 392 token 的模型上下文")
     if args.peer_soc is None:
-        args.peer_soc = "910b" if args.transport == "hccl" else "310p"
+        args.peer_soc = (
+            "910b" if args.transport == "hccl" or args.pp_size == 3 else "310p"
+        )
     if args.transport == "hccl" and (args.head_soc, args.peer_soc) != ("910b", "910b"):
-        raise ValueError("HCCL 模式当前只支持 910B；310P/910B 混用请用 PP4 Gloo")
+        raise ValueError("HCCL 模式当前只支持 910B；310P/910B 混用请用 Gloo")
     if args.transport != "hccl" and (
         args.async_scheduling is not None
         or args.enable_chunked_prefill is not None
@@ -237,6 +267,11 @@ def validate_options(args):
         args.expected_checkpoint_sha256
     ):
         raise ValueError("--expected-checkpoint-sha256 需要 64 位小写十六进制 SHA256")
+    if args.profile_compute_timing is None:
+        has_310p = "310p" in (args.head_soc, args.middle_soc, args.peer_soc)
+        args.profile_compute_timing = (
+            "host-sync" if args.profile and args.pp_size == 3 and has_310p else "event"
+        )
     if not args.profile and args.profile_compute_timing != "event":
         raise ValueError("--profile-compute-timing 仅用于 --profile")
     if args.profile:
@@ -257,7 +292,7 @@ def validate_options(args):
     for value in (args.block_size, args.num_gpu_blocks_override):
         if value is not None and value <= 0:
             raise ValueError("KV block 参数必须为正整数")
-    for name in ("head", "peer"):
+    for name in ("head", "middle", "peer"):
         value = getattr(args, name)
         if value is None:
             continue
@@ -267,8 +302,14 @@ def validate_options(args):
         setattr(args, name, str(address))
     if args.peer is not None and args.head == args.peer:
         raise ValueError("head 和 peer 不能相同")
-    if args.head and args.node_ip and args.node_ip not in (args.head, args.peer):
-        raise ValueError("本机 IP 必须是 head 或 peer")
+    if args.middle and args.middle in (args.head, args.peer):
+        raise ValueError("三机 PP3 需要三个不同的 IP")
+    if (
+        args.head
+        and args.node_ip
+        and args.node_ip not in (args.head, args.middle, args.peer)
+    ):
+        raise ValueError("本机 IP 必须属于配置的节点")
     coordination_port = args.master_port if args.transport == "hccl" else args.ray_port
     if (
         not 1024 <= coordination_port <= 65535
@@ -296,7 +337,7 @@ def validate_options(args):
     if type(total) is not int or total < args.pp_size:
         raise ValueError("模型 num_hidden_layers 必须为整数且至少等于 PP stage 数")
     if args.layers is None:
-        if (args.head_soc, args.peer_soc) == ("910b", "310p"):
+        if args.pp_size == 4 and (args.head_soc, args.peer_soc) == ("910b", "310p"):
             args.layers = "18,18,6,6"
         else:
             base, remainder = divmod(total, args.pp_size)
@@ -307,19 +348,20 @@ def validate_options(args):
     if len(counts) != args.pp_size or not all(
         s.isascii() and s.isdigit() and int(s) > 0 for s in counts
     ):
-        expected = "两个" if args.pp_size == 2 else "四个"
+        expected = {2: "两个", 3: "三个", 4: "四个"}[args.pp_size]
         raise ValueError(f"layers 需为{expected}正整数，与 PP stage 数一致")
     if sum(map(int, counts)) != total:
         raise ValueError("stage 层数之和必须等于模型 num_hidden_layers")
 
 
-def select_network(head, peer, interfaces, route_ip, interface=None):
+def select_network(head, peer, interfaces, route_ip, interface=None, middle=None):
     network = choose_network(head, interfaces, route_ip, interface)
-    expected = head if network["node_rank"] == 0 else peer
-    if network["node_ip"] != expected:
+    addresses = (head, middle, peer) if middle else (head, peer)
+    if network["node_ip"] not in addresses:
         raise ValueError(
-            "自动选择的本机地址不等于 head/peer；请核对 IP 或指定 --interface"
+            "自动选择的本机地址不属于配置的节点；请核对 IP 或指定 --interface"
         )
+    network["node_rank"] = addresses.index(network["node_ip"])
     return network
 
 
@@ -342,21 +384,14 @@ def make_launch(args, node_ip, python, environment, output=None):
     if args.peer is None:
         args.head = args.head or node_ip
     role = "head" if node_ip == args.head else "worker"
-    per_node = args.pp_size // (2 if args.peer else 1)
-    ips = (args.head,) * per_node + ((args.peer,) * per_node if args.peer else ())
-    socs = (args.head_soc.upper(),) * per_node + (
-        (args.peer_soc.upper(),) * per_node if args.peer else ()
-    )
+    layout = node_layout(args)
+    placement = [(ip, soc.upper()) for ip, soc, count in layout for _ in range(count)]
+    per_node = next(count for ip, _, count in layout if ip == node_ip)
     plan = {
         "timeout_s": args.startup_timeout,
         "stages": [
             {"node_ip": ip, "soc": soc, "layers": int(count)}
-            for ip, soc, count in zip(
-                ips,
-                socs,
-                args.layers.split(","),
-                strict=True,
-            )
+            for (ip, soc), count in zip(placement, args.layers.split(","), strict=True)
         ],
     }
     if args.npu_core_fractions is not None:
@@ -365,6 +400,8 @@ def make_launch(args, node_ip, python, environment, output=None):
                 stage["npu_core_fraction"] = ratio
     if args.pp_size == 2:
         plan["validation_mode"] = "910b_pp2"
+    elif args.pp_size == 3:
+        plan["validation_mode"] = "gloo_pp3"
     elif (args.head_soc, args.peer_soc) != ("910b", "310p"):
         plan["validation_mode"] = (
             "910b_only" if args.head_soc == args.peer_soc == "910b" else "explicit"
@@ -387,7 +424,7 @@ def make_launch(args, node_ip, python, environment, output=None):
         "start",
         "--num-cpus=4",
         "--num-gpus=0",
-        '--resources={"NPU":2}',
+        f'--resources={{"NPU":{per_node}}}',
         "--object-store-memory=268435456",
         "--disable-usage-stats",
         # Ray CLI's default 10002..19999 worker range includes our GCS port.
@@ -411,7 +448,7 @@ def make_launch(args, node_ip, python, environment, output=None):
             "--served-model-name",
             "hetero-model",
             "--pipeline-parallel-size",
-            "4",
+            str(args.pp_size),
             "--tensor-parallel-size",
             "1",
             "--dtype",
@@ -495,7 +532,7 @@ def profile_head_command(args, role):
         "TRACE_ROOT": str(args.trace_root),
         "PROFILE_COMPUTE_TIMING": args.profile_compute_timing,
         "PROFILE_TRANSPORT": args.transport,
-        "PROFILE_NNODES": "2" if args.peer else "1",
+        "PROFILE_NNODES": str(len(node_layout(args))),
         "PROFILE_PP_SIZE": str(args.pp_size),
     }
     environment.update(
@@ -822,22 +859,24 @@ def start_services(args, launch, environment, output, python):
         )
         print("Ray 保持运行；这不是模型推理通过回执。", flush=True)
         return 0
-    print("head Ray 已启动，等待两端各两张 NPU……", flush=True)
+    required = {ip: count for ip, _, count in node_layout(args)}
+    print(f"head Ray 已启动，等待各节点 NPU：{required}", flush=True)
     code = """
 import json, sys, time
 import ray
-address, head, peer, seconds = sys.argv[1:]
+address, required_json, seconds = sys.argv[1:]
+required = json.loads(required_json)
 ray.init(address=address)
 try:
     deadline = time.monotonic() + float(seconds)
     while True:
         nodes = {n['NodeManagerAddress']: n for n in ray.nodes() if n['Alive']}
-        if all(ip in nodes and nodes[ip]['Resources'].get('NPU', 0) >= 2
-               for ip in (head, peer)):
-            print(json.dumps({'ready_nodes': [head, peer]}))
+        if all(ip in nodes and nodes[ip]['Resources'].get('NPU', 0) >= count
+               for ip, count in required.items()):
+            print(json.dumps({'ready_nodes': list(required)}))
             break
         if time.monotonic() >= deadline:
-            raise TimeoutError('等待两端 NPU 资源超时')
+            raise TimeoutError(f'等待节点 NPU 资源超时：{required}')
         time.sleep(1)
 finally:
     ray.shutdown()
@@ -847,8 +886,7 @@ finally:
         "-c",
         code,
         environment["RAY_ADDRESS"],
-        args.head,
-        args.peer,
+        json.dumps(required),
         str(max(1, args.startup_timeout - 20)),
     ]
     rc, text = capture(command, environment, args.startup_timeout)
@@ -950,6 +988,7 @@ def main(argv=None):
                 interfaces,
                 route_ip,
                 args.interface or os.environ.get("GLOO_SOCKET_IFNAME"),
+                args.middle,
             )
             node_ip = network["node_ip"]
             if args.node_ip and node_ip != args.node_ip:
@@ -958,7 +997,9 @@ def main(argv=None):
             args.head = node_ip
         if node_ip == args.head and not args.profile:
             resolve_chat_template(args.chat_template)
-        local_devices = args.pp_size // (2 if args.peer else 1)
+        local_soc, local_devices = next(
+            (soc, count) for ip, soc, count in node_layout(args) if ip == node_ip
+        )
         env = prepare_environment(
             ROOT, os.environ, args.devices, device_count=local_devices
         )
@@ -1004,11 +1045,11 @@ def main(argv=None):
             time.monotonic() + args.startup_timeout,
             local_devices,
         )
-        expected = (args.head_soc if node_ip == args.head else args.peer_soc).upper()
+        expected = local_soc.upper()
         if inventory["soc"] != expected:
             raise ValueError(
                 f"本机应为 {expected}，实际是 {inventory['soc']}；"
-                "核对 IP 和 --head-soc/--peer-soc"
+                "请核对节点 IP 和对应的 SoC 参数"
             )
         env["GLOO_SOCKET_IFNAME"] = network["interface"]
         launch = make_launch(args, node_ip, python, env, output)

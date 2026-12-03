@@ -29,11 +29,13 @@ class PipelinePlan:
             raise ValueError("unknown pipeline plan fields")
         raw = value.get("stages", [])
         mode = value.get("validation_mode", "mixed")
-        if mode not in ("mixed", "910b_only", "explicit", "910b_pp2"):
+        if mode not in ("mixed", "910b_only", "explicit", "910b_pp2", "gloo_pp3"):
             raise ValueError("unknown validation_mode")
         if mode == "910b_pp2" and len(raw) != 2:
             raise ValueError("910B PP2 requires two stages")
-        if mode != "910b_pp2" and len(raw) != 4:
+        if mode == "gloo_pp3" and len(raw) != 3:
+            raise ValueError("Gloo PP3 requires three stages")
+        if mode not in ("gloo_pp3", "910b_pp2") and len(raw) != 4:
             raise ValueError("first backend requires four stages")
         stages = []
         for item in raw:
@@ -62,7 +64,9 @@ class PipelinePlan:
         if mode == "910b_pp2" and any(s.soc != "910B" for s in stages):
             raise ValueError("910B PP2 requires two 910B devices")
         expected = ["910B", "910B", "310P", "310P"] if mode == "mixed" else ["910B"] * 4
-        if mode != "910b_pp2" and not (
+        if mode == "gloo_pp3" and len({s.node_ip for s in stages}) != 3:
+            raise ValueError("Gloo PP3 requires one stage per node")
+        if mode not in ("gloo_pp3", "910b_pp2") and not (
             stages[0].node_ip == stages[1].node_ip
             and stages[2].node_ip == stages[3].node_ip
             and stages[0].node_ip != stages[2].node_ip

@@ -91,7 +91,7 @@ def config():
     )
 
 
-def memory_profile():
+def memory_profile(pp_size=4):
     from vllm.distributed.pp_memory import DeviceMemory, PPMemoryProfile
 
     scope = dict(
@@ -107,10 +107,59 @@ def memory_profile():
         gpu_memory_utilization=0.9,
     )
     devices = tuple(
-        DeviceMemory(rank, 0, 1_000_000, (1,) * 8, (1,) * 8, 0, 0, 0, 0, 0, 0, 1, 1)
-        for rank in range(4)
+        DeviceMemory(
+            rank,
+            0,
+            1_000_000,
+            (1,) * (2 * pp_size),
+            (1,) * (2 * pp_size),
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            1,
+            1,
+        )
+        for rank in range(pp_size)
     )
-    return PPMemoryProfile(8, 4, 1, scope, devices)
+    return PPMemoryProfile(2 * pp_size, pp_size, 1, scope, devices)
+
+
+def add_ack_windows(row, rank):
+    for key, src in (("send", rank), ("recv", rank - 1)):
+        start, end = row[f"{key}_start_ns"], row[f"{key}_end_ns"]
+        if start is None:
+            continue
+        identity = dict(
+            session=row["trace_session"],
+            step=row["step"],
+            batch_id=row["batch_id"],
+            src_rank=src,
+            dst_rank=src + 1,
+            payload_bytes=8,
+        )
+        window = dict(
+            ready_start_ns=start,
+            ready_end_ns=start,
+        )
+        if key == "send":
+            window.update(
+                ready_received=True,
+                done_received=True,
+                start_ns=start,
+                end_ns=end + 100,
+            )
+        else:
+            window.update(
+                ready_sent=True,
+                done_sent=True,
+                data_ready_ns=end,
+                done_start_ns=end,
+                done_end_ns=end + 10,
+            )
+        row[f"{key}_ack"] = dict(protocol=1, identity=identity, **window)
 
 
 class FixtureEngine:
@@ -136,10 +185,9 @@ class FixtureEngine:
         cfg = config()
         cfg.parallel_config.pipeline_parallel_size = self.pp_size
         cfg.model_config.get_total_num_hidden_layers = lambda: 2 * self.pp_size
-        if self.pp_size == 2:
-            cfg.model_config.hf_config.to_json_string = (
-                lambda: '{"num_hidden_layers":4}'
-            )
+        cfg.model_config.hf_config.to_json_string = lambda: json.dumps(
+            {"num_hidden_layers": 2 * self.pp_size}, separators=(",", ":")
+        )
         model_sha = hashlib.sha256(
             cfg.model_config.hf_config.to_json_string().encode()
         ).hexdigest()
@@ -153,7 +201,7 @@ class FixtureEngine:
         reports = [
             dict(
                 rank=r,
-                soc="910B",
+                soc=layout["stages"][r]["soc"],
                 node_ip=layout["stages"][r]["node_ip"],
                 layers=[r * 2, r * 2 + 2],
                 identity={"node_id": "node" + str(r // 2), "device_id": r % 2},
@@ -373,6 +421,86 @@ class ProfileControllerTests(unittest.TestCase):
                 skip_run=True,
                 compute_timing="event",
             )
+
+    def test_pp3_gloo_profile_keeps_two_ack_hops_and_middle_quota(self):
+        layout = {
+            "validation_mode": "gloo_pp3",
+            "stages": [
+                {"node_ip": "10.0.0.1", "soc": "310P", "layers": 2},
+                {
+                    "node_ip": "10.0.0.2",
+                    "soc": "910B",
+                    "layers": 2,
+                    "npu_core_fraction": "1/2",
+                },
+                {"node_ip": "10.0.0.3", "soc": "910B", "layers": 2},
+            ],
+        }
+
+        class ThreeHostEngine(FixtureEngine):
+            def generate(self, *args, **kwargs):
+                super().generate(*args, **kwargs)
+                for rank, rows in enumerate(self.rows):
+                    row = rows[-1]
+                    row.update(
+                        compute_timing="host-sync",
+                        comm_timing="ack",
+                        timing_source="synchronized_host_perf_counter",
+                        execute_compute_ms=3.0,
+                        sample_compute_ms=0.0,
+                        execute_device_ms=None,
+                        sample_device_ms=None,
+                    )
+                    add_ack_windows(row, rank)
+                    if rank == 1:
+                        row["send_ack"]["end_ns"] += 1000
+
+            def collective_rpc(self, method, *args, **kwargs):
+                result = super().collective_rpc(method, *args, **kwargs)
+                if method == "flush_pp_profile":
+                    for receipt in result:
+                        receipt.update(compute_timing="host-sync", comm_timing="ack")
+                return result
+
+        engine = ThreeHostEngine(layout=layout)
+        for rank, report in enumerate(engine.worker_reports):
+            report["identity"] = {"node_id": str(rank), "device_id": 0}
+        engine.worker_reports[1]["npu_core_limit"] = {"fraction": "1/2"}
+        args = engine_args()
+        args.pipeline_parallel_size = 3
+        self.mod.profile_pp_partition(
+            dump_dir=self.directory,
+            hetero_plan=layout,
+            engine_args=args,
+            llm_factory=lambda: engine,
+            memory_profile=memory_profile(3),
+            collect_only=True,
+            num_prompts=1,
+            input_len=2,
+            output_len=1,
+            num_iters=1,
+            num_iters_warmup=1,
+            compute_timing="host-sync",
+        )
+        plan = self.mod.profile_pp_partition(
+            dump_dir=self.directory,
+            hetero_plan=layout,
+            skip_run=True,
+            objective="latency",
+            workload_kind="prefill",
+        )
+        assert len(plan.partitions) == 3 and sum(plan.partitions) == 6
+        hops = [stage.t_comm_out_ms for stage in plan.rank_costs]
+        self.assertAlmostEqual(hops[0], 0.0011)
+        self.assertAlmostEqual(hops[1], 0.0021)
+        assert hops[2] is None
+        recommendation = json.loads(
+            (self.directory / "recommended_hetero_plan.json").read_text()
+        )
+        assert recommendation["stages"][1]["npu_core_fraction"] == "1/2"
+        assert "--pipeline-parallel-size 3" in self.mod.format_serve_command(
+            plan, self.directory
+        )
 
     def test_requested_host_sync_rejects_workers_that_silently_use_events(self):
         engine = FixtureEngine()
@@ -605,40 +733,7 @@ class ProfileControllerTests(unittest.TestCase):
                 for rank, rows in enumerate(self.rows):
                     row = rows[-1]
                     row.update(transport="native_hccl", comm_timing="ack")
-                    for key, src in (("send", rank), ("recv", rank - 1)):
-                        start, end = row[f"{key}_start_ns"], row[f"{key}_end_ns"]
-                        if start is None:
-                            continue
-                        identity = dict(
-                            session=row["trace_session"],
-                            step=row["step"],
-                            batch_id=row["batch_id"],
-                            src_rank=src,
-                            dst_rank=src + 1,
-                            payload_bytes=8,
-                        )
-                        window = dict(
-                            ready_start_ns=start,
-                            ready_end_ns=start,
-                        )
-                        if key == "send":
-                            window.update(
-                                ready_received=True,
-                                done_received=True,
-                                start_ns=start,
-                                end_ns=end + 100,
-                            )
-                        else:
-                            window.update(
-                                ready_sent=True,
-                                done_sent=True,
-                                data_ready_ns=end,
-                                done_start_ns=end,
-                                done_end_ns=end + 10,
-                            )
-                        row[f"{key}_ack"] = dict(
-                            protocol=1, identity=identity, **window
-                        )
+                    add_ack_windows(row, rank)
 
             def collective_rpc(self, method, args=(), **kwargs):
                 if method == "start_native_pp_profile":

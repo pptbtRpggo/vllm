@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Profile CPU/Gloo or native HCCL PP, then plan a fixed-order layer split.
 
-Collection admits fixed PP4 and native HCCL PP2 with per-layer measurements.
+Collection admits fixed PP4, Gloo PP3 and native HCCL PP2 with per-layer measurements.
 The controller writes a
 bound manifest; offline planning refuses unbound old traces. A DP result is a
 candidate under measured-cost and supplied-memory assumptions, not a measured
@@ -47,6 +47,12 @@ _TRACE_ENV = (
 )
 _TRANSPORT = "cpu_gloo"
 _NATIVE_TRANSPORT = "native_hccl"
+
+
+def _validate_profile_topology_size(pp_size, transport):
+    supported = (2, 4) if transport == "hccl" else (3, 4)
+    if pp_size not in supported:
+        raise ValueError("profiling requires PP4, Gloo PP3 or native HCCL PP2")
 
 
 def _sha(path: Path) -> str:
@@ -252,10 +258,7 @@ def validate_profile_args(args: Any) -> None:
     if getattr(args, "skip_run", False) and not getattr(args, "trace_dir", None):
         raise ValueError("--trace-dir is required with --skip-run")
     pp_size = getattr(args, "pipeline_parallel_size", 4)
-    if pp_size != 4 and not (
-        pp_size == 2 and getattr(args, "pp_transport", None) == "hccl"
-    ):
-        raise ValueError("profiling requires PP4 or native HCCL PP2")
+    _validate_profile_topology_size(pp_size, getattr(args, "pp_transport", None))
     if getattr(args, "tensor_parallel_size", 1) != 1:
         raise ValueError("profiling requires TP=1")
     if getattr(args, "compute_model", "layer-measured") != "layer-measured":
@@ -734,7 +737,7 @@ def _load_bound_manifest(directory, topology, transport=None):
         or expected_transport not in (_TRANSPORT, _NATIVE_TRANSPORT)
         or manifest.get("transport") != expected_transport
         or (
-            expected_transport == _NATIVE_TRANSPORT
+            (expected_transport == _NATIVE_TRANSPORT or len(topology["stages"]) == 3)
             and manifest.get("comm_timing") != "ack"
         )
         or manifest.get("topology_sha256") != _digest(topology)
@@ -995,14 +998,17 @@ def profile_pp_partition(
     if pp_transport is not None and pp_transport not in transports:
         raise ValueError("unknown PP transport")
     transport = transports.get(pp_transport, _TRANSPORT)
+    _validate_profile_topology_size(pp_size, pp_transport)
     if transport == _NATIVE_TRANSPORT:
         if any(s["soc"] != "910B" for s in topology["stages"]):
             raise ValueError("native HCCL profiling requires 910B devices")
         if comm_timing == "shared-clock":
             raise ValueError("native HCCL profiling requires ACK timing")
         comm_timing = "ack"
-    elif pp_size != 4:
-        raise ValueError("PP2 profiling requires native HCCL")
+    elif pp_size == 3:
+        if comm_timing == "shared-clock":
+            raise ValueError("cross-host Gloo PP3 profiling requires ACK timing")
+        comm_timing = "ack"
     if comm_timing not in (None, "shared-clock", "ack"):
         raise ValueError("unknown communication timing")
     if compute_timing not in (None, "event", "host-sync"):
@@ -1277,7 +1283,7 @@ def format_serve_command(plan: PPPartitionPlan, dump_dir=None) -> str:
         "--model",
         scope["model"],
         "--pipeline-parallel-size",
-        "4",
+        str(len(raw["stages"])),
         "--tensor-parallel-size",
         "1",
         "--enforce-eager",

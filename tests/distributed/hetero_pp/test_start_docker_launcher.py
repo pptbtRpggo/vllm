@@ -195,6 +195,85 @@ def test_pp2_vnpu_docker_launches_the_correct_local_ranks(
         assert ("--headless" in command) == (rank == "1")
 
 
+@pytest.mark.parametrize("ip, soc", [("53", "310p"), ("55", "910b"), ("54", "910b")])
+@pytest.mark.parametrize("profile", [False, True])
+def test_pp3_one_device_per_host_through_both_launchers(environment, ip, soc, profile):
+    environment["TEST_LOCAL_IP"] = "141.147.135." + ip
+    model = Path(environment["TEST_MODEL"])
+    (model / "config.json").write_text(
+        '{"architectures":["Qwen2ForCausalLM"],"num_hidden_layers":28}'
+    )
+    args = ["--pp-size", "3", "--middle", "55", "--npu-core-fractions", "1,1/2,1"]
+    if profile:
+        args.append("--profile")
+    result = invoke(environment, *args, "--devices", "6", "--dry-run")
+    assert result.returncode == 0, result.stderr
+    docker = shlex.split(result.stdout)
+    assert [
+        p
+        for p in docker
+        if p.startswith("/dev/davinci") and p != "/dev/davinci_manager"
+    ] == ["/dev/davinci6"]
+    assert ("seccomp=unconfined" in docker) == (soc == "310p")
+    image = next(arg for arg in docker if arg.startswith("quay.io/"))
+    assert ("310p" in image) == (soc == "310p")
+    assert "GLOO_SOCKET_IFNAME=enp3s0" in docker
+    inner = docker[docker.index("hetero-pp") + 1 :]
+    inner[inner.index("--model") + 1] = str(model)
+    result = subprocess.run(
+        [
+            "bash",
+            str(SCRIPT.with_name("start_hetero_pp.sh")),
+            *inner,
+            "--python",
+            sys.executable,
+            "--dry-run",
+        ],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    launch = json.loads(result.stdout)
+    assert launch["plan"]["validation_mode"] == "gloo_pp3"
+    stages = launch["plan"]["stages"]
+    assert [
+        (
+            s["node_ip"].split(".")[-1],
+            s["soc"],
+            s["layers"],
+            s.get("npu_core_fraction", "1"),
+        )
+        for s in stages
+    ] == [("53", "310P", 10, "1"), ("55", "910B", 9, "1/2"), ("54", "910B", 9, "1")]
+    assert '--resources={"NPU":1}' in launch["ray_command"]
+    assert ("--head" in launch["ray_command"]) == (ip == "53")
+    if ip == "53" and profile:
+        assert launch["profile_environment"]["PROFILE_PP_SIZE"] == "3"
+        assert launch["profile_environment"]["PROFILE_COMPUTE_TIMING"] == "host-sync"
+        assert launch["profile_command"][-1].endswith("profile_edgeshard.sh")
+    elif ip == "53":
+        serve = launch["serve_command"]
+        assert serve[serve.index("--pipeline-parallel-size") + 1] == "3"
+    else:
+        assert launch["serve_command"] is None and launch["profile_command"] is None
+
+
+@pytest.mark.parametrize(
+    "args,reason",
+    [
+        ([], "需要 --middle"),
+        (["--middle", "54"], "三个不同的 IP"),
+        (["--middle", "55", "--head", "invalid"], "无效 IPv4"),
+        (["--middle", "55", "--transport", "hccl"], "使用 Gloo"),
+        (["--middle", "55", "--devices", "0,1"], "一个设备号"),
+    ],
+)
+def test_pp3_rejects_inconsistent_topology(environment, args, reason):
+    result = invoke(environment, "--pp-size", "3", *args, "--dry-run")
+    assert result.returncode != 0 and reason in result.stderr
+
+
 @pytest.mark.parametrize("local", ["141.147.135.53", "141.147.135.54"])
 def test_docker_forwards_overlap_flag_on_both_hosts(environment, local):
     environment["TEST_LOCAL_IP"] = local

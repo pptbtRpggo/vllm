@@ -109,8 +109,8 @@ def build_fixed_block_memory_profile(
     if cache.kv_cache_memory_bytes is not None:
         raise ValueError("fixed-byte KV overrides are not supported")
     pp_size = parallel.pipeline_parallel_size
-    if pp_size not in (2, 4) or parallel.tensor_parallel_size != 1:
-        raise ValueError("automatic envelope requires PP2 or PP4 with TP1")
+    if pp_size not in (2, 3, 4) or parallel.tensor_parallel_size != 1:
+        raise ValueError("automatic envelope requires PP2, PP3 or PP4 with TP1")
     if scope["dtype"] != "float16" or model.quantization is not None:
         raise ValueError("automatic envelope supports unquantized FP16 only")
     if model.hf_config.architectures not in (
