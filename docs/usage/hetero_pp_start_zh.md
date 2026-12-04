@@ -271,6 +271,96 @@ master 的目录汇总全部四个 rank。需要换目录时用 `--trace-root /�
 先核对输出正确性，再用 [EvalScope](hetero_pp_evalscope_zh.md) 与原分区对照测性能。
 DP 推荐不代表已经实测更快。详情见 [profiling 指南](edgeshard_v023_zh.md)。
 
+### 按 P90 或 P99 TTFT 选择分层
+
+在正式启动命令后加 `--profile-ttft 16` 即可采集并推荐 P90 切分。默认回放 150 条请求，每条输出一个 token。
+多 token 或 P99 示例为 `--profile-ttft 16 --output-tokens 8 --ttft-metric p99 --profile-requests 300`。
+结果位于本轮目录的 `ttft_plan.json`，推荐层数在 `optimum.partition`。采样、日志和离线重算见 [TTFT 分层说明](edgeshard_v023_zh.md#按目标并发推荐-ttft-分层)。
+
+### 按在线并发和输出长度选择分层
+
+沿用正式部署的模型、设备、拓扑、核心比例和组批参数，将原命令的
+`--profile` 换成 `--profile-closed-loop 24:96 --output-tokens 8`。
+这里的目标负载为并发 24，共 96 条请求，每条输入 64 token，固定输出 8 token。
+每台机器照常运行同一组拓扑参数，head 会输出预测平均 TTFT 最低的分层。
+
+采集仍用 32 条预热和 64 条独立正式请求。独立的校准进程先把同一组请求入队，再允许调度。
+输出多个 token 时，校准器在有多个候选轮次时保留最宽的一轮完整 prefill，
+其余多请求轮次先发一部分，收到首 token 后再加入余下请求，以采集混合批。
+规划器对每种候选分层单独模拟调度。
+首 token 到达客户端时计 TTFT，完整响应结束后补下一条请求。
+
+已有采样后，可以在 head 离线更换目标负载，无需再加载模型：
+
+```bash
+bash examples/online_serving/hetero_pp/start_hetero_pp_docker.sh \
+  --replan-ttft /实际路径/edgeshard_本轮 24:96 48:600 \
+  --closed-loop --output-tokens 8
+```
+
+要查看预测中每一批有哪些请求，可在这条离线命令末尾加 `--explain-batches`。
+若每条请求长度不同，将固定长度参数换成 `--request-lengths lengths.json`。
+文件按实际发送顺序记录每条的输入、输出 token 数，例如
+`[{"prompt":32,"output":1},{"prompt":64,"output":12}]` 对应两条请求。
+每组并发使用相同的列表长度和顺序。输出长度可取自历史压测或明确指定的目标工作负载。
+结果保留该列表及文件 SHA256。
+结果 JSON 的 `predicted_batches` 按派发顺序给出请求下标（从 0 开始）、每条请求本步的
+query / prefill token 数、已有上下文长度、各 stage 的起止和交接起止时间。
+`predicted_requests` 按同一下标给出发送、收到首 token 和完整响应时间。
+所有时间均为自这一轮开始的毫秒数，仅对最终推荐分层导出。
+
+JSON 中 `partition` 给出推荐层数，`ranking` 按预测平均 TTFT 排序，
+`phase_shape_counts` 给出各阶段实测过的不同批形状数。
+`measured_batch_widths` 按 prefill、decode、mixed 列出该批有几条请求，以及正式采样时出现了几批。
+例如 `"prefill": {"1": 10}` 表示只测到 10 个单请求纯 prefill 批。预测更宽的纯 prefill 批时依赖外推。
+遇到缺少相应阶段样本的负载，规划器会指出缺少 prefill、decode 或 mixed。
+默认主机各项延迟取零；如果测过同一服务的入队、派发和响应开销，
+可在离线命令加 `--host-timing 文件.json`，键名及单位见结果的
+`host_timing_ms`。耗时模型在已测形状附近插值，超出采样范围时依赖近邻估计。
+
+同一负载测过多轮时，`--host-timing` 也接受如下结构。每项代表一轮测到的主机时序，
+规划器对每种切分分别生成各轮批次，再按权重对预测平均 TTFT 求平均。以下数字仅演示格式。
+
+```json
+{"scenarios": [
+  {"weight": 1, "host": {"ingress_ms": 3, "mixed_result_ms": 8}},
+  {"weight": 1, "host": {"ingress_ms": 7, "mixed_result_ms": 10}}
+]}
+```
+
+`prefill_result_ms`、`mixed_result_ms`、`decode_result_ms` 表示对应批型从设备计算结束到结果可用的
+额外等待，stage 可在这段时间接下一批。若另有实测的客户端发送到引擎可调度之间的时间，
+可在每项中添加 `admission`。首轮第 (i) 条请求的入队延迟为
+`initial_ms + i × initial_per_position_ms`。一个批结束 (k) 条完整响应后，
+第 (j) 条补发请求的入队延迟为
+`refill_ms + (k−1) × refill_per_other_completion_ms + j × refill_per_position_ms`。
+下标从零开始。这五个非负系数替代该轮 host 的 `ingress_ms` 与 `admit_gap_ms`。
+各分层根据自身预测的完成事件决定何时补发以及补发几条；
+加 `--explain-batches` 后可在结果的 `timing_scenarios` 中查看每一轮的批组成和时间。
+
+若另有同一模型、同一设备配置的普通服务逐批记录，可以用它分别校准纯 prefill、
+混合批和纯 decode 的服务时间。下面用一份记录重算两种负载，只在 CPU 上运行。
+
+```bash
+bash examples/online_serving/hetero_pp/start_hetero_pp_docker.sh \
+  --replan-ttft "$TRACE" 16:64 32:128 --closed-loop \
+  --calibration-table "$TABLE" --explain-batches --exact-model
+```
+
+`TRACE` 是已完成的设备 profile 目录。`TABLE` 是另外采集的普通服务 JSON，
+顶层包含 `profile_manifest_sha256`、`concurrency`、按发送顺序排列的
+`workload` 和 `references`。每个参考分层记录 `partition` 和 `waves`，
+每轮含 `label`、每条请求的 `client_send_ready_first_done_ms`
+（发出、进入引擎队列、收到首 token、完整响应结束），以及 `batches`。
+每批含 `dispatch_ms`、`return_ms` 和 `scheduled`，后者逐条记录
+`[请求下标, 本步 token 数]`。各时间都以同一轮的同一时刻为零点，单位为毫秒。
+仅有设备 profile 或 EvalScope 汇总表时，缺少这份记录。
+
+规划时，每个候选分层独立决定每条完整响应何时结束，再补发下一条请求。
+有表时直接取其中的发送至入队延迟，其他主机时序仍可用 `--host-timing` 指定。
+省略目标长度时按参考轮的输入、输出长度顺序循环取样。新并发超过实测并发时，
+首轮多出的请求按实测平均发送间隔外推。跨并发的分层排名需要独立压测核对。
+
 ### 只进入 Bash 调试
 
 在原宿主机命令后加 `--shell`，或执行（IP 改成实际值）：

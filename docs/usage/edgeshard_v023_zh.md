@@ -526,50 +526,33 @@ HTTP 是最后的服务复验，不能替代前面的 profiler 完整性和 prof
 不能当最终方案；不同轮次的候选变化也不证明稳定最优。
 仍未验证 Qwen2、310P、跨物理主机网络或性能收益。
 
-## 固定组批下最小化平均 TTFT（离线）
+## 按目标并发推荐 TTFT 分层
 
-**从原启动脚本直接使用。** 在原先跑通的命令中，把 `--profile` 换成
-`--profile-ttft 48` 即可按客户端并发 48 规划。单机只运行一次，双机两端
-使用相同模式。保留原模型、设备、传输方式、限核和计算计时选项。
-head 的 Python 需要提供 `scipy.optimize.milp`（SciPy ≥ 1.9）。
+在已经跑通的部署命令后加 `--profile-ttft 48`。默认按并发 48、150 条请求、每条输出一个 token 的预测 P90 TTFT 选层。
+例如 `--profile-ttft 48 --ttft-metric p99 --profile-requests 300 --output-tokens 8` 改为优化 300 条请求的 P99。目标可选 `p90`、`p99`、`mean`。各节点沿用部署时相同的设备、分层、传输及组批配置。
 
-采集沿用 32 条预热、64 条正式输入，每条输入 64 token、输出一个 token。
-每轮提交的请求数受客户端并发、`--max-num-seqs` 和 token budget 约束。
-采集包含单请求以覆盖尾批。规划时用实测过的批大小拼出 150 条请求，优先取
-能拼满剩余请求的最大批。并发 48 表示客户端最多有 48 条请求同时在途；
-例如服务端 `--max-num-seqs 4` 时仍然最多按 4 条请求同时入场建模。
-这是固定组批假设，实际 GSM8K 的输入长度与组批可不同。
+采集使用 32 条独立预热和 64 条正式合成请求，输入长度循环取 16、32、48、64 token。校准器按目标并发、序列上限和 token budget 设置批宽，同时采较小和相邻批宽。多 token 输出时，在部分轮次的 decode 期间加入新请求，以获取混合批。对每卡、每个实际观察到的阶段，分别拟合每层耗时随本批 query token 数的变化，单列固定开销并拟合每条链路耗时。每个成本模型都能查到采样数、token 范围和拟合误差。
 
-head 打印推荐的 `--layers` 和复测容量参数，详细结果在本轮
-`profiles/edgeshard_*/ttft_plan.json` 的 `optimum.partition`。
-结束 profile 后，分别用均分层数与推荐层数启动普通服务。两轮使用相同设备顺序、
-算力额度、容量、模板和计时以外的执行配置。每次 API 就绪后，在能访问
-head 服务的 EvalScope 环境里运行同一条命令：
+规划器保留设备顺序，在显存模型允许的全部连续切分上分别重算组批、首 token 和完成时间。每个请求收到完整输出才补发。TTFT 从本地客户端提交计到首 token，主机时延取自校准时记录的本地引擎调用；HTTP 和生产流量到达波动仍需用普通服务实测。P90/P99 对逐请求 TTFT 取 nearest rank。合成输入与 GSM8K 的实际长度分布可能不同。
 
-```bash
-bash examples/online_serving/hetero_pp/benchmark_gsm8k.sh \
-  --parallel 48 --number 150 --warmup-num 0 --max-tokens 1
-```
+head 输出推荐 `--layers` 和本轮目录。主要文件如下。
 
-用成功/失败数确认两轮样本可比，再看客户端平均 TTFT；P90/P99 可另外比较。
-原来的 `--profile` 仍然生成 EdgeShard 的 latency DP 结果。
+| 文件 | 内容 |
+| --- | --- |
+| `ttft_plan.json` | `optimum.partition` 为推荐切分，`ranking_ms` 给出每个可行切分的均值、P90 和 P99。`optimum` 和 `comparisons[0]` 保存推荐切分与采样切分的逐批和逐请求预测。每批记录相同 token 组成的实测次数；`calibration_batch_errors` 可按 batch ID 查各 stage 的预测值、实测值和两者之差 |
+| `ttft_calibration_clients.json` | 每条正式输入的提交、入队、每批成员及派发、结果返回、首 token 和完成的本地单调时钟记录；客户端请求与引擎内部 ID 可对应 |
+| `pp_stage_pp*_tp0.jsonl` | 每批实测 shape、每层耗时及有向链路时间，与调度记录使用相同 batch ID |
 
-**同一份采样可以在 head 宿主机上重算多组并发和请求数。** 在项目根目录运行：
+已有本版采样，可在 head 直接重算多个负载，无需重新加载模型。
 
 ```bash
 bash examples/online_serving/hetero_pp/start_hetero_pp_docker.sh \
-  --replan-ttft /实际日志目录/profiles/edgeshard_本轮 12:150 96:300 48:600
+  --replan-ttft /实际日志目录/profiles/edgeshard_本轮 12:150 96:300 48:600 --ttft-metric p99
 ```
 
-`96:300` 表示客户端并发 96、共 300 条模拟请求。脚本启动一个 CPU 规划容器，
-只读加载已完成的 trace 和内存配置，核对 rank 文件与内存配置的 SHA256。
-无需启动 peer、Ray 或推理服务。使用自定义采集镜像时在命令末尾加
-`--image 镜像名`，其中的 Python 需要有 SciPy ≥ 1.9。
-终端逐组打印推荐层数、预测平均 TTFT 和实际用于规划的批大小。
-结果保存在打印出的宿主机目录 `$HOME/vllm_hetero_pp_logs/ttft_replan_*/`，
-每组一份 JSON。可用 `--log-dir 目录` 指定输出根目录。
-若采样中最大的批是 12 条，并发 96 的规划仍只使用已采到的批大小，
-要比较更大单批的效果，需要相应大小的采样。
+输出长度沿用采样配置。扩大并发时，查看 `batches_outside_measured_token_range` 判断有多少批使用了采样范围外的估值。旧采样仍可使用原离线固定组批入口，`--profile` 仍走原 EdgeShard latency DP。
+
+### 旧采样的固定组批模型
 
 已有逐层 prefill trace 时，可以固定 batch 顺序，比较不同切分下所有请求的平均首 token 延迟。入口使用 SciPy 的 HiGHS 混合整数求解器（SciPy ≥ 1.9），按原设备顺序分配连续层，并检查原有显存约束。以下命令在仓库根目录运行。
 

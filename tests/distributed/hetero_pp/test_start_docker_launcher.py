@@ -57,6 +57,54 @@ def test_offline_replan_needs_only_trace_and_scenarios(tmp_path):
     assert not logs.exists()
 
 
+def test_closed_loop_exact_solver_reaches_offline_container(tmp_path):
+    result = subprocess.run(
+        [
+            "bash",
+            str(SCRIPT),
+            "--replan-ttft",
+            str(tmp_path),
+            "24:96",
+            "--closed-loop",
+            "--exact-model",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert shlex.split(result.stdout)[-3:] == [
+        "24:96",
+        "--closed-loop",
+        "--exact-model",
+    ]
+
+
+def test_offline_replay_mounts_workload_and_host_clocks_separately(tmp_path):
+    sizes, clocks = tmp_path / "request lengths.json", tmp_path / "clock.json"
+    for path in (sizes, clocks):
+        path.write_text("[]")
+    cmd = [
+        "bash",
+        str(SCRIPT),
+        "--replan-ttft",
+        str(tmp_path),
+        "2:3",
+        "--closed-loop",
+        "--request-lengths",
+        str(sizes),
+        "--host-timing",
+        str(clocks),
+        "--dry-run",
+    ]
+    result = subprocess.run(cmd, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    tokens = shlex.split(result.stdout)
+    assert f"type=bind,src={sizes},dst=/work/request_lengths.json,readonly" in tokens
+    assert f"type=bind,src={clocks},dst=/work/host_timing.json,readonly" in tokens
+    assert tokens[tokens.index("--request-lengths") + 1] == "/work/request_lengths.json"
+
+
 @pytest.mark.parametrize("cases", [[], ["0:300"], ["48:0"], ["48"], ["--profile"]])
 def test_offline_replan_rejects_invalid_cases_before_docker(tmp_path, cases):
     result = subprocess.run(

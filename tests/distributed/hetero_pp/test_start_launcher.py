@@ -47,6 +47,36 @@ def test_ttft_profile_enables_gloo_collection_without_second_flag(model):
     assert launch["profile_environment"]["PROFILE_TTFT_CONCURRENCY"] == "48"
 
 
+def test_closed_loop_profile_load_reaches_head(model):
+    result = invoke(model, "--profile-closed-loop", "24:96", "--output-tokens", "8")
+    assert result.returncode == 0, result.stderr
+    launch = json.loads(result.stdout)
+    assert launch["serve_command"] is None
+    assert launch["profile_environment"]["PROFILE_CLOSED_LOOP"] == "24:96"
+    assert launch["profile_environment"]["PROFILE_OUTPUT_TOKENS"] == "8"
+
+
+def test_ttft_profile_forwards_tail_objective_and_lengths(model):
+    result = invoke(
+        model,
+        "--profile-ttft",
+        "48",
+        "--output-tokens",
+        "8",
+        "--ttft-metric",
+        "p99",
+        "--profile-requests",
+        "300",
+    )
+    assert result.returncode == 0, result.stderr
+    env = json.loads(result.stdout)["profile_environment"]
+    assert (
+        env["PROFILE_TTFT_METRIC"],
+        env["PROFILE_OUTPUT_TOKENS"],
+        env["PROFILE_TTFT_REQUESTS"],
+    ) == ("p99", "8", "300")
+
+
 @pytest.mark.parametrize("profile", [(), ("--profile",)])
 def test_core_fractions_bind_to_the_same_stage_plan_for_serving_and_profile(
     model, profile

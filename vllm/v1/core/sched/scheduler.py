@@ -1794,6 +1794,22 @@ class Scheduler(SchedulerInterface):
 
         scheduler_output.num_invalid_spec_tokens = num_invalid_spec_tokens
 
+    def waiting_for_pipeline_output(self) -> bool:
+        # Called only for synchronous PP with work already in flight. Worker
+        # cleanup (e.g. finished_req_ids) is retained for the next schedule().
+        return (
+            self.connector is None
+            and self.ec_connector is None
+            and not self.waiting
+            and not self.skipped_waiting
+            and bool(self.running)
+            and all(
+                req.num_computed_tokens == req.num_tokens_with_spec
+                and not req.num_output_placeholders
+                for req in self.running
+            )
+        )
+
     def get_request_counts(self) -> tuple[int, int]:
         """Returns (num_running_reqs, num_waiting_reqs)."""
         return len(self.running), len(self.waiting) + len(self.skipped_waiting)

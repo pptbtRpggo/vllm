@@ -20,6 +20,7 @@ import random
 import shlex
 import sys
 import tempfile
+import time
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -80,6 +81,8 @@ class ProfileWorkload:
     warmup_prompts: list[dict[str, list[int]]] | None = None
     iteration_prompts: list[list[dict[str, list[int]]]] | None = None
     warmup_iteration_prompts: list[list[dict[str, list[int]]]] | None = None
+    staggered: bool = False
+    ttft_calibration: bool = False
 
     def warmup_batches(self) -> list[list[dict[str, list[int]]]]:
         """Return the warmup rounds, accepting a single reusable legacy batch."""
@@ -100,6 +103,8 @@ def build_profile_workload(
     num_iters: int = 1,
     num_iters_warmup: int = 0,
     calibration_width: int | None = None,
+    staggered: bool = False,
+    ttft_calibration: bool = False,
 ):
     """Create deterministic, disjoint synthetic warmup and measured prompts."""
     for name, value in (
@@ -116,11 +121,22 @@ def build_profile_workload(
         raise ValueError("num_iters_warmup must be nonnegative")
     rng, previous = random.Random(seed), set()
 
+    if ttft_calibration and (not staggered or not calibration_width or input_len < 4):
+        raise ValueError(
+            "TTFT sampling needs staggered rounds, width and input_len >= 4"
+        )
+    sequence = 0
+
     def fresh():
+        nonlocal sequence
         prompts = []
         for _ in range(num_prompts):
+            length = (
+                input_len * (1 + sequence % 4) // 4 if ttft_calibration else input_len
+            )
+            sequence += 1
             for _attempt in range(1000):
-                ids = tuple(rng.randrange(1, vocab_size) for _ in range(input_len))
+                ids = tuple(rng.randrange(1, vocab_size) for _ in range(length))
                 if ids not in previous:
                     break
             else:
@@ -139,6 +155,32 @@ def build_profile_workload(
             prompts = [p for group in rounds for p in group]
             if not prompts:
                 return []
+            if ttft_calibration:
+                # Include adjacent wide batches, repeated observations and a singleton.
+                w = calibration_width
+                widths = [
+                    1,
+                    max(1, w - 3),
+                    w,
+                    max(1, w - 2),
+                    max(1, w - 3),
+                    max(1, w // 2),
+                ]
+                batches: list[list[dict[str, list[int]]]] = []
+                pos = 0
+                while pos < len(prompts):
+                    width = widths[len(batches) % len(widths)]
+                    batches.append(prompts[pos : pos + width])
+                    pos += len(batches[-1])
+                return batches
+            if staggered:
+                batches = []
+                pos, width = 0, 1
+                while pos < len(prompts):
+                    batches.append(prompts[pos : pos + width])
+                    pos += len(batches[-1])
+                    width = min(2 * width, calibration_width)
+                return batches
             # Measure a singleton separately so any remainder can be modeled.
             body = prompts[:-1]
             return [
@@ -156,6 +198,8 @@ def build_profile_workload(
         warmup_prompts=warmup[0] if warmup else None,
         iteration_prompts=measured,
         warmup_iteration_prompts=warmup,
+        staggered=staggered,
+        ttft_calibration=ttft_calibration,
     )
 
 
@@ -186,7 +230,77 @@ def prepare_trace_dir(
     return path
 
 
-def run_traced_generate(llm: Any, workload: ProfileWorkload, *, pp_size=4) -> None:
+def _run_staggered_round(
+    engine, prompts, params, iteration, *, full_prefill=False, observations=None
+):
+    """Start a known prefill cohort, then admit the rest after its first token."""
+    from vllm.inputs.engine import tokens_input
+
+    pending = set()
+
+    def admit(start, end):
+        for j in range(start, end):
+            key = f"pp-cal-{iteration}-{j}"
+            if observations is not None:
+                start_ns = time.monotonic_ns()
+            engine_id = engine.add_request(
+                key, tokens_input(prompts[j]["prompt_token_ids"]), params
+            )
+            if observations is not None:
+                observations[key] = dict(
+                    submit_ns=start_ns,
+                    submitted_ns=time.monotonic_ns(),
+                    prompt_tokens=len(prompts[j]["prompt_token_ids"]),
+                    engine_id=engine_id,
+                )
+            pending.add(key)
+
+    split = len(prompts)
+    if params.max_tokens > 1 and not full_prefill:
+        split = max(1, split // 2)
+    # A SyncMPClient's engine runs independently while this loop sends ADDs.
+    # Queue the first cohort before letting that engine schedule it. An in-process
+    # engine does not run until step() and already has the whole cohort by then.
+    utility = getattr(getattr(engine, "engine_core", None), "call_utility", None)
+    if utility is not None and split > 1:
+        utility("pause_scheduler", "keep", False)
+        try:
+            admit(0, split)
+        finally:
+            utility("resume_scheduler")
+    else:
+        admit(0, split)
+    while pending:
+        if not engine.has_unfinished_requests():
+            raise ValueError("calibration engine stopped before all requests finished")
+        returned_token = False
+        for row in engine.step():
+            if row.request_id not in pending or len(row.outputs) != 1:
+                raise ValueError("unexpected calibration response")
+            output = row.outputs[0]
+            if observations is not None and output.token_ids:
+                observed_ns = time.monotonic_ns()
+                observations[row.request_id].setdefault(
+                    "first_observed_ns", observed_ns
+                )
+                if row.finished:
+                    observations[row.request_id]["finished_ns"] = observed_ns
+            returned_token |= bool(output.token_ids)
+            if row.finished:
+                if (
+                    len(output.token_ids) != params.max_tokens
+                    or output.finish_reason != "length"
+                ):
+                    raise ValueError(
+                        "calibration request did not generate the requested length"
+                    )
+                pending.remove(row.request_id)
+        if returned_token and split < len(prompts):
+            admit(split, len(prompts))
+            split = len(prompts)
+
+
+def run_traced_generate(llm: Any, workload: ProfileWorkload, *, pp_size=4):
     """Run distinct warmup and measured batches through barriered worker RPCs."""
     from vllm.sampling_params import SamplingParams
 
@@ -208,6 +322,24 @@ def run_traced_generate(llm: Any, workload: ProfileWorkload, *, pp_size=4) -> No
         ignore_eos=workload.ignore_eos,
         max_tokens=workload.max_tokens,
     )
+    wide_rounds: set[int] = set()
+    observations: dict[str, dict] | None = {} if workload.ttft_calibration else None
+    if observations is not None:
+        client = llm.llm_engine.engine_core
+        utility = getattr(client, "call_utility", None)
+
+        def clock(start):
+            if utility is not None:
+                return utility("pp_calibration_clock", start)
+            return client.engine_core.pp_calibration_clock(start)
+
+    if workload.staggered and workload.max_tokens > 1:
+        for offset, rounds in ((0, warmup_batches), (len(warmup_batches), measured)):
+            multiple = [j for j, group in enumerate(rounds) if len(group) > 1]
+            if workload.ttft_calibration:
+                wide_rounds.update(offset + j for j in multiple[::2])
+            elif len(multiple) >= 2:
+                wide_rounds.add(offset + max(multiple, key=lambda j: len(rounds[j])))
     for i, prompts in enumerate([*warmup_batches, *measured]):
         warmup = i < len(warmup_batches)
         # The staged executor drains previously admitted RPCs before these
@@ -215,7 +347,26 @@ def run_traced_generate(llm: Any, workload: ProfileWorkload, *, pp_size=4) -> No
         result = llm.collective_rpc("set_pp_profile_warmup", args=(warmup,))
         if not isinstance(result, list) or len(result) != pp_size:
             raise ValueError("warmup RPC must return every worker receipt")
-        llm.generate(prompts, sampling_params=params, use_tqdm=False)
+        if observations is not None and i == len(warmup_batches):
+            clock(True)
+        if workload.staggered:
+            _run_staggered_round(
+                llm.llm_engine,
+                prompts,
+                params,
+                i,
+                full_prefill=i in wide_rounds,
+                **(
+                    {"observations": observations}
+                    if observations is not None and not warmup
+                    else {}
+                ),
+            )
+        else:
+            llm.generate(prompts, sampling_params=params, use_tqdm=False)
+    if observations is not None:
+        return {"requests": observations, "scheduler": clock(False)}
+    return None
 
 
 def shutdown_llm(llm: Any) -> None:
@@ -848,7 +999,7 @@ def _collect(*, directory, topology, args, llm_factory, workload, memory, transp
                 ),
             )
             checkpoint_sha256 = _validate_startup(reports, topology, config, transport)
-        run_traced_generate(llm, workload, pp_size=pp_size)
+        client_clock = run_traced_generate(llm, workload, pp_size=pp_size)
         receipts = llm.collective_rpc("flush_pp_profile")
         from vllm.distributed.hetero_pp.trace_export import collect_profile_traces
 
@@ -950,6 +1101,11 @@ def _collect(*, directory, topology, args, llm_factory, workload, memory, transp
                 "throughput is not measured by this DP"
             ),
         )
+        if workload.ttft_calibration:
+            _write(directory / "ttft_calibration_clients.json", client_clock)
+            manifest["ttft_calibration_clients_sha256"] = _sha(
+                directory / "ttft_calibration_clients.json"
+            )
     finally:
         if llm is not None:
             shutdown_llm(llm)
@@ -1003,6 +1159,8 @@ def profile_pp_partition(
     compute_timing=None,
     pp_transport=None,
     calibration_width=None,
+    staggered=False,
+    ttft_calibration=False,
 ):
     """Collect/validate bound staged traces and optionally run fixed-order DP."""
     topology = _load_topology(hetero_plan)
@@ -1073,6 +1231,8 @@ def profile_pp_partition(
                 num_iters=num_iters,
                 num_iters_warmup=num_iters_warmup,
                 calibration_width=calibration_width,
+                staggered=staggered,
+                ttft_calibration=ttft_calibration,
             )
             if transport == _NATIVE_TRANSPORT:
                 if args.max_num_seqs is None or args.max_num_batched_tokens is None:
@@ -1082,7 +1242,7 @@ def profile_pp_partition(
                     )
                 measured = workload.iteration_prompts or [workload.prompts]
                 batches = [*workload.warmup_batches(), *measured]
-                if workload.max_tokens != 1 or any(
+                if (workload.max_tokens != 1 and not workload.staggered) or any(
                     len(batch) > args.max_num_seqs
                     or sum(len(p["prompt_token_ids"]) for p in batch)
                     > args.max_num_batched_tokens
@@ -1090,7 +1250,7 @@ def profile_pp_partition(
                 ):
                     raise ValueError(
                         "native HCCL profiling needs one full prefill batch "
-                        "per iteration and one output token"
+                        "per iteration; use staggered calibration for multiple outputs"
                     )
             manifest, memory = _collect(
                 directory=directory,
@@ -1372,6 +1532,16 @@ def add_cli_args(parser):
         ),
     )
     parser.add_argument("--input-len", type=int, default=256)
+    parser.add_argument(
+        "--ttft-calibration",
+        action="store_true",
+        help="Measure mixed prompt lengths and adjacent batch widths.",
+    )
+    parser.add_argument(
+        "--staggered-calibration",
+        action="store_true",
+        help="Measure growing batches and submit new prompts during decode.",
+    )
     parser.add_argument("--output-len", type=int, default=1)
     parser.add_argument("--num-prompts", type=int, default=16)
     parser.add_argument("--num-iters", type=int, default=3)
@@ -1440,6 +1610,8 @@ def run_from_cli_args(args):
         num_iters=args.num_iters,
         num_iters_warmup=args.num_iters_warmup,
         calibration_width=getattr(args, "calibration_width", None),
+        staggered=getattr(args, "staggered_calibration", False),
+        ttft_calibration=getattr(args, "ttft_calibration", False),
         seed=getattr(args, "seed", 0) or 0,
         vocab_size=args.vocab_size,
         objective=args.objective,

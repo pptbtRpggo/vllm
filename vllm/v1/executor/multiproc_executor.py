@@ -73,9 +73,12 @@ class FutureWrapper(Future):
         futures_queue: deque["FutureWrapper"],
         get_response: Callable[[], Any],
         aggregate: Callable = lambda x: x,
+        *,
+        response_ready: Callable[[], bool] | None = None,
     ):
         self.futures_queue = futures_queue
         self.get_response = get_response
+        self.response_ready = response_ready
         self.aggregate = aggregate
         super().__init__()
         self.futures_queue.appendleft(self)
@@ -89,6 +92,17 @@ class FutureWrapper(Future):
             future = self.futures_queue.pop()
             future._wait_for_response()
         return super().result()
+
+    def poll(self) -> bool | None:
+        """Collect ready replies in order; None requires the blocking path."""
+        while not self.done():
+            oldest = self.futures_queue[-1]
+            if oldest.response_ready is None:
+                return None
+            if not oldest.response_ready():
+                return False
+            self.futures_queue.pop()._wait_for_response()
+        return True
 
     def _wait_for_response(self):
         try:
@@ -399,6 +413,10 @@ class MultiprocExecutor(Executor):
             self.futures_queue,
             get_response=get_response,
             aggregate=aggregate,
+            response_ready=lambda: (
+                (deadline is not None and time.monotonic() >= deadline)
+                or all(mq.is_readable() for mq in response_mqs)
+            ),
         )
 
         return future if non_block else future.result()

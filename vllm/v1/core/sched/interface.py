@@ -182,6 +182,10 @@ class SchedulerInterface(ABC):
         """
         raise NotImplementedError
 
+    def waiting_for_pipeline_output(self) -> bool:
+        """Whether scheduling can wait until new input or an in-flight result."""
+        return False
+
     def has_requests(self) -> bool:
         """Returns True if there are unfinished requests, or finished requests
         not yet returned in SchedulerOutputs."""

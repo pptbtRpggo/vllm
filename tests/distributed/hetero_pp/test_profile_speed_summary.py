@@ -407,7 +407,7 @@ def test_timing_table_rejects_missing_or_invalid_device_intervals(tmp_path, defe
 
 @pytest.mark.parametrize("collect_exit", [0, 42])
 @pytest.mark.parametrize("pp_size, nnodes", [(4, 2), (3, 3), (2, 1), (2, 2)])
-@pytest.mark.parametrize("ttft", [False, True])
+@pytest.mark.parametrize("ttft", [False, True, "closed"])
 def test_profile_automatically_summarizes_only_after_success(
     tmp_path, collect_exit, pp_size, nnodes, ttft
 ):
@@ -451,7 +451,9 @@ def test_profile_automatically_summarizes_only_after_success(
             "FIXTURE": str(fixture),
             "PROFILE_GPU_MEMORY_UTILIZATION": "0.7",
             "PROFILE_MAX_NUM_SEQS": "8",
-            "PROFILE_TTFT_CONCURRENCY": "48" if ttft else "",
+            "PROFILE_TTFT_CONCURRENCY": "48" if ttft is True else "",
+            "PROFILE_CLOSED_LOOP": "12:150" if ttft == "closed" else "",
+            "PROFILE_OUTPUT_TOKENS": "8" if ttft == "closed" else "",
         },
         capture_output=True,
         text=True,
@@ -459,14 +461,22 @@ def test_profile_automatically_summarizes_only_after_success(
     )
     assert result.returncode == collect_exit, result.stderr
     captured = calls.read_text().splitlines()
-    if ttft:
-        assert captured.pop(0) == "-c from scipy.optimize import milp"
+    if ttft is True:
         assert "--calibration-width 8" in captured[0]
+        assert "--staggered-calibration --ttft-calibration" in captured[0]
+    if ttft == "closed":
+        assert "--staggered-calibration" in captured[0]
+        assert "--calibration-width 8" in captured[0]
+        if not collect_exit:
+            assert (
+                "12:150 --closed-loop --prompt-tokens 64 --output-tokens 8"
+                in captured[-1]
+            )
     assert "--comm-timing ack" in captured[0]
     assert "--gpu-memory-utilization 0.7" in captured[0]
     assert "--max-num-seqs 8" in captured[0]
     assert "--max-num-batched-tokens 1024" in captured[0]
-    assert "--output-len 1 " in captured[0]
+    assert f"--output-len {8 if ttft == 'closed' else 1} " in captured[0]
     assert "--num-prompts 4 " in captured[0]
     assert "--num-iters-warmup 8 " in captured[0]
     assert "--num-iters 16 " in captured[0]
@@ -478,9 +488,11 @@ def test_profile_automatically_summarizes_only_after_success(
         assert len(captured) == 1 and not summaries
     else:
         assert len(captured) == 2 and len(summaries) == 1
-        if ttft:
-            assert "vllm.distributed.pp_ttft_partition" in captured[1]
-            assert "--requests 150 --concurrency 48 --batch-pattern auto" in captured[1]
+        if ttft == "closed":
+            assert "examples.online_serving.hetero_pp.replan_ttft" in captured[1]
+        elif ttft:
+            assert "examples.online_serving.hetero_pp.profile_ttft" in captured[1]
+            assert "--requests 150 --concurrency 48 --objective p90" in captured[1]
             assert captured[1].endswith("/ttft_plan.json")
         else:
             assert "--skip-run" in captured[1]

@@ -14,6 +14,8 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from typing import Any
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -29,6 +31,162 @@ def load_profile():
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
+
+
+def test_closed_loop_calibration_covers_batch_widths_and_preserves_every_prompt():
+    profile = load_profile()
+    workload = profile.build_profile_workload(
+        num_prompts=4,
+        num_iters_warmup=8,
+        num_iters=16,
+        input_len=64,
+        output_len=8,
+        calibration_width=16,
+        staggered=True,
+    )
+    warm = workload.warmup_batches()
+    measured = workload.iteration_prompts
+    assert sum(map(len, warm)) == 32
+    assert sum(map(len, measured)) == 64
+    assert {1, 2, 4, 8, 16} <= {len(batch) for batch in measured}
+    assert max(map(len, measured)) == 16
+    assert len({tuple(p["prompt_token_ids"]) for b in warm + measured for p in b}) == 96
+
+
+def test_staggered_capture_admits_remaining_requests_after_first_token():
+    profile = load_profile()
+
+    # A two-token engine records each real call's active requests before advancing.
+    class Engine:
+        def __init__(self):
+            self.active = {}
+            self.steps = []
+
+        def add_request(self, request_id, prompt, params):
+            self.active[request_id] = 0
+            assert prompt["type"] == "token" and params.max_tokens == 2
+
+        def has_unfinished_requests(self):
+            return bool(self.active)
+
+        def step(self):
+            self.steps.append(tuple(self.active.values()))
+            rows = []
+            for req, before in list(self.active.items()):
+                count = before + 1
+                finished = count == 2
+                rows.append(
+                    NS(
+                        request_id=req,
+                        finished=finished,
+                        outputs=[
+                            NS(
+                                token_ids=[7] * count,
+                                finish_reason="length" if finished else None,
+                            )
+                        ],
+                    )
+                )
+                if finished:
+                    del self.active[req]
+                else:
+                    self.active[req] = count
+            return rows
+
+    engine = Engine()
+    run = getattr(profile, "_run_staggered_round", None)
+    assert callable(run), "missing staggered capture"
+    run(engine, [{"prompt_token_ids": [i]} for i in range(4)], NS(max_tokens=2), 0)
+    assert engine.steps == [(0, 0), (1, 1, 0, 0), (1, 1)]
+
+
+def test_calibration_submits_wide_prefill_before_multiprocess_core_can_step(
+    monkeypatch,
+):
+    profile = load_profile()
+    calls = []
+
+    class Engine:
+        def __init__(self):
+            self.engine_core = NS(call_utility=self.control)
+            self.paused = False
+            self.pending = []
+
+        def control(self, method, *args):
+            calls.append((method, args))
+            self.paused = method == "pause_scheduler"
+
+        def add_request(self, key, prompt, params):
+            assert self.paused, "independent engine can schedule a partial cohort"
+            self.pending.append(key)
+
+        def has_unfinished_requests(self):
+            return bool(self.pending)
+
+        def step(self):
+            assert not self.paused
+            rows = self.pending
+            self.pending = []
+            return [
+                NS(
+                    request_id=k,
+                    finished=True,
+                    outputs=[NS(token_ids=[1, 2], finish_reason="length")],
+                )
+                for k in rows
+            ]
+
+    engine = Engine()
+    profile._run_staggered_round(
+        engine,
+        [{"prompt_token_ids": [i]} for i in range(4)],
+        NS(max_tokens=2),
+        0,
+        full_prefill=True,
+    )
+    assert calls == [("pause_scheduler", ("keep", False)), ("resume_scheduler", ())]
+
+    def fail(*args):
+        raise ValueError("invalid prompt")
+
+    monkeypatch.setattr(engine, "add_request", fail)
+    with pytest.raises(ValueError, match="invalid prompt"):
+        profile._run_staggered_round(
+            engine,
+            [{"prompt_token_ids": [1]}] * 4,
+            NS(max_tokens=2),
+            1,
+            full_prefill=True,
+        )
+    assert not engine.paused
+
+
+def test_staggered_profile_reserves_one_wide_prefill_per_phase(monkeypatch):
+    profile = load_profile()
+    workload = profile.build_profile_workload(
+        num_prompts=4,
+        num_iters_warmup=8,
+        num_iters=16,
+        input_len=64,
+        output_len=8,
+        calibration_width=24,
+        staggered=True,
+    )
+    records = []
+    monkeypatch.setattr(
+        profile,
+        "_run_staggered_round",
+        lambda engine, prompts, params, it, *, full_prefill=False: records.append(
+            (it, len(prompts), full_prefill)
+        ),
+    )
+    llm = NS(collective_rpc=lambda *a, **kw: [True, True], llm_engine=object())
+    profile.run_traced_generate(llm, workload, pp_size=2)
+    cut = len(workload.warmup_batches())
+    for segment, count in ((records[:cut], 32), (records[cut:], 64)):
+        assert sum(w for _, w, _ in segment) == count
+        assert [w for _, w, full in segment if full] == [max(w for _, w, _ in segment)]
+        assert any(w >= 2 and not full for _, w, full in segment)
 
 
 def topology():

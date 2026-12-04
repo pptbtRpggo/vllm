@@ -146,7 +146,22 @@ def argument_parser():
         help="采集并生成 EdgeShard DP 推荐，不启动 API",
     )
     parser.add_argument(
-        "--profile-ttft", type=int, metavar="C", help="按客户端并发 C 做平均 TTFT 分层"
+        "--profile-ttft",
+        type=int,
+        metavar="C",
+        help="按客户端并发 C 做闭环 TTFT 分层（默认 P90）",
+    )
+    parser.add_argument("--ttft-metric", choices=("p90", "p99", "mean"))
+    parser.add_argument(
+        "--profile-requests", type=int, help="TTFT 规划请求数，默认 150"
+    )
+    parser.add_argument(
+        "--profile-closed-loop",
+        metavar="C:N",
+        help="采集批次耗时，并按并发 C、总请求数 N 做闭环分层",
+    )
+    parser.add_argument(
+        "--output-tokens", type=int, help="闭环采集及规划的固定输出长度"
     )
     parser.add_argument(
         "--verify-overlap",
@@ -224,9 +239,30 @@ def parse_gloo_links(value):
 
 
 def validate_options(args):
+    if args.profile_closed_loop is not None:
+        parts = args.profile_closed_loop.split(":")
+        if len(parts) != 2 or any(
+            not x.isascii() or not x.isdigit() or int(x) < 1 for x in parts
+        ):
+            raise ValueError("--profile-closed-loop 需要 并发数:总请求数，例如 24:96")
+        if args.profile_ttft is not None or (
+            args.output_tokens is not None and args.output_tokens < 1
+        ):
+            raise ValueError("闭环采集需要正整数输出长度，且不能与 --profile-ttft 同用")
+        args.profile_closed_loop = ":".join(str(int(x)) for x in parts)
+        args.profile = True
+    elif args.output_tokens is not None and args.profile_ttft is None:
+        raise ValueError("--output-tokens 需要 --profile-ttft 或 --profile-closed-loop")
+    if args.profile_ttft is None and (
+        args.ttft_metric or args.profile_requests is not None
+    ):
+        raise ValueError("--ttft-metric 和 --profile-requests 需要 --profile-ttft")
     if args.profile_ttft is not None:
-        if args.profile_ttft < 1:
-            raise ValueError("--profile-ttft 需要正整数并发数")
+        if any(
+            v is not None and v < 1
+            for v in (args.profile_ttft, args.profile_requests, args.output_tokens)
+        ):
+            raise ValueError("--profile-ttft 的并发数、请求数和输出长度须为正整数")
         args.profile = True
     args.transport = args.transport or ("hccl" if args.pp_size == 2 else "gloo")
     if args.gloo_links and (args.pp_size != 3 or args.transport != "gloo"):
@@ -562,6 +598,12 @@ def profile_head_command(args, role):
     )
     if args.profile_ttft is not None:
         environment["PROFILE_TTFT_CONCURRENCY"] = str(args.profile_ttft)
+        environment["PROFILE_TTFT_METRIC"] = args.ttft_metric or "p90"
+        environment["PROFILE_TTFT_REQUESTS"] = str(args.profile_requests or 150)
+        environment["PROFILE_OUTPUT_TOKENS"] = str(args.output_tokens or 1)
+    if args.profile_closed_loop is not None:
+        environment["PROFILE_CLOSED_LOOP"] = args.profile_closed_loop
+        environment["PROFILE_OUTPUT_TOKENS"] = str(args.output_tokens or 1)
     return ["bash", str(Path(__file__).with_name("profile_edgeshard.sh"))], environment
 
 

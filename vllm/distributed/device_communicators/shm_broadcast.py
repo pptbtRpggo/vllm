@@ -661,6 +661,21 @@ class MessageQueue:
                     return True
             return False
 
+    def is_readable(self) -> bool:
+        """Check the next reply without advancing the reader or clearing flags."""
+        if self.shutting_down:
+            return True  # dequeue() surfaces the shutdown to the caller.
+        if self._is_remote_reader:
+            return bool(self.remote_socket.poll(timeout=0, flags=zmq.POLLIN))
+        assert self._is_local_reader
+        with self.buffer.get_metadata(self.current_idx) as metadata:
+            memory_fence()
+            if not metadata[0] or metadata[self.local_reader_rank + 1]:
+                return False
+        with self.buffer.get_data(self.current_idx) as buf:
+            # The overflow marker is published before the socket payload.
+            return buf[0] != 1 or bool(self.local_socket.poll(0, zmq.POLLIN))
+
     @contextmanager
     def acquire_read(
         self,

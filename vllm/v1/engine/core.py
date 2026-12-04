@@ -218,6 +218,14 @@ class EngineCore:
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )
         self.async_scheduling = vllm_config.scheduler_config.async_scheduling
+        self.pp_early_admission = (
+            envs.VLLM_PP_EARLY_ADMISSION
+            and isinstance(self, EngineCoreProc)
+            and vllm_config.parallel_config.pipeline_parallel_size > 1
+            and vllm_config.parallel_config.data_parallel_size == 1
+            and not self.async_scheduling
+            and not self.use_spec_decode
+        )
 
         self.aborts_queue = queue.Queue[list[str]]()
 
@@ -508,7 +516,22 @@ class EngineCore:
 
         model_executed = False
         deferred_scheduler_output = None
-        if self.scheduler.has_requests():
+        waiting_for_output = (
+            self.pp_early_admission
+            and bool(batch_queue)
+            and self.scheduler.waiting_for_pipeline_output()
+        )
+        if waiting_for_output:
+            oldest = batch_queue[-1][0]
+            # MP futures drive the response queue when polled. Plain futures
+            # from the heterogeneous executor are completed by its reader.
+            poll = (
+                oldest.done if type(oldest) is Future else getattr(oldest, "poll", None)
+            )
+            if poll is not None and poll() is False:
+                # The process loop drains newly arrived inputs before re-entry.
+                return None, False
+        elif self.scheduler.has_requests():
             scheduler_output = self.scheduler.schedule()
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
@@ -806,6 +829,23 @@ class EngineCore:
         self.model_executor.save_sharded_state(
             path=path, pattern=pattern, max_size=max_size
         )
+
+    def pp_calibration_clock(self, start: bool):
+        """Collect scheduler timing only inside a local PP profiling run."""
+        if not os.environ.get("VLLM_PP_STAGE_TRACE"):
+            raise ValueError("PP scheduler timing requires a profile session")
+        from vllm.distributed.pp_profile_clock import ProfileClock
+
+        clock = getattr(self, "_pp_calibration_clock", None)
+        if start and clock is None:
+            self._pp_calibration_clock: ProfileClock | None = ProfileClock(
+                self.scheduler
+            )
+            return None
+        if not start and clock is not None:
+            self._pp_calibration_clock = None
+            return clock.finish()
+        raise ValueError("unexpected PP calibration clock state")
 
     def collective_rpc(
         self,

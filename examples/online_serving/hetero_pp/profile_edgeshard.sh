@@ -284,7 +284,7 @@ for row in summary:
     print(f"{row['link']:<12} {row['phase']:<8} {row['samples']:5d} {numbers}")
 print("均值=逐交接速率算术平均；汇总速率=总字节/各交接耗时之和，不是墙钟吞吐。")
 print("分位数按速率排序后线性插值；P10 表示慢侧，P90/P99 表示快侧。")
-print("仅统计纯 prefill step；decode 和 mixed 不参与本表或 TTFT 切分推荐。")
+print("此表仅统计纯 prefill step。多 token TTFT 规划另行使用 decode 和 mixed 采样。")
 print("采集轮次少时分位数仅为描述性统计，不代表稳定链路性能。")
 print(f"统计表：{directory / 'communication_speed_summary.csv'}")
 print(f"逐交接：{directory / 'communication_speed_samples.csv'}")
@@ -380,15 +380,29 @@ batch_options=(--max-num-batched-tokens "$tokens" --max-num-seqs "$slots" --num-
 echo "在线服务组批配置：max_num_batched_tokens=${tokens} max_num_seqs=${slots}；profiling 固定 KV blocks=${blocks}"
 if "$native_peer"; then exec "$@" "${batch_options[@]}"; fi
 calibration=()
+output_tokens=1
 width=$((tokens / 64))
 if ((slots < width)); then width=$slots; fi
-if [[ -n "${PROFILE_TTFT_CONCURRENCY:-}" ]]; then
+if [[ -n "${PROFILE_CLOSED_LOOP:-}" ]]; then
+  [[ -z "${PROFILE_TTFT_CONCURRENCY:-}" && "$PROFILE_CLOSED_LOOP" =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]] || { echo '闭环规划需要独立的 并发数:请求数' >&2; exit 2; }
+  IFS=: read -r concurrency requests <<< "$PROFILE_CLOSED_LOOP"
+  output_tokens=${PROFILE_OUTPUT_TOKENS:-1}
+  [[ "$output_tokens" =~ ^[1-9][0-9]*$ ]] && ((64 + output_tokens <= ${PROFILE_MAX_MODEL_LEN:-512})) || { echo '固定输出长度超出采集上下文' >&2; exit 2; }
+  if ((concurrency < width)); then width=$concurrency; fi
+  if ((requests < width)); then width=$requests; fi
+  ((width >= 1)) || { echo '闭环采集需要 token budget 至少为 64' >&2; exit 2; }
+  calibration=(--calibration-width "$width" --staggered-calibration)
+elif [[ -n "${PROFILE_TTFT_CONCURRENCY:-}" ]]; then
   [[ "$PROFILE_TTFT_CONCURRENCY" =~ ^[1-9][0-9]*$ ]] || { echo '目标并发须为正整数' >&2; exit 2; }
-  "$PY" -c 'from scipy.optimize import milp' || { echo '平均 TTFT 规划需要 head Python 含 SciPy >= 1.9' >&2; exit 2; }
+  requests=${PROFILE_TTFT_REQUESTS:-150}
+  metric=${PROFILE_TTFT_METRIC:-p90}
+  output_tokens=${PROFILE_OUTPUT_TOKENS:-1}
+  [[ "$metric" =~ ^(p90|p99|mean)$ && "$requests" =~ ^[1-9][0-9]*$ && "$output_tokens" =~ ^[1-9][0-9]*$ ]] || { echo '无效的 TTFT 指标、请求数或输出长度' >&2; exit 2; }
+  ((64 + output_tokens <= ${PROFILE_MAX_MODEL_LEN:-512})) || { echo '固定输出长度超出采集上下文' >&2; exit 2; }
   if ((PROFILE_TTFT_CONCURRENCY < width)); then width=$PROFILE_TTFT_CONCURRENCY; fi
-  ((width >= 1)) || { echo '平均 TTFT 采集需要 token budget 至少为 64' >&2; exit 2; }
-  calibration=(--calibration-width "$width")
-  echo "平均 TTFT 规划：客户端并发 ${PROFILE_TTFT_CONCURRENCY}，采集每轮最多 ${width} 条，每条输入 64 token。"
+  if ((requests < width)); then width=$requests; fi
+  ((width >= 1)) || { echo 'TTFT 采集需要 token budget 至少为 64' >&2; exit 2; }
+  calibration=(--calibration-width "$width" --staggered-calibration --ttft-calibration)
 elif [[ "$PROFILE_TRANSPORT" == hccl ]] && ((width < 4)); then
   ((width > 0)) || { echo 'HCCL 采集要求一轮能容纳一条 64-token 输入' >&2; exit 2; }
   calibration=(--calibration-width "$width")
@@ -401,14 +415,14 @@ TRACE=$(mktemp -d "$TRACE_ROOT/edgeshard_$(date +%Y%m%d_%H%M%S)_XXXXXX")
 echo "本轮结果：$TRACE"
 echo "日志：$TRACE.log"
 echo "计算计时：${PROFILE_COMPUTE_TIMING}（各 stage 一致）"
-echo '1/3 采集 prefill 至首 token 的成本（每请求输出 1 token；请勿同时运行其他占卡任务）'
+echo "1/3 采集各 stage 和链路耗时，每请求固定输出 $output_tokens 个 token"
 # 日志放在 trace 目录外，保证 collector 启动前目录为空。
 "$PY" -m vllm.entrypoints.cli.main pp-profile "$MODEL" \
   --hetero-plan "$PLAN" --trace-dir "$TRACE" --collect-only \
   "${engine_transport[@]}" \
   --compute-model layer-measured --comm-timing ack \
   --compute-timing "$PROFILE_COMPUTE_TIMING" \
-  --input-len 64 --output-len 1 --num-prompts 4 \
+  --input-len 64 --output-len "$output_tokens" --num-prompts 4 \
   --num-iters-warmup 8 --num-iters 16 --seed 7 ${calibration[@]+"${calibration[@]}"} \
   --dtype float16 --enforce-eager --no-async-scheduling \
   --max-model-len "${PROFILE_MAX_MODEL_LEN:-512}" \
@@ -420,13 +434,18 @@ echo '1/3 采集 prefill 至首 token 的成本（每请求输出 1 token；请�
 echo '2/3 打印 prefill 的 stage 计算、链路交接耗时及有效速率表（不占 NPU）'
 profile_statistics "$TRACE" 2>&1 | tee -a "$TRACE.log"
 
+if [[ -n "${PROFILE_CLOSED_LOOP:-}" ]]; then
+  echo '3/3 根据批次完成时间补发请求，对候选分层预测平均 TTFT'
+  "$PY" -m examples.online_serving.hetero_pp.replan_ttft "$TRACE" "$TRACE" \
+    "$PROFILE_CLOSED_LOOP" --closed-loop --prompt-tokens 64 --output-tokens "$output_tokens" 2>&1 | tee -a "$TRACE.log"
+  exit 0
+fi
 if [[ -n "${PROFILE_TTFT_CONCURRENCY:-}" ]]; then
-  echo '3/3 用采集到的批大小组成 150 条请求，最小化预测平均 TTFT'
-  "$PY" -m vllm.distributed.pp_ttft_partition "$TRACE" \
-    --hetero-plan "$PLAN" \
-    --requests 150 --concurrency "$PROFILE_TTFT_CONCURRENCY" --batch-pattern auto \
+  echo "3/3 用各卡实测分阶段成本逐切分重算组批，按 $metric 排名" | tee -a "$TRACE.log"
+  "$PY" -m examples.online_serving.hetero_pp.profile_ttft "$TRACE" \
+    --requests "$requests" --concurrency "$PROFILE_TTFT_CONCURRENCY" --objective "$metric" \
     --output "$TRACE/ttft_plan.json" 2>&1 | tee -a "$TRACE.log"
-  echo "平均 TTFT 分层结果：$TRACE/ttft_plan.json"
+  echo "TTFT 分层结果：$TRACE/ttft_plan.json"
   echo "两种分层回测沿用同一正式部署配置。本轮已核对 --max-num-batched-tokens $tokens --max-num-seqs $slots"
   exit 0
 fi

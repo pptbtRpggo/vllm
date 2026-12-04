@@ -55,8 +55,16 @@ usage() {
   --npu-core-fractions LIST
                        每个 stage 一个核心比例，例如三机 PP3 用 1,1/2,1
   --profile           Gloo 或 HCCL：head 采集/打印统计/生成 DP，不启动 API
-  --profile-ttft C    采集后按客户端并发 C 推荐平均 TTFT 最小的分层（150 条模拟请求）
+  --profile-ttft C    按并发 C 回放候选分层，默认优化 P90 TTFT
+  --ttft-metric p90|p99|mean  --profile-requests N（默认 150） --output-tokens N（默认 1）
+  --profile-closed-loop C:N [--output-tokens N]
+                       采集 32 条预热及 64 条正式请求，按目标并发和总请求数预测分层
   --replan-ttft DIR C:N [C:N ...]
+    加 --closed-loop 根据完成时间补发并重新组批，可选 --prompt-tokens、--output-tokens、
+    --search-budget 和 --host-timing FILE。--request-lengths FILE 按发送顺序指定每条请求长度。
+    加 --explain-batches 导出推荐分层的预测组批表。
+    加 --calibration-table FILE 用参考服务的组批和返回时刻校准各批型耗时。
+    --exact-model 使用下界剪枝直到证明模型最优；与 --search-budget 互斥。
                        放在第一个参数，只在 head 上用已有 trace 离线重算。例如：
     bash start_hetero_pp_docker.sh --replan-ttft /路径/edgeshard_本轮 12:150 96:300 48:600
                        每组为 并发数:总请求数，可附 --image、--python、--log-dir 或 --dry-run
@@ -101,10 +109,38 @@ if [[ ${1:-} == --replan-ttft ]]; then
   [[ "$trace" == /* ]] || trace="$(pwd -P)/$trace"
   shift 2
   scenarios=()
+  replan_args=()
+  host_mount=()
+  lengths_mount=()
+  calibration_mount=()
   interpreter=python
   while (($#)); do
     case "$1" in
       --dry-run) dry_run=true ;;
+      --closed-loop|--explain-batches|--exact-model|--fit-dispatch) replan_args+=("$1") ;;
+      --ttft-metric)
+        [[ ${2:-} =~ ^(p90|p99|mean)$ ]] || die "$1 需要 p90、p99 或 mean"
+        replan_args+=("$1" "$2"); shift ;;
+      --output-tokens|--prompt-tokens|--search-budget)
+        [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die "$1 需要正整数"
+        replan_args+=("$1" "$2")
+        shift ;;
+      --host-timing|--request-lengths|--calibration-table)
+        [[ -f ${2:-} && $2 != *,* ]] || die "$1 需要可读的 JSON 文件路径"
+        host_file="$2"
+        [[ "$host_file" == /* ]] || host_file="$(pwd -P)/$host_file"
+        if [[ "$1" == --host-timing ]]; then
+          dst=/work/host_timing.json
+          host_mount=(--mount "type=bind,src=$host_file,dst=$dst,readonly")
+        elif [[ "$1" == --calibration-table ]]; then
+          dst=/work/calibration_table.json
+          calibration_mount=(--mount "type=bind,src=$host_file,dst=$dst,readonly")
+        else
+          dst=/work/request_lengths.json
+          lengths_mount=(--mount "type=bind,src=$host_file,dst=$dst,readonly")
+        fi
+        replan_args+=("$1" "$dst")
+        shift ;;
       --image|--python|--log-dir)
         [[ -n ${2:-} && $2 != -* ]] || die "$1 缺少参数"
         case "$1" in
@@ -133,8 +169,11 @@ if [[ ${1:-} == --replan-ttft ]]; then
     --mount "type=bind,src=$repo,dst=/work/vllm,readonly" -w /work/vllm
     --mount "type=bind,src=$trace,dst=$trace,readonly"
     --mount "type=bind,src=$result,dst=/work/ttft_results"
+    ${host_mount[@]+"${host_mount[@]}"}
+    ${lengths_mount[@]+"${lengths_mount[@]}"}
+    ${calibration_mount[@]+"${calibration_mount[@]}"}
     --entrypoint "$interpreter" "$image" -m examples.online_serving.hetero_pp.replan_ttft
-    "$trace" /work/ttft_results "${scenarios[@]}")
+    "$trace" /work/ttft_results "${scenarios[@]}" ${replan_args[@]+"${replan_args[@]}"})
   if "$dry_run"; then printf '%q ' "${command[@]}"; echo; exit 0; fi
   exec "${command[@]}"
 fi
@@ -149,6 +188,15 @@ while (($#)); do
       (($# >= 2)) && [[ -n "$2" && "$2" != --* ]] || die '--gloo-links 缺少数据 IP'
       gloo_links="$2"; shift 2 ;;
     --profile) profile=true; shift ;;
+    --profile-closed-loop)
+      [[ ${2:-} =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]] || die '--profile-closed-loop 需要 并发数:请求数'
+      profile=true; forward+=("$1" "$2"); shift 2 ;;
+    --ttft-metric)
+      [[ ${2:-} =~ ^(p90|p99|mean)$ ]] || die "$1 需要 p90、p99 或 mean"
+      forward+=("$1" "$2"); shift 2 ;;
+    --profile-requests|--output-tokens)
+      [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die "$1 需要正整数"
+      forward+=("$1" "$2"); shift 2 ;;
     --profile-ttft)
       [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die '--profile-ttft 需要正整数并发数'
       profile=true; forward+=("--profile-ttft" "$2"); shift 2 ;;

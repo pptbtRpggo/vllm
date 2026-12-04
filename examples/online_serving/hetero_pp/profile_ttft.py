@@ -1,0 +1,417 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Rank memory-feasible PP cuts by replaying the workload for each candidate."""
+
+import argparse
+import hashlib
+import json
+import math
+from collections import Counter, defaultdict
+from dataclasses import asdict
+from functools import lru_cache
+from pathlib import Path
+from statistics import fmean, median
+from tempfile import NamedTemporaryFile
+from time import monotonic
+
+from vllm.distributed.pp_calibrated_partition import _nonnegative_line
+from vllm.distributed.pp_closed_loop import Durations, HostTiming, RequestSize, simulate
+from vllm.distributed.pp_closed_loop_plan import (
+    _phase,
+    paired_profile_batches,
+    serving_limits,
+)
+from vllm.distributed.pp_layer_cost import measured_layer_rank_costs
+from vllm.distributed.pp_link_profile import measured_transfer_ms
+from vllm.distributed.pp_memory import resolve_memory_profile
+from vllm.distributed.pp_partition import require_complete_traces
+from vllm.distributed.pp_partition_search import rank_partitions
+from vllm.distributed.pp_shape_cost import batch_shape_key
+
+
+def fit_cost(records):
+    layers, indexed = paired_profile_batches(records)
+    measured_layer_rank_costs([records], workload="all", warmup_steps=0)
+    samples = defaultdict(list)
+    for key, row in indexed[0].items():
+        shape = batch_shape_key(row)
+        samples[_phase(shape)].append(
+            (sum(q for q, _, _ in shape), len(shape), [r[key] for r in indexed])
+        )
+
+    fits = {}
+    for phase, batches in samples.items():
+        xs = [x for x, _, _ in batches]
+        stages = []
+        for rank in range(len(layers)):
+            rows = [rows[rank] for _, _, rows in batches]
+            ys = [fmean(row["layer_compute_ms"].values()) for row in rows]
+            # With only one token count the slope cannot be identified.
+            intercept, slope = (
+                _nonnegative_line(xs, ys) if min(xs) < max(xs) else (fmean(ys), 0.0)
+            )
+            fixed = median(row["non_layer_compute_ms"] for row in rows)
+            stages.append(
+                dict(
+                    layer_intercept_ms=intercept,
+                    layer_ms_per_query_token=slope,
+                    fixed_ms=fixed,
+                    stage_fit_mae_ms=fmean(
+                        abs(
+                            fixed
+                            + layers[rank] * (intercept + slope * x)
+                            - row["compute_wall_ms"]
+                        )
+                        for x, row in zip(xs, rows, strict=True)
+                    ),
+                )
+            )
+            if rank < len(layers) - 1:
+                hops = [measured_transfer_ms(row) for row in rows]
+                stages[-1]["handoff_ms"] = (
+                    _nonnegative_line(xs, hops)
+                    if min(xs) < max(xs)
+                    else (fmean(hops), 0.0)
+                )
+        fits[phase] = dict(
+            samples=len(xs),
+            query_token_counts=dict(sorted(Counter(xs).items())),
+            widths=dict(sorted(Counter(w for _, w, _ in batches).items())),
+            token_range=[min(xs), max(xs)],
+            stages=stages,
+        )
+
+    @lru_cache(maxsize=2048)
+    def rates(phase, tokens):
+        if phase not in fits:
+            raise ValueError(f"no measured {phase} batches for this workload")
+        stages = fits[phase]["stages"]
+        return (
+            tuple(
+                (
+                    s["fixed_ms"],
+                    s["layer_intercept_ms"] + tokens * s["layer_ms_per_query_token"],
+                )
+                for s in stages
+            ),
+            tuple(
+                s["handoff_ms"][0] + tokens * s["handoff_ms"][1] for s in stages[:-1]
+            ),
+        )
+
+    def cost(parts, shape):
+        prices, links = rates(_phase(shape), sum(q for q, _, _ in shape))
+        return Durations(
+            tuple(f + n * m for n, (f, m) in zip(parts, prices, strict=True)), links
+        )
+
+    measured_batches = {}
+    for phase, batches in samples.items():
+        for _, _, rows in batches:
+            spans = []
+            for j, row in enumerate(rows):
+                spans.append(row["compute_wall_ms"])
+                if j + 1 < len(rows):
+                    spans.append(measured_transfer_ms(row))
+            key = rows[0]["batch_id"]
+            if key in measured_batches:
+                raise ValueError("duplicate measured batch identity")
+            measured_batches[key] = (phase, spans, batch_shape_key(rows[0]))
+    return layers, fits, cost, measured_batches
+
+
+def fit_clock(client, scheduler, measured, output_tokens):
+    """Join head-clock events by request and batch ID; use worker durations only."""
+    by_id = {r["engine_id"]: r for r in client.values()}
+    admits = scheduler["admitted"]
+    if len(by_id) != len(client) or by_id.keys() != admits.keys():
+        raise ValueError("scheduler admission IDs differ from client IDs")
+    batches = scheduler["batches"]
+    if (
+        len(batches) != len(measured)
+        or {b["batch_id"] for b in batches} != measured.keys()
+    ):
+        raise ValueError("scheduler batches differ from measured device batches")
+    ingress = [(admits[k] - r["submit_ns"]) / 1e6 for k, r in by_id.items()]
+    gaps = [(r["submitted_ns"] - r["submit_ns"]) / 1e6 for r in by_id.values()]
+    schedules, emits = [], []
+    processed = Counter()
+    residuals = defaultdict(list)
+    free = [0.0] * len(next(iter(measured.values()))[1])
+    origin = batches[0]["schedule_start_ns"]
+    for b in batches:
+        phase, spans, shape = measured[b["batch_id"]]
+        if not origin <= b["schedule_start_ns"] <= b["dispatch_ns"] <= b["return_ns"]:
+            raise ValueError("invalid scheduler clock")
+        schedules.append((b["dispatch_ns"] - b["schedule_start_ns"]) / 1e6)
+        t = (b["dispatch_ns"] - origin) / 1e6
+        for j, span in enumerate(spans):
+            free[j] = t = max(t, free[j]) + span
+        residuals[phase].append((b["return_ns"] - origin) / 1e6 - t)
+        actual_shape = []
+        for k, q in b["scheduled"].items():
+            r = by_id[k]
+            before = processed[k]
+            actual_shape.append(
+                (q, before, min(q, max(0, r["prompt_tokens"] - before)))
+            )
+            processed[k] += q
+            if before < r["prompt_tokens"] <= processed[k]:
+                emits.append((r["first_observed_ns"] - b["return_ns"]) / 1e6)
+        if tuple(sorted(actual_shape)) != shape:
+            raise ValueError("client token positions differ from worker batch shape")
+    if (
+        len(emits) != len(client)
+        or min(ingress + emits) < 0
+        or any(
+            processed[k] != r["prompt_tokens"] + output_tokens - 1
+            for k, r in by_id.items()
+        )
+    ):
+        raise ValueError("incomplete first-token or completion timing")
+    return HostTiming(
+        ingress_ms=median(ingress),
+        admit_gap_ms=median(gaps),
+        dispatch_ms=median(schedules),
+        emit_ms=median(emits),
+        **{f"{ph}_result_ms": max(0.0, median(v)) for ph, v in residuals.items()},
+    )
+
+
+def metrics(ttfts):
+    ordered = sorted(ttfts)
+    return dict(
+        mean=fmean(ordered),
+        p90=ordered[math.ceil(0.9 * len(ordered)) - 1],
+        p99=ordered[math.ceil(0.99 * len(ordered)) - 1],
+    )
+
+
+def plan(trace, output, concurrency, count, objective):
+    from examples.online_serving.hetero_pp.replan_ttft import check_inputs
+
+    check_inputs(trace)
+    manifest_raw = (trace / "profile_manifest.json").read_bytes()
+    manifest = json.loads(manifest_raw)
+    cfg = manifest["engine_config"]
+    workload = manifest["workload"]
+    if not workload.get("ttft_calibration"):
+        raise ValueError("需要用 --profile-ttft 重新采集多长度样本")
+    if min(concurrency, count) < 1 or objective not in ("mean", "p90", "p99"):
+        raise ValueError("invalid TTFT objective or scenario")
+    if (
+        cfg["async_scheduling"]
+        or cfg["enable_prefix_caching"]
+        or not cfg["enable_chunked_prefill"]
+        or cfg["tensor_parallel_size"] != 1
+    ):
+        raise ValueError("expected synchronous chunked TP1 PP with prefix cache off")
+    raw = (trace / "engine_config.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != manifest["engine_config_full_sha256"]:
+        raise ValueError("engine config digest mismatch")
+    full = json.loads(raw)
+    if full.get("speculative_config") is not None:
+        raise ValueError("speculative decoding is outside the TTFT model")
+    pp = cfg["pipeline_parallel_size"]
+    limits = serving_limits(full["scheduler_config"], concurrency, pp)
+    memory = resolve_memory_profile(None, trace)
+    if memory is None:
+        raise ValueError("missing memory evidence")
+    layers, fits, cost, measured = fit_cost(require_complete_traces(trace, pp))
+    memory.validate_dimensions(sum(layers), pp)
+    measured_shapes = Counter(shape for _, _, shape in measured.values())
+    fit_errors = []
+    for batch_id, (phase, spans, shape) in measured.items():
+        predicted = cost(layers, shape)
+        errors = [a - b for a, b in zip(predicted.stages, spans[::2], strict=True)]
+        fit_errors.append(
+            dict(
+                batch_id=batch_id,
+                phase=phase,
+                requests=len(shape),
+                query_tokens=sum(q for q, _, _ in shape),
+                samples_with_same_shape=measured_shapes[shape],
+                measured_stage_ms=spans[::2],
+                predicted_stage_ms=predicted.stages,
+                stage_error_predicted_minus_measured_ms=errors,
+            )
+        )
+
+    lengths = [
+        len(p["prompt_token_ids"])
+        for group in workload["iteration_prompts"]
+        for p in group
+    ]
+    raw = (trace / "ttft_calibration_clients.json").read_bytes()
+    if hashlib.sha256(raw).hexdigest() != manifest["ttft_calibration_clients_sha256"]:
+        raise ValueError("calibration client digest mismatch")
+    clocks = json.loads(raw)
+    client = clocks["requests"]
+    groups = workload["iteration_prompts"]
+    warmups = workload["num_iters_warmup"]
+    expected = {
+        f"pp-cal-{warmups + i}-{j}": len(p["prompt_token_ids"])
+        for i, group in enumerate(groups)
+        for j, p in enumerate(group)
+    }
+    if (
+        not lengths
+        or expected.keys() != client.keys()
+        or any(
+            r["prompt_tokens"] != expected[k]
+            or not (
+                0
+                <= r["submit_ns"]
+                <= r["submitted_ns"]
+                <= r["first_observed_ns"]
+                <= r["finished_ns"]
+            )
+            for k, r in client.items()
+        )
+    ):
+        raise ValueError("incomplete calibration client receipts")
+    host = fit_clock(client, clocks["scheduler"], measured, workload["max_tokens"])
+    work = [
+        RequestSize(lengths[i % len(lengths)], workload["max_tokens"])
+        for i in range(count)
+    ]
+    if any(w.prompt + w.output > cfg["max_model_len"] for w in work):
+        raise ValueError("request exceeds captured context")
+    print(
+        f"并发 {concurrency}，请求 {count}，目标 {objective.upper()} TTFT；"
+        f"采样分层 {layers}",
+        flush=True,
+    )
+    for phase, fit in fits.items():
+        print(
+            f"{phase} 实测 {fit['samples']} 批，批宽及次数 {fit['widths']}，"
+            f"总 query token 范围 {fit['token_range']}",
+            flush=True,
+        )
+    scores = {}
+    last_progress = monotonic()
+
+    def score(parts):
+        nonlocal last_progress
+        replay = simulate(parts, work, limits, host, cost)
+        scores[parts] = metrics(replay.ttft_ms)
+        now = monotonic()
+        if now - last_progress >= 30:
+            print(f"已模拟 {len(scores)} 个显存可行切分，当前切分 {parts}", flush=True)
+            last_progress = now
+        return scores[parts][objective]
+
+    search = rank_partitions(
+        sum(layers),
+        pp,
+        lambda r, s, e: memory.fits(r, s, e, pp),
+        score,
+        seed=layers,
+        exact=True,
+    )
+    best = search["partition"]
+    ranking = [
+        dict(partition=p, **scores[p])
+        for p in sorted(scores, key=lambda p: (scores[p][objective], p))
+    ]
+
+    def detail(parts):
+        replay = simulate(parts, work, limits, host, cost, explain_batches=True)
+        ttfts = replay.ttft_ms
+        ranks = sorted(range(count), key=ttfts.__getitem__)
+        outside = Counter()
+        for batch in replay.batches:
+            shape = tuple(
+                sorted(
+                    zip(
+                        batch["query_tokens"],
+                        batch["context_tokens"],
+                        batch["prefill_tokens"],
+                        strict=True,
+                    )
+                )
+            )
+            q, phase = sum(batch["query_tokens"]), _phase(shape)
+            batch["phase"] = phase
+            batch["samples_with_same_shape"] = measured_shapes[shape]
+            lo, hi = fits[phase]["token_range"]
+            if not lo <= q <= hi:
+                outside[phase] += 1
+        return dict(
+            partition=parts,
+            **{f"{k}_ttft_ms": v for k, v in scores[parts].items()},
+            batches=replay.batches,
+            request_ttft_ms=ttfts,
+            request_send_ms=replay.sent_ms,
+            request_first_ms=replay.first_ms,
+            request_done_ms=replay.done_ms,
+            tail_request_index={
+                f"p{q}": ranks[math.ceil(q * count / 100) - 1] for q in (90, 99)
+            },
+            batches_outside_measured_token_range=outside,
+        )
+
+    winner = detail(best)
+    report = dict(
+        strategy="phase_token_fit_closed_loop_v1",
+        objective=objective,
+        quantile="nearest rank",
+        measured_optimal=False,
+        requests=count,
+        concurrency=concurrency,
+        profile_partition=layers,
+        limits=asdict(limits),
+        model_optimality_certified=search["model_optimality_certified"],
+        evaluated_count=search["evaluated_count"],
+        feasible_count=search["feasible_count"],
+        assumptions=[
+            "synthetic prompt lengths in measured order, fixed output length",
+            "FCFS, closed-loop refill, FIFO stages and links, no preemption",
+            "per-rank homogeneous decoder layers; phase-specific affine token cost",
+            "unmeasured host delays set to zero",
+        ],
+        target_prompt_lengths=[w.prompt for w in work],
+        output_tokens=work[0].output,
+        fit=fits,
+        calibration_batch_errors=fit_errors,
+        host_timing_ms=asdict(host),
+        host_timing_source=(
+            "local engine client and scheduler; median per-phase result residual "
+            "after measured stages and hops; HTTP omitted"
+        ),
+        manifest_sha256=hashlib.sha256(manifest_raw).hexdigest(),
+        ranking_ms=ranking,
+        optimum=winner,
+        comparisons=[detail(layers) if layers != best else winner],
+    )
+    with NamedTemporaryFile(mode="w", dir=output.parent, delete=False) as f:
+        json.dump(report, f, indent=2, allow_nan=False)
+        pending = Path(f.name)
+    pending.chmod(0o644)
+    pending.replace(output)
+    print(
+        f"已比较 {len(ranking)} 个满足显存条件的分层；预测 {objective.upper()} TTFT "
+        f"{scores[layers][objective]:.2f} → {scores[best][objective]:.2f} ms"
+    )
+    print("推荐 --layers " + ",".join(map(str, best)) + f"；详细结果 {output}")
+    matched = sum(b["samples_with_same_shape"] > 0 for b in winner["batches"])
+    print(
+        f"推荐切分的 {len(winner['batches'])} 个预测批中，"
+        f"{matched} 个批的 token 组成在采样中出现过。"
+    )
+    print(
+        "推荐切分超出采样 token 范围的批数（按阶段）："
+        f"{dict(winner['batches_outside_measured_token_range'])}"
+    )
+    return report
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("trace", type=Path)
+    parser.add_argument("--concurrency", type=int, required=True)
+    parser.add_argument("--requests", type=int, default=150)
+    parser.add_argument("--objective", choices=("p90", "p99", "mean"), default="p90")
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    plan(args.trace, args.output, args.concurrency, args.requests, args.objective)
