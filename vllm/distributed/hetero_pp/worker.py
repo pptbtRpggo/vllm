@@ -213,11 +213,17 @@ class StagingWorkerMixin(ProfileWorkerMixin):
         from vllm.distributed.hetero_pp.channel import TensorDictChannel
         from vllm.distributed.parallel_state import get_pp_group
 
-        group = get_pp_group()
-        self._hetero_channel = _AdjacentLink(
-            TensorDictChannel(group.cpu_group, self.device, self._hetero_timeout_s),
-            self.rank,
-        )
+        management = get_pp_group().cpu_group
+        links = getattr(self, "_hetero_gloo_links", ())
+        if links:
+            from vllm.distributed.hetero_pp.data_links import AdjacentGlooChannels
+
+            channel: AdjacentGlooChannels | TensorDictChannel = AdjacentGlooChannels(
+                links, self.rank, management, self.device, self._hetero_timeout_s
+            )
+        else:
+            channel = TensorDictChannel(management, self.device, self._hetero_timeout_s)
+        self._hetero_channel = _AdjacentLink(channel, self.rank)
         self._hetero_sequence = 0
         # MRv1 speculation/broadcast path uses another stage-send protocol;
         # reject rather than duplicate stage sends inside the runner.

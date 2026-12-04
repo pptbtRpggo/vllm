@@ -59,7 +59,7 @@ class AckControl:
     def __init__(self, channel, rank, timeout_s):
         from datetime import timedelta
 
-        self.group, self.rank = channel.group, rank
+        self.channel, self.rank = channel, rank
         self.timeout = timedelta(seconds=timeout_s)
 
     @staticmethod
@@ -76,11 +76,16 @@ class AckControl:
     def _exchange(self, kind, peer, identity, *, sending):
         expected = self.frame(kind, identity)
         frame = expected if sending else torch.empty_like(expected, device="cpu")
+        group = (
+            self.channel.group_for(peer)
+            if hasattr(self.channel, "group_for")
+            else self.channel.group
+        )
         try:
             work = (
-                dist.isend(frame, dst=peer, group=self.group, tag=self.TAGS[kind])
+                dist.isend(frame, dst=peer, group=group, tag=self.TAGS[kind])
                 if sending
-                else dist.irecv(frame, src=peer, group=self.group, tag=self.TAGS[kind])
+                else dist.irecv(frame, src=peer, group=group, tag=self.TAGS[kind])
             )
             if work.wait(self.timeout) is False:
                 raise TimeoutError("control frame timed out")

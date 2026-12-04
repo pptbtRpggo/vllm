@@ -11,7 +11,7 @@
 
 ## 三机各一卡的 Gloo PP3
 
-三台机器的 25 Gbps 主机 IP 需互通。按 `--head`、`--middle`、`--peer` 顺序分别连接
+使用单一网络时，三台机器的主机 IP 需互通。按 `--head`、`--middle`、`--peer` 顺序分别连接
 310P、半核 910B4、满核 910B4。三台使用同一份代码和模型，宿主机的模型路径和卡号可分别填写。
 下面的三个 IP 仅作示例，请换成实际的 25G 地址。
 
@@ -25,6 +25,24 @@ pp3=(bash examples/online_serving/hetero_pp/start_hetero_pp_docker.sh
 三台都执行上述命令。先启动 head，再启动另外两台。脚本按本机 IP 选择角色和镜像，
 每台只映射一张卡。中间卡由 CANN 对本 worker 的 Cube、Vector 核数各限一半并读回核对。
 启动时会打印本机 IP 和网口；多网口机器可以显式加 `--interface 本机25G网口名`。
+
+如果三台通过管理网互通，而 25G 是 A↔B、B↔C 两段直连，在三台执行下面这组命令。
+三个管理 IP 用于 Ray 和 Gloo 控制通信。四个数据 IP 依次是 A 的 25G 口、B 面向 A 的口、
+B 面向 C 的口、C 的 25G 口。下面使用示例地址。
+
+```bash
+pp3=(bash examples/online_serving/hetero_pp/start_hetero_pp_docker.sh
+     --pp-size 3 --head 10.0.0.11 --middle 10.0.0.12 --peer 10.0.0.13
+     --gloo-links 192.168.10.1,192.168.10.2,192.168.20.1,192.168.20.2
+     --model /本机模型目录 --devices 0 --npu-core-fractions 1,1/2,1)
+"${pp3[@]}" --profile
+```
+
+每段数据链路都要能双向建立 TCP 连接。填写各网口的主 IPv4，`ip route get 对端数据IP`
+返回的源地址应为本端数据 IP。A 与 C 只需通过管理网互通。若指定 `--interface`，
+在此模式下填本机管理网口。head 的启动报告中搜索 `gloo_data_links`，可看到每个
+stage 的本端 IP、对端 IP 和实际建组网口；B 有两条。在线推理的激活张量和
+profiling 的 READY/DONE 回执都经各自的相邻数据链路。
 
 默认从均分层数采样，也可加 `--layers A,B,C` 指定一个能在三张卡上装下的初始分层。
 原版 EdgeShard latency 采样使用 32 条预热、64 条正式合成输入，每条输出一个 token。

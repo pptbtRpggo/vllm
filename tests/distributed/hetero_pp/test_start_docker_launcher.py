@@ -197,13 +197,19 @@ def test_pp2_vnpu_docker_launches_the_correct_local_ranks(
 
 @pytest.mark.parametrize("ip, soc", [("53", "310p"), ("55", "910b"), ("54", "910b")])
 @pytest.mark.parametrize("profile", [False, True])
-def test_pp3_one_device_per_host_through_both_launchers(environment, ip, soc, profile):
+@pytest.mark.parametrize("split", [False, True])
+def test_pp3_one_device_per_host_through_both_launchers(
+    environment, ip, soc, profile, split
+):
     environment["TEST_LOCAL_IP"] = "141.147.135." + ip
     model = Path(environment["TEST_MODEL"])
     (model / "config.json").write_text(
         '{"architectures":["Qwen2ForCausalLM"],"num_hidden_layers":28}'
     )
     args = ["--pp-size", "3", "--middle", "55", "--npu-core-fractions", "1,1/2,1"]
+    data_ips = ["192.168.1.1", "192.168.1.2", "192.168.2.1", "192.168.2.2"]
+    if split:
+        args.extend(["--gloo-links", ",".join(data_ips)])
     if profile:
         args.append("--profile")
     result = invoke(environment, *args, "--devices", "6", "--dry-run")
@@ -236,6 +242,8 @@ def test_pp3_one_device_per_host_through_both_launchers(environment, ip, soc, pr
     )
     launch = json.loads(result.stdout)
     assert launch["plan"]["validation_mode"] == "gloo_pp3"
+    assert launch["plan"].get("gloo_links") == (data_ips if split else None)
+    assert "--node-ip-address=141.147.135." + ip in launch["ray_command"]
     stages = launch["plan"]["stages"]
     assert [
         (

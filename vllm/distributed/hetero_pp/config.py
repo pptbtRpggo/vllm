@@ -6,7 +6,16 @@ import math
 import os
 from dataclasses import dataclass
 from fractions import Fraction
+from ipaddress import IPv4Address
 from pathlib import Path
+
+
+def adjacent_data_peers(links, rank):
+    """Yield (global peer rank, local IPv4, peer IPv4) in pipeline order."""
+    if rank > 0:
+        yield rank - 1, links[2 * rank - 1], links[2 * rank - 2]
+    if rank < 2:
+        yield rank + 1, links[2 * rank], links[2 * rank + 1]
 
 
 @dataclass(frozen=True)
@@ -22,10 +31,11 @@ class PipelinePlan:
     stages: tuple[Stage, ...]
     timeout_s: float = 120.0
     validation_mode: str = "mixed"
+    gloo_links: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, value, total_layers):
-        if set(value) - {"stages", "timeout_s", "validation_mode"}:
+        if set(value) - {"stages", "timeout_s", "validation_mode", "gloo_links"}:
             raise ValueError("unknown pipeline plan fields")
         raw = value.get("stages", [])
         mode = value.get("validation_mode", "mixed")
@@ -66,6 +76,33 @@ class PipelinePlan:
         expected = ["910B", "910B", "310P", "310P"] if mode == "mixed" else ["910B"] * 4
         if mode == "gloo_pp3" and len({s.node_ip for s in stages}) != 3:
             raise ValueError("Gloo PP3 requires one stage per node")
+        links: tuple[str, ...] = ()
+        if "gloo_links" in value:
+            raw_links = value["gloo_links"]
+            if (
+                mode != "gloo_pp3"
+                or not isinstance(raw_links, list)
+                or (
+                    len(raw_links) != 4
+                    or not all(isinstance(a, str) for a in raw_links)
+                )
+            ):
+                raise ValueError("gloo_links requires four data IPv4 addresses for PP3")
+            addresses = [IPv4Address(a) for a in raw_links]
+            if any(
+                a.is_multicast
+                or a.is_unspecified
+                or a.is_loopback
+                or a == IPv4Address("255.255.255.255")
+                for a in addresses
+            ):
+                raise ValueError("gloo_links requires unicast host addresses")
+            links = tuple(map(str, addresses))
+            a, b_in, b_out, c = links
+            if {a, c} & {b_in, b_out} or a == c:
+                raise ValueError(
+                    "data IP addresses on different hosts must be distinct"
+                )
         if mode not in ("gloo_pp3", "910b_pp2") and not (
             stages[0].node_ip == stages[1].node_ip
             and stages[2].node_ip == stages[3].node_ip
@@ -83,7 +120,7 @@ class PipelinePlan:
             or not 0 < timeout <= 1800
         ):
             raise ValueError("timeout_s must be in (0, 1800]")
-        return cls(tuple(stages), float(timeout), mode)
+        return cls(tuple(stages), float(timeout), mode, links)
 
     @property
     def layer_ranges(self):

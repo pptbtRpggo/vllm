@@ -20,6 +20,7 @@ ray_port="${RAY_PORT:-16379}" api_port="${SERVICE_PORT:-8000}"
 master_port="${MASTER_PORT:-29501}"
 layers="${PP_LAYERS:-}"
 npu_core_fractions=""
+gloo_links=""
 interface="" dry_run=false debug_shell=false profile=false verify_overlap=false trace_root=""
 forward=()
 
@@ -35,6 +36,7 @@ usage() {
   --head VALUE         主端 IP 或末段；也可设置 HEAD_LAST / HEAD_IP
   --peer VALUE         另一个节点 IP 或末段；也可设置 PEER_LAST / PEER_IP
   --middle VALUE       PP3 的中间节点；三个地址按 stage 0、1、2 排列，各一张卡
+  --gloo-links A,B左,B右,C   四个数据 IPv4；使用此项时 head/middle/peer 填管理 IP
   --pp-size 2|3|4      默认 PP4；PP3 用 Gloo；PP2 用 HCCL，省略两端地址表示单机
   --head-soc 910b|310p  head 型号，PP3 默认 310p，其他默认 910b
   --middle-soc 910b|310p  PP3 中间卡型号，默认 910b，末端也默认 910b
@@ -143,6 +145,9 @@ while (($#)); do
     --help|-h) usage; exit 0 ;;
     --dry-run) dry_run=true; shift ;;
     --shell) debug_shell=true; shift ;;
+    --gloo-links)
+      (($# >= 2)) && [[ -n "$2" && "$2" != --* ]] || die '--gloo-links 缺少数据 IP'
+      gloo_links="$2"; shift 2 ;;
     --profile) profile=true; shift ;;
     --profile-ttft)
       [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die '--profile-ttft 需要正整数并发数'
@@ -179,6 +184,11 @@ normalize_soc() {
   esac
 }
 [[ "$pp_size" =~ ^[234]$ ]] || die '--pp-size 只能是 2、3 或 4'
+if [[ -n "$gloo_links" ]]; then
+  [[ "$pp_size" == 3 && "${transport:-gloo}" == gloo ]] || die '--gloo-links 仅用于三机 Gloo PP3'
+  [[ "$gloo_links" =~ ^[^,]+,[^,]+,[^,]+,[^,]+$ ]] || die '--gloo-links 需要 A、B左、B右、C 四个 IPv4'
+  forward+=(--gloo-links "$gloo_links")
+fi
 if [[ "$pp_size" == 3 ]]; then
   [[ -n "$middle" ]] || die '三机 PP3 需要 --middle'
   [[ "${transport:-gloo}" == gloo ]] || die '三机 PP3 使用 Gloo'

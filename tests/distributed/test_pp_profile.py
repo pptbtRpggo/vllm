@@ -425,6 +425,7 @@ class ProfileControllerTests(unittest.TestCase):
     def test_pp3_gloo_profile_keeps_two_ack_hops_and_middle_quota(self):
         layout = {
             "validation_mode": "gloo_pp3",
+            "gloo_links": ["192.0.2.1", "192.0.2.2", "198.51.100.1", "198.51.100.2"],
             "stages": [
                 {"node_ip": "10.0.0.1", "soc": "310P", "layers": 2},
                 {
@@ -463,8 +464,18 @@ class ProfileControllerTests(unittest.TestCase):
                 return result
 
         engine = ThreeHostEngine(layout=layout)
+        a, b_left, b_right, c = layout["gloo_links"]
+        paths = [
+            [(1, a, b_left, "nic1")],
+            [(0, b_left, a, "nic2"), (2, b_right, c, "nic3")],
+            [(1, c, b_right, "nic4")],
+        ]
         for rank, report in enumerate(engine.worker_reports):
             report["identity"] = {"node_id": str(rank), "device_id": 0}
+            report["gloo_data_links"] = [
+                dict(peer_rank=peer, local_ip=local_ip, peer_ip=peer_ip, interface=nic)
+                for peer, local_ip, peer_ip, nic in paths[rank]
+            ]
         engine.worker_reports[1]["npu_core_limit"] = {"fraction": "1/2"}
         args = engine_args()
         args.pipeline_parallel_size = 3
@@ -498,6 +509,12 @@ class ProfileControllerTests(unittest.TestCase):
             (self.directory / "recommended_hetero_plan.json").read_text()
         )
         assert recommendation["stages"][1]["npu_core_fraction"] == "1/2"
+        assert recommendation["gloo_links"] == layout["gloo_links"]
+        engine.worker_reports[1]["gloo_data_links"].pop()
+        with self.assertRaisesRegex(ValueError, "rank 1 Gloo data links"):
+            self.mod._validate_startup(
+                engine.worker_reports, layout, engine.llm_engine.vllm_config
+            )
         assert "--pipeline-parallel-size 3" in self.mod.format_serve_command(
             plan, self.directory
         )

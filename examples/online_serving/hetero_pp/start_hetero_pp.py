@@ -46,6 +46,11 @@ def argument_parser():
     parser.add_argument("--head", help="主端 IPv4；单机 PP2 可省略")
     parser.add_argument("--peer", help="另一个节点 IPv4；单机 PP2 省略")
     parser.add_argument("--middle", help="三机 Gloo PP3 的中间节点 IPv4")
+    parser.add_argument(
+        "--gloo-links",
+        type=parse_gloo_links,
+        help="PP3 两段数据链路的 IPv4，按 A、B左、B右、C 排列；三个节点地址用于管理网",
+    )
     parser.add_argument("--pp-size", type=int, choices=(2, 3, 4), default=4)
     parser.add_argument(
         "--transport",
@@ -208,12 +213,24 @@ def node_layout(args):
     ]
 
 
+def parse_gloo_links(value):
+    parts = value.split(",")
+    if len(parts) != 4:
+        raise argparse.ArgumentTypeError("--gloo-links 需要 A、B左、B右、C 四个 IPv4")
+    try:
+        return [str(ipaddress.IPv4Address(part)) for part in parts]
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def validate_options(args):
     if args.profile_ttft is not None:
         if args.profile_ttft < 1:
             raise ValueError("--profile-ttft 需要正整数并发数")
         args.profile = True
     args.transport = args.transport or ("hccl" if args.pp_size == 2 else "gloo")
+    if args.gloo_links and (args.pp_size != 3 or args.transport != "gloo"):
+        raise ValueError("--gloo-links 仅用于三机 Gloo PP3")
     if args.pp_size == 3:
         if args.transport != "gloo" or not all((args.head, args.middle, args.peer)):
             raise ValueError("三机 PP3 需要 Gloo 和 --head、--middle、--peer")
@@ -402,6 +419,8 @@ def make_launch(args, node_ip, python, environment, output=None):
         plan["validation_mode"] = "910b_pp2"
     elif args.pp_size == 3:
         plan["validation_mode"] = "gloo_pp3"
+        if args.gloo_links:
+            plan["gloo_links"] = args.gloo_links
     elif (args.head_soc, args.peer_soc) != ("910b", "310p"):
         plan["validation_mode"] = (
             "910b_only" if args.head_soc == args.peer_soc == "910b" else "explicit"

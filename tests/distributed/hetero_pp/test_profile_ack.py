@@ -3,6 +3,7 @@
 """Real CPU/Gloo acknowledgements; no NPU or Ray runtime is initialized."""
 
 import json
+import os
 import tempfile
 import time
 from datetime import timedelta
@@ -58,12 +59,37 @@ def exchange(rank, rendezvous, directory, scenario, size):
 
             return super()._post(post, delayed, buffers)
 
-    channel = channel_module.TensorDictChannel(
-        dist.group.WORLD, "cpu", transport_cls=DelayedCopy
-    )
+    if scenario == "split_profile":
+        from vllm.distributed.hetero_pp.data_links import AdjacentGlooChannels
+
+        previous = os.environ.get("GLOO_SOCKET_IFNAME")
+        channel = AdjacentGlooChannels(
+            ("127.0.0.1",) * 4, rank, dist.group.WORLD, "cpu", 8
+        )
+        assert os.environ.get("GLOO_SOCKET_IFNAME") == previous
+        peers = {0: [1], 1: [0, 2], 2: [1]}[rank]
+        assert [p["peer_rank"] for p in channel.paths] == peers
+        for peer in peers:
+            assert dist.get_process_group_ranks(channel.group_for(peer)) == sorted(
+                (rank, peer)
+            )
+        # First deliver a tensor without any profiling wrappers, as in serving.
+        if rank == 0:
+            data = {"hidden_states": torch.tensor([31, 32])}
+        else:
+            data = channel.recv(rank - 1, 0)
+            assert torch.equal(data["hidden_states"], torch.tensor([31, 32]) + rank - 1)
+            data["hidden_states"] += 1
+        if rank < size - 1:
+            for work in channel.send(data, rank + 1, 0):
+                work.wait(timedelta(seconds=8))
+    else:
+        channel = channel_module.TensorDictChannel(
+            dist.group.WORLD, "cpu", transport_cls=DelayedCopy
+        )
     rows = []
     live_profiler = None
-    if scenario == "profile":
+    if scenario in ("profile", "split_profile"):
         model = TinyModel()
         live_profiler = profiler.StageProfiler(
             Path(directory) / f"profile-{rank}",
@@ -154,6 +180,7 @@ def exchange(rank, rendezvous, directory, scenario, size):
 @pytest.mark.parametrize(
     "size,scenario",
     [
+        (3, "split_profile"),
         (3, "profile"),
         (4, "normal"),
         (4, "late_peer"),

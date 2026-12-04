@@ -585,6 +585,19 @@ def _validate_startup(reports, topology, config, transport=_TRANSPORT) -> str | 
                 f"rank {rank} startup does not match profile topology/model/transport"
             )
         fraction = str(Fraction(stage.get("npu_core_fraction", "1")))
+        if "gloo_links" in topology:
+            from vllm.distributed.hetero_pp.config import adjacent_data_peers
+
+            paths = report.get("gloo_data_links", [])
+            observed = [
+                (p.get("peer_rank"), p.get("local_ip"), p.get("peer_ip"))
+                for p in paths
+                if p.get("interface")
+            ]
+            if observed != list(adjacent_data_peers(topology["gloo_links"], rank)):
+                raise ValueError(
+                    f"rank {rank} Gloo data links differ from profile plan"
+                )
         actual = report.get("npu_core_limit", {}).get("fraction", "1")
         if actual != fraction:
             raise ValueError(

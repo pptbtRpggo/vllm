@@ -82,6 +82,7 @@ class PipelineActor:
         )
         self.wrapper.init_worker([kwargs])
         self.wrapper.worker._hetero_stage_soc = stage.soc
+        self.wrapper.worker._hetero_gloo_links = plan.gloo_links
         self.wrapper.worker._hetero_npu_core_fraction = stage.npu_core_fraction
         self.wrapper.init_device()
         self.wrapper.worker._hetero_verify_overlap = (
@@ -142,6 +143,10 @@ class PipelineActor:
         )
         if stage.npu_core_fraction != "1":
             report["npu_core_limit"] = self.wrapper.worker._hetero_npu_core_limit
+        if plan.gloo_links:
+            report["gloo_data_links"] = (
+                self.wrapper.worker._hetero_channel.channel.paths
+            )
         self.wrapper.worker._hetero_profile_identity = {
             **report,
             "profile_device_id": rank,
