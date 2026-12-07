@@ -57,6 +57,41 @@ def test_offline_replan_needs_only_trace_and_scenarios(tmp_path):
     assert not logs.exists()
 
 
+def test_offline_tail_replay_mounts_supplement_and_both_link_receipts(tmp_path):
+    primary, supplement = (tmp_path / name / "trace" for name in ("base", "extra"))
+    for trace in (primary, supplement):
+        trace.mkdir(parents=True)
+        (trace.parent / "wire_verified.json").write_text("{}")
+    command = subprocess.run(
+        [
+            "bash",
+            str(SCRIPT),
+            "--replan-ttft",
+            str(primary),
+            "24:150",
+            "--ttft-metric",
+            "p90",
+            "--mixed-trace",
+            str(supplement),
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    args = shlex.split(command.stdout)
+    assert args[args.index("--mixed-trace") + 1] == "/work/ttft_supplement/trace"
+    for src, dest in (
+        (supplement, "/work/ttft_supplement/trace"),
+        (
+            supplement.parent / "wire_verified.json",
+            "/work/ttft_supplement/wire_verified.json",
+        ),
+        (primary.parent / "wire_verified.json", primary.parent / "wire_verified.json"),
+    ):
+        assert f"type=bind,src={src},dst={dest},readonly" in args
+
+
 def test_closed_loop_exact_solver_reaches_offline_container(tmp_path):
     result = subprocess.run(
         [

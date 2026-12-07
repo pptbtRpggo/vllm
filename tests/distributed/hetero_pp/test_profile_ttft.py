@@ -161,6 +161,8 @@ def test_live_capture_to_tail_plan_and_offline_replan(tmp_path, output_tokens):
     )
     out = trace / "ttft_plan.json"
     report = plan(trace, out, 2, 18, "p90")
+    assert report["strategy"] == "batch_shape_ridge_closed_loop_v2"
+    assert report["replay_backend"] in ("cpp", "python")
     assert (
         report["evaluated_count"] == report["feasible_count"]
         and report["evaluated_count"] > 1
@@ -168,9 +170,8 @@ def test_live_capture_to_tail_plan_and_offline_replan(tmp_path, output_tokens):
     assert report["optimum"]["p90_ttft_ms"] == min(
         r["p90"] for r in report["ranking_ms"]
     )
-    assert (
-        metrics(report["optimum"]["request_ttft_ms"])["p90"]
-        == report["optimum"]["p90_ttft_ms"]
+    assert metrics(report["optimum"]["request_ttft_ms"])["p90"] == pytest.approx(
+        report["optimum"]["p90_ttft_ms"], abs=1e-6
     )
     assert len(report["optimum"]["request_ttft_ms"]) == 18
     assert report["measured_optimal"] is False
@@ -194,6 +195,21 @@ def test_live_capture_to_tail_plan_and_offline_replan(tmp_path, output_tokens):
     assert replay["optimum"]["p99_ttft_ms"] == min(
         r["p99"] for r in replay["ranking_ms"]
     )
+    lengths = tmp_path / "lengths.json"
+    lengths.write_text(json.dumps([{"prompt": 5, "output": output_tokens}] * 7))
+    replan(
+        [
+            str(trace),
+            str(tmp_path),
+            "3:7",
+            "--ttft-metric",
+            "mean",
+            "--request-lengths",
+            str(lengths),
+        ]
+    )
+    (custom,) = tmp_path.glob("ttft_c3_n7_mean_lengths_*.json")
+    assert json.loads(custom.read_text())["target_prompt_lengths"] == [5] * 7
     clockfile = trace / "ttft_calibration_clients.json"
     clockfile.write_text("{}")
     with pytest.raises(ValueError, match="digest"):

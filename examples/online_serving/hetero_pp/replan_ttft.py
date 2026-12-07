@@ -47,6 +47,11 @@ def main(argv=None):
     parser.add_argument("--prompt-tokens", type=int)
     parser.add_argument("--output-tokens", type=int)
     parser.add_argument("--request-lengths", type=Path)
+    parser.add_argument(
+        "--mixed-trace",
+        type=Path,
+        help="同配置的补充 TTFT 采样目录，供缺失混合批时使用",
+    )
     solver = parser.add_mutually_exclusive_group()
     solver.add_argument("--search-budget", type=int)
     solver.add_argument("--exact-model", action="store_true")
@@ -67,7 +72,6 @@ def main(argv=None):
         args.explain_batches
         or args.exact_model
         or args.calibration_table
-        or args.request_lengths
         or any(x is not None for x in options)
     ):
         parser.error("闭环参数需要 --closed-loop")
@@ -94,6 +98,10 @@ def main(argv=None):
     new_ttft = capture.get("workload", {}).get("ttft_calibration", False)
     if args.ttft_metric and not new_ttft:
         parser.error("--ttft-metric 需要新版 --profile-ttft 的采样")
+    if args.request_lengths and not (new_ttft or args.closed_loop):
+        parser.error("--request-lengths 需要 TTFT 或闭环采样")
+    if args.mixed_trace and (not new_ttft or args.closed_loop):
+        parser.error("--mixed-trace 仅用于新版 TTFT 采样")
     calibration = None
     if args.closed_loop:
         from vllm.distributed.pp_closed_loop_plan import (
@@ -207,11 +215,20 @@ def main(argv=None):
             from examples.online_serving.hetero_pp.profile_ttft import plan as rank_ttft
 
             metric = args.ttft_metric or "p90"
+            label = f"_lengths_{sizes_sha[:16]}" if ordered_workload else ""
             output = (
                 args.output_dir
-                / f"ttft_c{int(concurrency)}_n{int(requests)}_{metric}.json"
+                / f"ttft_c{int(concurrency)}_n{int(requests)}_{metric}{label}.json"
             )
-            rank_ttft(args.trace, output, int(concurrency), int(requests), metric)
+            rank_ttft(
+                args.trace,
+                output,
+                int(concurrency),
+                int(requests),
+                metric,
+                request_sizes=ordered_workload,
+                mixed_trace=args.mixed_trace,
+            )
             continue
         output = args.output_dir / f"ttft_c{int(concurrency)}_n{int(requests)}.json"
         pending = output.with_suffix(".tmp")

@@ -7,13 +7,18 @@ import hashlib
 import json
 import math
 from collections import Counter, defaultdict
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from statistics import fmean, median
 from tempfile import NamedTemporaryFile
 from time import monotonic
 
+from examples.online_serving.hetero_pp.ttft_shape_replay import (
+    FEATURES,
+    fast_scorer,
+    fit_shape_cost,
+)
 from vllm.distributed.pp_calibrated_partition import _nonnegative_line
 from vllm.distributed.pp_closed_loop import Durations, HostTiming, RequestSize, simulate
 from vllm.distributed.pp_closed_loop_plan import (
@@ -29,8 +34,8 @@ from vllm.distributed.pp_partition_search import rank_partitions
 from vllm.distributed.pp_shape_cost import batch_shape_key
 
 
-def fit_cost(records):
-    layers, indexed = paired_profile_batches(records)
+def fit_cost(records, *, paired=None):
+    layers, indexed = paired if paired is not None else paired_profile_batches(records)
     measured_layer_rank_costs([records], workload="all", warmup_steps=0)
     samples = defaultdict(list)
     for key, row in indexed[0].items():
@@ -187,7 +192,20 @@ def metrics(ttfts):
     )
 
 
-def plan(trace, output, concurrency, count, objective):
+@dataclass
+class Calibration:
+    manifest: dict
+    digest: str
+    scheduler: dict
+    tables: list
+    layers: tuple
+    fits: dict
+    measured: dict
+    prompt_lengths: list
+    host: HostTiming
+
+
+def _capture(trace):
     from examples.online_serving.hetero_pp.replan_ttft import check_inputs
 
     check_inputs(trace)
@@ -197,8 +215,6 @@ def plan(trace, output, concurrency, count, objective):
     workload = manifest["workload"]
     if not workload.get("ttft_calibration"):
         raise ValueError("需要用 --profile-ttft 重新采集多长度样本")
-    if min(concurrency, count) < 1 or objective not in ("mean", "p90", "p99"):
-        raise ValueError("invalid TTFT objective or scenario")
     if (
         cfg["async_scheduling"]
         or cfg["enable_prefix_caching"]
@@ -212,31 +228,9 @@ def plan(trace, output, concurrency, count, objective):
     full = json.loads(raw)
     if full.get("speculative_config") is not None:
         raise ValueError("speculative decoding is outside the TTFT model")
-    pp = cfg["pipeline_parallel_size"]
-    limits = serving_limits(full["scheduler_config"], concurrency, pp)
-    memory = resolve_memory_profile(None, trace)
-    if memory is None:
-        raise ValueError("missing memory evidence")
-    layers, fits, cost, measured = fit_cost(require_complete_traces(trace, pp))
-    memory.validate_dimensions(sum(layers), pp)
-    measured_shapes = Counter(shape for _, _, shape in measured.values())
-    fit_errors = []
-    for batch_id, (phase, spans, shape) in measured.items():
-        predicted = cost(layers, shape)
-        errors = [a - b for a, b in zip(predicted.stages, spans[::2], strict=True)]
-        fit_errors.append(
-            dict(
-                batch_id=batch_id,
-                phase=phase,
-                requests=len(shape),
-                query_tokens=sum(q for q, _, _ in shape),
-                samples_with_same_shape=measured_shapes[shape],
-                measured_stage_ms=spans[::2],
-                predicted_stage_ms=predicted.stages,
-                stage_error_predicted_minus_measured_ms=errors,
-            )
-        )
-
+    rows = require_complete_traces(trace, cfg["pipeline_parallel_size"])
+    layers, tables = paired_profile_batches(rows)
+    _, fits, _, measured = fit_cost(rows, paired=(layers, tables))
     lengths = [
         len(p["prompt_token_ids"])
         for group in workload["iteration_prompts"]
@@ -271,10 +265,130 @@ def plan(trace, output, concurrency, count, objective):
     ):
         raise ValueError("incomplete calibration client receipts")
     host = fit_clock(client, clocks["scheduler"], measured, workload["max_tokens"])
+    return Calibration(
+        manifest,
+        hashlib.sha256(manifest_raw).hexdigest(),
+        full["scheduler_config"],
+        tables,
+        layers,
+        fits,
+        measured,
+        lengths,
+        host,
+    )
+
+
+def _wire_factors(trace):
+    receipt = trace.parent / "wire_verified.json"
+    if receipt.is_file():
+        return {
+            edge: value["factor"]
+            for edge, value in json.loads(receipt.read_bytes()).items()
+        }
+    return None
+
+
+def plan(
+    trace,
+    output,
+    concurrency,
+    count,
+    objective,
+    *,
+    request_sizes=None,
+    mixed_trace=None,
+):
+    if min(concurrency, count) < 1 or objective not in ("mean", "p90", "p99"):
+        raise ValueError("invalid TTFT objective or scenario")
+    calibration = _capture(trace)
+    manifest, layers = calibration.manifest, calibration.layers
+    fits, tables, host = calibration.fits, calibration.tables, calibration.host
+    batches = list(calibration.measured.items())
+    workload = manifest["workload"]
+    cfg = manifest["engine_config"]
+    pp = len(layers)
+    limits = serving_limits(calibration.scheduler, concurrency, pp)
+    memory = resolve_memory_profile(None, trace)
+    if memory is None:
+        raise ValueError("missing memory evidence")
+    memory.validate_dimensions(sum(layers), pp)
+    supplemental_digest = None
+    if mixed_trace is not None:
+        if "mixed" in fits:
+            raise ValueError("primary calibration already includes mixed batches")
+        extra = _capture(mixed_trace)
+        supplemental_digest = extra.digest
+        compat = (
+            "engine_config",
+            "model_config_sha256",
+            "hetero_plan",
+            "transport",
+            "compute_timing",
+            "comm_timing",
+            "source_hashes",
+        )
+        if (
+            any(extra.manifest[key] != manifest[key] for key in compat)
+            or extra.manifest["workload"]["max_tokens"] != workload["max_tokens"]
+            or _wire_factors(trace) != _wire_factors(mixed_trace)
+        ):
+            raise ValueError("incompatible supplemental mixed calibration")
+        if "mixed" not in extra.fits:
+            raise ValueError("supplemental calibration has no measured mixed batches")
+        fits["mixed"] = extra.fits["mixed"]
+        host = replace(host, mixed_result_ms=extra.host.mixed_result_ms)
+        for table, extra_table in zip(tables, extra.tables, strict=True):
+            table.update(
+                {
+                    k: row
+                    for k, row in extra_table.items()
+                    if _phase(batch_shape_key(row)) == "mixed"
+                }
+            )
+        batches.extend(
+            (key, batch) for key, batch in extra.measured.items() if batch[0] == "mixed"
+        )
+    cost = fit_shape_cost(tables, manifest["hetero_plan"]["stages"], fits)
+    measured_shapes = Counter(shape for _, (_, _, shape) in batches)
+    errors_by_phase = defaultdict(list)
+    fit_errors = []
+    for batch_id, (phase, spans, shape) in batches:
+        predicted = cost(layers, shape)
+        errors = [a - b for a, b in zip(predicted.stages, spans[::2], strict=True)]
+        errors_by_phase[phase].append(errors)
+        fit_errors.append(
+            dict(
+                batch_id=batch_id,
+                phase=phase,
+                requests=len(shape),
+                query_tokens=sum(q for q, _, _ in shape),
+                samples_with_same_shape=measured_shapes[shape],
+                measured_stage_ms=spans[::2],
+                predicted_stage_ms=predicted.stages,
+                stage_error_predicted_minus_measured_ms=errors,
+            )
+        )
+
+    for phase, phase_errors in errors_by_phase.items():
+        for stage, errors in zip(
+            fits[phase]["stages"], zip(*phase_errors), strict=True
+        ):
+            stage["token_only_mae_ms"] = stage["stage_fit_mae_ms"]
+            stage["stage_fit_mae_ms"] = fmean(map(abs, errors))
+
+    lengths = calibration.prompt_lengths
     work = [
         RequestSize(lengths[i % len(lengths)], workload["max_tokens"])
         for i in range(count)
     ]
+    if request_sizes is not None:
+        if len(request_sizes) != count or any(
+            w.output != workload["max_tokens"] or w.prompt < 1 for w in request_sizes
+        ):
+            raise ValueError(
+                "request lengths must match count and captured output length"
+            )
+        work = request_sizes
     if any(w.prompt + w.output > cfg["max_model_len"] for w in work):
         raise ValueError("request exceeds captured context")
     print(
@@ -289,12 +403,19 @@ def plan(trace, output, concurrency, count, objective):
             flush=True,
         )
     scores = {}
+    accelerated = fast_scorer(cost, work, limits, host)
+    backend = "cpp" if accelerated is not None else "python"
+    print(f"batch-shape ridge; {backend} replay", flush=True)
     last_progress = monotonic()
 
     def score(parts):
         nonlocal last_progress
-        replay = simulate(parts, work, limits, host, cost)
-        scores[parts] = metrics(replay.ttft_ms)
+        ttfts = (
+            accelerated(parts)
+            if accelerated is not None
+            else simulate(parts, work, limits, host, cost).ttft_ms
+        )
+        scores[parts] = metrics(ttfts)
         now = monotonic()
         if now - last_progress >= 30:
             print(f"已模拟 {len(scores)} 个显存可行切分，当前切分 {parts}", flush=True)
@@ -318,6 +439,12 @@ def plan(trace, output, concurrency, count, objective):
     def detail(parts):
         replay = simulate(parts, work, limits, host, cost, explain_batches=True)
         ttfts = replay.ttft_ms
+        if accelerated is not None and any(
+            abs(a - b) > 0.01 for a, b in zip(accelerated(parts), ttfts, strict=True)
+        ):
+            raise ValueError(
+                "C++ and reference TTFT replay differ by more than 0.01 ms"
+            )
         ranks = sorted(range(count), key=ttfts.__getitem__)
         outside = Counter()
         for batch in replay.batches:
@@ -353,7 +480,15 @@ def plan(trace, output, concurrency, count, objective):
 
     winner = detail(best)
     report = dict(
-        strategy="phase_token_fit_closed_loop_v1",
+        strategy="batch_shape_ridge_closed_loop_v2",
+        replay_backend=backend,
+        layer_model=dict(
+            features=FEATURES,
+            weights=cost.weights.tolist(),
+            ridge_alpha=1.0,
+            min_layer_ms=0.01,
+        ),
+        supplemental_mixed_manifest_sha256=supplemental_digest,
         objective=objective,
         quantile="nearest rank",
         measured_optimal=False,
@@ -365,9 +500,14 @@ def plan(trace, output, concurrency, count, objective):
         evaluated_count=search["evaluated_count"],
         feasible_count=search["feasible_count"],
         assumptions=[
-            "synthetic prompt lengths in measured order, fixed output length",
+            (
+                "user-supplied prompt lengths"
+                if request_sizes is not None
+                else "synthetic prompt lengths in measured order"
+            )
+            + ", fixed output length",
             "FCFS, closed-loop refill, FIFO stages and links, no preemption",
-            "per-rank homogeneous decoder layers; phase-specific affine token cost",
+            "per-rank homogeneous decoder layers; batch-shape ridge cost",
             "unmeasured host delays set to zero",
         ],
         target_prompt_lengths=[w.prompt for w in work],
@@ -379,7 +519,7 @@ def plan(trace, output, concurrency, count, objective):
             "local engine client and scheduler; median per-phase result residual "
             "after measured stages and hops; HTTP omitted"
         ),
-        manifest_sha256=hashlib.sha256(manifest_raw).hexdigest(),
+        manifest_sha256=calibration.digest,
         ranking_ms=ranking,
         optimum=winner,
         comparisons=[detail(layers) if layers != best else winner],

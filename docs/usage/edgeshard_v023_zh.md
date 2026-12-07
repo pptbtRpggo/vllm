@@ -531,7 +531,7 @@ HTTP 是最后的服务复验，不能替代前面的 profiler 完整性和 prof
 在已经跑通的部署命令后加 `--profile-ttft 48`。默认按并发 48、150 条请求、每条输出一个 token 的预测 P90 TTFT 选层。
 例如 `--profile-ttft 48 --ttft-metric p99 --profile-requests 300 --output-tokens 8` 改为优化 300 条请求的 P99。目标可选 `p90`、`p99`、`mean`。各节点沿用部署时相同的设备、分层、传输及组批配置。
 
-采集使用 32 条独立预热和 64 条正式合成请求，输入长度循环取 16、32、48、64 token。校准器按目标并发、序列上限和 token budget 设置批宽，同时采较小和相邻批宽。多 token 输出时，在部分轮次的 decode 期间加入新请求，以获取混合批。对每卡、每个实际观察到的阶段，分别拟合每层耗时随本批 query token 数的变化，单列固定开销并拟合每条链路耗时。每个成本模型都能查到采样数、token 范围和拟合误差。
+采集使用 32 条独立预热和 64 条正式合成请求，输入长度循环取 16、32、48、64 token。校准器按目标并发、序列上限和 token budget 设置批宽，同时采较小和相邻批宽。多 token 输出时，在部分轮次的 decode 期间加入新请求，以获取混合批。规划器用各卡实测的单层耗时做岭回归，输入包括批内请求数、prefill 和 decode token 数、历史上下文、stage 序号和核配额。每个 stage 的计算时间等于固定开销加上层数乘预测单层耗时。各阶段的固定开销和有向链路耗时单独估计。
 
 规划器保留设备顺序，在显存模型允许的全部连续切分上分别重算组批、首 token 和完成时间。每个请求收到完整输出才补发。TTFT 从本地客户端提交计到首 token，主机时延取自校准时记录的本地引擎调用；HTTP 和生产流量到达波动仍需用普通服务实测。P90/P99 对逐请求 TTFT 取 nearest rank。合成输入与 GSM8K 的实际长度分布可能不同。
 
@@ -549,6 +549,10 @@ head 输出推荐 `--layers` 和本轮目录。主要文件如下。
 bash examples/online_serving/hetero_pp/start_hetero_pp_docker.sh \
   --replan-ttft /实际日志目录/profiles/edgeshard_本轮 12:150 96:300 48:600 --ttft-metric p99
 ```
+
+Linux 和 macOS 上，规划器自动用本机 `c++` 在临时目录构建 CPU 回放库，一次规划进程编译一次。无可用编译器时自动使用相同成本模型的 Python 回放。`ttft_plan.json` 中的 `replay_backend` 为 `cpp` 或 `python`。使用加速器时，规划器会用 Python 对采样切分和推荐切分逐请求复核，允许的数值误差为 0.01 ms。
+
+离线重算可以加 `--request-lengths lengths.json`，按实际发送顺序提供长度，如 `[{"prompt":45,"output":256},{"prompt":73,"output":256}]`。条数须与目标请求数一致，每条的输出长度须与采样一致。若原采样缺少回放需要的混合批，可在离线命令上加 `--mixed-trace /路径/补充采样目录`，提供相同模型、设备、传输和服务配置下含混合批的 TTFT 采样。
 
 输出长度沿用采样配置。扩大并发时，查看 `batches_outside_measured_token_range` 判断有多少批使用了采样范围外的估值。旧采样仍可使用原离线固定组批入口，`--profile` 仍走原 EdgeShard latency DP。
 

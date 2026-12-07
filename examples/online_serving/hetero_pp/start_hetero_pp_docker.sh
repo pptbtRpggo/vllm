@@ -62,6 +62,7 @@ usage() {
   --replan-ttft DIR C:N [C:N ...]
     加 --closed-loop 根据完成时间补发并重新组批，可选 --prompt-tokens、--output-tokens、
     --search-budget 和 --host-timing FILE。--request-lengths FILE 按发送顺序指定每条请求长度。
+    TTFT 重算可用 --mixed-trace DIR 补充相同环境下实测的混合批。
     加 --explain-batches 导出推荐分层的预测组批表。
     加 --calibration-table FILE 用参考服务的组批和返回时刻校准各批型耗时。
     --exact-model 使用下界剪枝直到证明模型最优；与 --search-budget 互斥。
@@ -113,6 +114,7 @@ if [[ ${1:-} == --replan-ttft ]]; then
   host_mount=()
   lengths_mount=()
   calibration_mount=()
+  mixed_mount=()
   interpreter=python
   while (($#)); do
     case "$1" in
@@ -121,6 +123,20 @@ if [[ ${1:-} == --replan-ttft ]]; then
       --ttft-metric)
         [[ ${2:-} =~ ^(p90|p99|mean)$ ]] || die "$1 需要 p90、p99 或 mean"
         replan_args+=("$1" "$2"); shift ;;
+      --mixed-trace)
+        [[ -n ${2:-} && $2 != -* && $2 != *,* ]] || die "$1 需要补充采样目录"
+        mixed="$2"
+        [[ "$mixed" == /* ]] || mixed="$(pwd -P)/$mixed"
+        mixed_mount=(--mount "type=bind,src=$mixed,dst=/work/ttft_supplement/trace,readonly")
+        # Preserve optional per-link byte factors for compatibility checks.
+        for path in "$trace" "$mixed"; do
+          receipt="$(dirname -- "$path")/wire_verified.json"
+          [[ -f "$receipt" ]] || continue
+          dst="$receipt"
+          [[ "$path" != "$mixed" ]] || dst=/work/ttft_supplement/wire_verified.json
+          mixed_mount+=(--mount "type=bind,src=$receipt,dst=$dst,readonly")
+        done
+        replan_args+=("$1" /work/ttft_supplement/trace); shift ;;
       --output-tokens|--prompt-tokens|--search-budget)
         [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die "$1 需要正整数"
         replan_args+=("$1" "$2")
@@ -172,6 +188,7 @@ if [[ ${1:-} == --replan-ttft ]]; then
     ${host_mount[@]+"${host_mount[@]}"}
     ${lengths_mount[@]+"${lengths_mount[@]}"}
     ${calibration_mount[@]+"${calibration_mount[@]}"}
+    ${mixed_mount[@]+"${mixed_mount[@]}"}
     --entrypoint "$interpreter" "$image" -m examples.online_serving.hetero_pp.replan_ttft
     "$trace" /work/ttft_results "${scenarios[@]}" ${replan_args[@]+"${replan_args[@]}"})
   if "$dry_run"; then printf '%q ' "${command[@]}"; echo; exit 0; fi
