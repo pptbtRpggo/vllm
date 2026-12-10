@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -30,6 +31,7 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.utils import get_mm_features_in_window
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
     EncoderDecoderCacheManager,
@@ -149,6 +151,10 @@ class Scheduler(SchedulerInterface):
         assert num_gpu_blocks is not None and num_gpu_blocks > 0
 
         self.block_size = block_size
+        resident = os.environ.get("HETERO_PP_SSD_BLOCKS")
+        self.ssd_batch_capacity = min(map(int, resident.split(","))) if resident else 0
+        if resident and self.ssd_batch_capacity * block_size < self.max_model_len:
+            raise ValueError("each SSD stage must fit one maximum-length sequence")
         self.dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
         self.pcp_world_size = vllm_config.parallel_config.prefill_context_parallel_size
 
@@ -374,6 +380,8 @@ class Scheduler(SchedulerInterface):
         self.kv_cache_manager.new_step_starts()
 
         # First, schedule the RUNNING requests.
+        used_ssd_pages = 0
+        skipped_for_ssd = False
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
@@ -456,6 +464,15 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            if self.ssd_batch_capacity:
+                pages = cdiv(
+                    request.num_computed_tokens + num_new_tokens, self.block_size
+                )
+                if used_ssd_pages + pages > self.ssd_batch_capacity:
+                    skipped_for_ssd = True
+                    req_index += 1
+                    continue
+
             # Schedule newly needed KV blocks for the request.
             with record_function_or_nullcontext("schedule: allocate_slots"):
                 while True:
@@ -480,7 +497,13 @@ class Scheduler(SchedulerInterface):
                         if preempted_req in scheduled_running_reqs:
                             preempted_req_id = preempted_req.request_id
                             scheduled_running_reqs.remove(preempted_req)
-                            token_budget += num_scheduled_tokens.pop(preempted_req_id)
+                            removed = num_scheduled_tokens.pop(preempted_req_id)
+                            token_budget += removed
+                            if self.ssd_batch_capacity:
+                                used_ssd_pages -= cdiv(
+                                    preempted_req.num_computed_tokens + removed,
+                                    self.block_size,
+                                )
                             req_to_new_blocks.pop(preempted_req_id)
                             scheduled_spec_decode_tokens.pop(preempted_req_id, None)
                             preempted_encoder_inputs = scheduled_encoder_inputs.pop(
@@ -513,6 +536,8 @@ class Scheduler(SchedulerInterface):
             request_id = request.request_id
             req_to_new_blocks[request_id] = new_blocks
             num_scheduled_tokens[request_id] = num_new_tokens
+            if self.ssd_batch_capacity:
+                used_ssd_pages += pages
             token_budget -= num_new_tokens
             req_index += 1
 
@@ -750,6 +775,11 @@ class Scheduler(SchedulerInterface):
                         for i in encoder_inputs_to_schedule
                     )
 
+                if self.ssd_batch_capacity:
+                    pages = cdiv(num_computed_tokens + num_new_tokens, self.block_size)
+                    if used_ssd_pages + pages > self.ssd_batch_capacity:
+                        break
+
                 reserved_blocks = 0
                 if load_kv_async:
                     # An async load holds its blocks for the whole transfer with
@@ -841,6 +871,8 @@ class Scheduler(SchedulerInterface):
                     request_id
                 )
                 num_scheduled_tokens[request_id] = num_new_tokens
+                if self.ssd_batch_capacity:
+                    used_ssd_pages += pages
                 token_budget -= num_new_tokens
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
@@ -964,6 +996,10 @@ class Scheduler(SchedulerInterface):
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+        # Rotate only under physical page pressure so a long decode cohort
+        # cannot monopolize all resident pages until it finishes.
+        if skipped_for_ssd and self.policy == SchedulingPolicy.FCFS:
+            self.running.sort(key=lambda r: r.request_id in num_scheduled_tokens)
         return scheduler_output
 
     def _build_kv_connector_meta(

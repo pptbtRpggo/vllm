@@ -185,6 +185,74 @@ class NativeWorkerMixin(ProfileWorkerMixin):
             )
         return layers
 
+    _ssd_pager = None
+    _ssd_trace = None
+    _ssd_sequence = 0
+
+    def initialize_from_config(self, kv_cache_config):
+        configured = os.environ.get("HETERO_PP_SSD_BLOCKS")
+        if not configured:
+            return super().initialize_from_config(kv_cache_config)  # type: ignore[misc]
+
+        from dataclasses import replace
+
+        from vllm.distributed.hetero_pp.stage_ssd import PageStore, StagePager
+        from vllm.v1.kv_cache_interface import FullAttentionSpec
+
+        cfg = self.vllm_config
+        groups = kv_cache_config.kv_cache_groups
+        if (
+            len(groups) != 1
+            or type(groups[0].kv_cache_spec) is not FullAttentionSpec
+            or cfg.cache_config.enable_prefix_caching
+            or cfg.kv_transfer_config
+            or cfg.scheduler_config.async_scheduling
+            or cfg.speculative_config
+            or not cfg.model_config.enforce_eager
+            or cfg.use_v2_model_runner
+        ):
+            raise ValueError(
+                "stage SSD paging requires eager V1 full attention, "
+                "private KV pages, synchronous scheduler and no speculation"
+            )
+        cap = int(configured.split(",")[self.rank])
+        logical = kv_cache_config.num_blocks
+        if not 0 < cap < logical:
+            raise ValueError(f"stage SSD requires 1 <= resident pages < {logical}")
+        self._ssd_block_size = groups[0].kv_cache_spec.block_size
+        tensors = kv_cache_config.kv_cache_tensors
+        if any(t.size % logical or len(t.shared_by) != 1 for t in tensors):
+            raise ValueError("stage SSD needs private, equally sized pages per layer")
+        physical = replace(
+            kv_cache_config,
+            num_blocks=cap + 1,
+            kv_cache_tensors=[
+                replace(t, size=(t.size // logical) * (cap + 1)) for t in tensors
+            ],
+        )
+        super().initialize_from_config(physical)  # type: ignore[misc]
+        caches = self.model_runner.kv_caches
+        if not caches or any(len(pair) != 2 for pair in caches):
+            raise ValueError("expected local K and V tensors for each attention layer")
+        pages = [tensor for pair in caches for tensor in pair]
+        size = sum(t[0].numel() * t.element_size() for t in pages)
+        rate = int(os.environ["HETERO_PP_SSD_MIB_S"].split(",")[self.rank]) * 2**20
+        root = Path(os.environ["HETERO_PP_SSD_DIR"])
+        root.mkdir(parents=True, exist_ok=True)
+        self._ssd_trace = (root / f"kv-read-r{self.rank}-{os.getpid()}.jsonl").open(
+            "x", buffering=1
+        )
+        store = PageStore(root, size, rate, trace=self._ssd_trace, rank=self.rank)
+        self._ssd_pager = StagePager(pages, cap, store)
+        logger.info(
+            "PP SSD rank=%d logical=%d resident=%d bytes/page=%d read_Bps=%d",
+            self.rank,
+            logical,
+            cap,
+            size,
+            rate,
+        )
+
     def load_model(self):
         super().load_model()  # type: ignore[misc]
         profile = os.environ.get("HETERO_PP_RUN_MODE") == "profile"
@@ -271,6 +339,52 @@ class NativeWorkerMixin(ProfileWorkerMixin):
         return self._hetero_profiler.identity
 
     def execute_model(self, scheduler_output):
+        pager = self._ssd_pager
+        if pager is None:
+            return self._execute_native(scheduler_output)
+        cached = scheduler_output.scheduled_cached_reqs
+        pager.forget(
+            scheduler_output.finished_req_ids
+            | (scheduler_output.preempted_req_ids or set())
+            | cached.resumed_req_ids
+        )
+        starts = {
+            r.req_id: r.num_computed_tokens for r in scheduler_output.scheduled_new_reqs
+        }
+        starts.update(zip(cached.req_ids, cached.num_computed_tokens, strict=True))
+        work = {
+            req: (starts[req], n)
+            for req, n in scheduler_output.num_scheduled_tokens.items()
+        }
+        batch = pager.prepare(work, self._ssd_block_size)
+        runner = self.model_runner
+
+        def restore(original, output):
+            result = original(output)
+            rows = batch.finish()
+            for req, ids in rows.items():
+                row = runner.input_batch.req_id_to_index[req]
+                runner.input_batch.block_table.add_row((ids,), row)
+            return result
+
+        import torch
+
+        sequence = self._ssd_sequence
+        self._ssd_sequence += 1
+
+        def forward(original, *args, **kwargs):
+            with torch.profiler.record_function(
+                f"hetero_pp.forward.{self.rank}.{sequence}"
+            ):
+                return original(*args, **kwargs)
+
+        with (
+            _observe_method(runner, "_update_states", restore),
+            _observe_method(runner.model, "forward", forward),
+        ):
+            return self._execute_native(scheduler_output)
+
+    def _execute_native(self, scheduler_output):
         execute = super().execute_model  # type: ignore[misc]
         profiler = self._hetero_profiler
         if profiler is None:
@@ -330,6 +444,12 @@ class NativeWorkerMixin(ProfileWorkerMixin):
 
     def shutdown(self):
         try:
+            if self._ssd_pager is not None:
+                try:
+                    self._ssd_pager.store.close()
+                finally:
+                    if self._ssd_trace is not None:
+                        self._ssd_trace.close()
             profiler = self._hetero_profiler
             if profiler is not None:
                 profiler.close(raise_errors=not profiler.step_failure_reported)

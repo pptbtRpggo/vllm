@@ -45,6 +45,16 @@ def argument_parser():
     )
     parser.add_argument("--head", help="主端 IPv4；单机 PP2 可省略")
     parser.add_argument("--peer", help="另一个节点 IPv4；单机 PP2 省略")
+    parser.add_argument("--kv-ssd-dir", type=Path, help="本节点的本地 SSD 目录")
+    parser.add_argument(
+        "--kv-capture", action="store_true", help="启用 NPU trace 采集接口"
+    )
+    parser.add_argument(
+        "--kv-resident-blocks", help="每个 stage 的 HBM 页数，例如 64,96"
+    )
+    parser.add_argument(
+        "--kv-read-mib-s", help="每个 stage 的 SSD 读速率，0 表示不限速"
+    )
     parser.add_argument("--middle", help="三机 Gloo PP3 的中间节点 IPv4")
     parser.add_argument(
         "--gloo-links",
@@ -276,6 +286,26 @@ def validate_options(args):
     elif args.middle or args.middle_soc:
         raise ValueError("--middle 和 --middle-soc 仅用于三机 PP3")
     args.head_soc = args.head_soc or ("310p" if args.pp_size == 3 else "910b")
+    if any(
+        (args.kv_ssd_dir, args.kv_resident_blocks, args.kv_read_mib_s, args.kv_capture)
+    ):
+        if (
+            args.transport != "hccl"
+            or args.async_scheduling
+            or not args.kv_ssd_dir
+            or not args.kv_ssd_dir.is_absolute()
+        ):
+            raise ValueError(
+                "SSD paging needs native HCCL, sync scheduling and an absolute path"
+            )
+        for values, minimum in [(args.kv_resident_blocks, 1), (args.kv_read_mib_s, 0)]:
+            fields = values.split(",") if values else []
+            if len(fields) != args.pp_size or any(
+                not f.isdecimal() or int(f) < minimum for f in fields
+            ):
+                raise ValueError(
+                    "supply one resident block count and read rate per stage"
+                )
     if args.pp_size == 2 and args.transport != "hccl":
         raise ValueError("PP2 使用原生 HCCL")
     if (args.pp_size == 4 or args.peer) and (not args.head or not args.peer):
@@ -617,6 +647,12 @@ def make_native_launch(args, node_ip, python, environment, plan, role):
         "VLLM_HETERO_PP_PLAN": json.dumps(plan),
         "HETERO_PP_RUN_MODE": "profile" if args.profile else "serve",
     }
+    if args.kv_ssd_dir:
+        updates.update(
+            HETERO_PP_SSD_DIR=str(args.kv_ssd_dir),
+            HETERO_PP_SSD_BLOCKS=args.kv_resident_blocks,
+            HETERO_PP_SSD_MIB_S=args.kv_read_mib_s,
+        )
     interface = args.interface or environment.get("GLOO_SOCKET_IFNAME")
     if interface:
         updates.update(GLOO_SOCKET_IFNAME=interface, TP_SOCKET_IFNAME=interface)
@@ -655,6 +691,18 @@ def make_native_launch(args, node_ip, python, environment, plan, role):
         "--worker-cls",
         "vllm.distributed.hetero_pp.native_worker.Native910BWorker",
     ]
+    if args.kv_capture:
+        command += [
+            "--profiler-config",
+            json.dumps(
+                {
+                    "profiler": "torch",
+                    "torch_profiler_dir": str(args.kv_ssd_dir / "traces"),
+                    "torch_profiler_with_stack": False,
+                    "ignore_frontend": True,
+                }
+            ),
+        ]
     peer_profile_command = [*command, "--headless", "--seed", "7"]
     if args.seed is not None:
         command += ["--seed", str(args.seed)]

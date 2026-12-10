@@ -22,6 +22,7 @@ layers="${PP_LAYERS:-}"
 npu_core_fractions=""
 gloo_links=""
 interface="" dry_run=false debug_shell=false profile=false verify_overlap=false trace_root=""
+ssd_dir=""
 forward=()
 
 usage() {
@@ -200,6 +201,13 @@ while (($#)); do
   case "$1" in
     --help|-h) usage; exit 0 ;;
     --dry-run) dry_run=true; shift ;;
+    --kv-capture) forward+=("$1"); shift ;;
+    --kv-ssd-dir)
+      [[ ${2:-} == /* && "$2" != *,* ]] || die "需要本地 SSD 的绝对路径"
+      ssd_dir="$2"; forward+=("--kv-ssd-dir" "/work/kv_ssd"); shift 2 ;;
+    --kv-resident-blocks|--kv-read-mib-s)
+      [[ -n ${2:-} ]] || die "$1 缺少各 stage 的数值"
+      forward+=("$1" "$2"); shift 2 ;;
     --shell) debug_shell=true; shift ;;
     --gloo-links)
       (($# >= 2)) && [[ -n "$2" && "$2" != --* ]] || die '--gloo-links 缺少数据 IP'
@@ -451,6 +459,9 @@ else
 command+=(--mount "type=bind,src=$run_dir,dst=/work/hetero_logs"
   --mount "type=bind,src=$model,dst=/workspace/model,readonly"
   -e "HETERO_PP_ROLE=$role" -e "HETERO_PP_TRANSPORT=$transport")
+if [[ -n "$ssd_dir" ]]; then
+  command+=(--mount "type=bind,src=$ssd_dir,dst=/work/kv_ssd")
+fi
 if "$profile" && [[ -n "$trace_root" ]]; then
   command+=(--mount "type=bind,src=$trace_root,dst=/work/hetero_profiles"
     -e HETERO_PP_MODE=profile)
