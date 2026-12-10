@@ -16,7 +16,7 @@ bash examples/online_serving/hetero_pp/start_hetero_pp_docker.sh \
   --kv-ssd-dir "$LOCAL_SSD_DIR" --kv-resident-blocks 2,3 --kv-read-mib-s 128,64
 ```
 
-两端都填写按 rank 排列的同一对数值。示例层数对应 32 层模型。每个 worker 只分配指定数量的可用物理页和一个保留页。用 `findmnt -T "$LOCAL_SSD_DIR"` 和 `lsblk -o NAME,TYPE,ROTA,MOUNTPOINTS` 核实挂载设备。实际读写使用 Linux O_DIRECT、对齐缓冲区和匿名临时文件。如果文件系统拒绝直接 I/O，程序报错。本节点共用一条有序 I/O 队列，按设定间隔提交最多 128 KiB 的直接读；物理设备的瞬时传输速度仍由设备决定。限速只覆盖 KV 直接读。
+两端都填写按 rank 排列的同一对数值。示例层数对应 32 层模型。每个 worker 只分配指定数量的可用物理页和一个保留页。用 `findmnt -T "$LOCAL_SSD_DIR"` 和 `lsblk -o NAME,TYPE,ROTA,MOUNTPOINTS` 核实挂载设备。实际读写使用 Linux O_DIRECT、对齐缓冲区和匿名临时文件。如果文件系统拒绝直接 I/O，程序报错。本节点共用一条有序 I/O 队列，按设定间隔提交最多 1 MiB 的直接读；物理设备的瞬时传输速度仍由设备决定。限速只覆盖 KV 直接读。
 
 ## 正确性与读速率
 

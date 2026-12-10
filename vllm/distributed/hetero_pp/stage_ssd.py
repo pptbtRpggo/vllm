@@ -97,13 +97,20 @@ class PageStore:
     def _read(self, slot):
         with mmap.mmap(-1, self.stride) as buf:
             # One page-aligned burst at most. Count physical bytes incl. padding.
-            for offset in range(0, self.stride, 128 * 1024):
-                size = min(self.stride - offset, 128 * 1024)
+            burst = 1024**2
+            for offset in range(0, self.stride, burst):
+                size = min(self.stride - offset, burst)
                 if self.rate:
                     delay = self.next_read - time.monotonic()
                     if delay > 0:
                         time.sleep(delay)
-                    self.next_read = time.monotonic() + size / self.rate
+                    # Preserve deadlines across wake-up jitter. An idle queue
+                    # earns at most one burst of credit.
+                    now = time.monotonic()
+                    period = size / self.rate
+                    self.next_read = max(self.next_read, now - period) + period
+                    if delay < -period:
+                        self.next_read = now + period
                 start_ns = time.time_ns()
                 with memoryview(buf)[offset : offset + size] as dst:
                     address = slot * self.stride + offset
