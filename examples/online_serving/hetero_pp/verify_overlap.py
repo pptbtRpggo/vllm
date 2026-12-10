@@ -12,7 +12,7 @@ from pathlib import Path
 
 import regex as re
 
-MARKER = re.compile(r"hetero_pp\.forward\.([01])\.(\d+)")
+MARKER = re.compile(r"hetero_pp\.forward\.([0-9]+)\.(\d+)")
 COMPUTE_TYPES = {"AI_CORE", "AI_VECTOR_CORE", "MIX_AIC", "MIX_AIV"}
 PROMPT_TOKENS = 384
 OUTPUT_TOKENS = 8
@@ -89,7 +89,7 @@ def check_traces(root, start_ns, end_ns):
         if isinstance(events, dict):
             events = events["traceEvents"]
         rank, batches = trace_batches(events, start, end)
-        if rank is None:
+        if rank not in (0, 1):
             continue
         if rank in stages:
             raise ValueError(f"multiple worker traces for stage {rank}")

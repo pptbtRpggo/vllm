@@ -18,6 +18,26 @@ bash examples/online_serving/hetero_pp/start_hetero_pp_docker.sh \
 
 两端都填写按 rank 排列的同一对数值。示例层数对应 32 层模型。每个 worker 只分配指定数量的可用物理页和一个保留页。用 `findmnt -T "$LOCAL_SSD_DIR"` 和 `lsblk -o NAME,TYPE,ROTA,MOUNTPOINTS` 核实挂载设备。实际读写使用 Linux O_DIRECT、对齐缓冲区和匿名临时文件。如果文件系统拒绝直接 I/O，程序报错。本节点共用一条有序 I/O 队列，按设定间隔提交最多 1 MiB 的直接读；物理设备的瞬时传输速度仍由设备决定。限速只覆盖 KV 直接读。
 
+## 两端各两张 910B 的四阶段实验
+
+下面的配置使用一条 PP4 流水线。head 的本地逻辑卡 0、1 对应 stage 0、1，
+peer 的本地逻辑卡 0、1 对应 stage 2、3。对 32 层 CodeLlama 模型，每卡放 8 层。
+在已准备好的两个容器中分别运行同一条命令；每端的 `LOCAL_SSD_DIR` 指向本地可写目录。
+
+```bash
+bash examples/online_serving/hetero_pp/start_hetero_pp.sh \
+  --head "$HEAD_IP" --peer "$PEER_IP" --transport hccl --pp-size 4 --devices 0,1 \
+  --model "$MODEL" --layers 8,8,8,8 --max-model-len 256 --block-size 128 \
+  --num-gpu-blocks-override 32 --max-num-seqs 6 --max-num-batched-tokens 256 \
+  --npu-core-fractions 1/2,1,1/4,3/4 --kv-resident-blocks 2,5,3,4 \
+  --kv-read-mib-s 128,64,96,48 --kv-ssd-dir "$LOCAL_SSD_DIR" --kv-capture \
+  --gpu-memory-utilization 0.55 --seed 7
+```
+
+四个值都按全局 stage 顺序填写。该模型使用 FP16 时，每个 stage 的一个 KV 块为
+16 MiB，对应 32、80、48、64 MiB 的可用驻留空间。worker 额外分配一个保留块。
+核对每个节点的两份 `kv-read-r*-*.jsonl`，可以分别验证四个 rank 都发生过直接读回。
+
 ## 正确性与读速率
 
 在每台机器的 vLLM 环境依次跑不限速和目标速率，目标应低于实测不限速值。此处使用和 worker 相同的读取函数。检查完整读回内容、进程块设备读字节和实际时间；速率相对目标偏差超过 10% 会失败。再交换两个速率重复测试，可排除一端磁盘本身较慢的解释。

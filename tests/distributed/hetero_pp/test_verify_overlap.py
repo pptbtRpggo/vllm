@@ -55,6 +55,13 @@ def trace(rank, starts, *, task_type="AI_CORE"):
     return result
 
 
+@pytest.mark.parametrize("rank", [2, 3])
+def test_trace_batches_reads_later_pp_stages(verifier, rank):
+    actual, batches = verifier.trace_batches(trace(rank, [150]), 90, 350)
+    assert actual == rank
+    assert batches == {0: [(150, 170, "MatMul")]}
+
+
 def save_trace(root, rank, events):
     path = root / f"stage{rank}" / "trace_view.json"
     path.parent.mkdir(parents=True)
