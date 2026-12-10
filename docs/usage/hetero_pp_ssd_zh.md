@@ -37,6 +37,13 @@ python examples/online_serving/hetero_pp/test_ssd_serving.py --reference baselin
 ## 验证真实重叠
 
 服务启动参数增加 `--kv-capture`。每台机器的 `LOCAL_SSD_DIR/traces` 将接收该节点的 profiler 输出。
+MP worker 可能只写出 `FRAMEWORK/` 和 `PROF_*/` 原始采集数据。待客户端完成 `/stop_profile`
+后，在每台机器上使用运行 vLLM 的 Python 环境离线导出：
+
+```bash
+python -c 'from torch_npu.profiler.profiler import analyse; import sys; analyse(sys.argv[1])' "$LOCAL_SSD_DIR/traces"
+find "$LOCAL_SSD_DIR/traces" -name trace_view.json
+```
 
 性能采集使用 vLLM 的 torch profiler（含 CPU 和 NPU activities），在启用 profiler 的服务上对上述客户端增加 `--profile`，或在同一时段采集等价的 CANN trace。使用 stage 1 的读盘日志和 stage 0 的 `trace_view.json`，分别复制到分析端。两台主机须有可验证的时间同步误差界限；无法界定误差时，只比较同主机日志。两端 epoch 时间基准必须相同。以下 100 微秒仅为命令示例，需替换为实测的相对误差上界。
 
