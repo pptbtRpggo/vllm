@@ -250,7 +250,10 @@ class NativeWorkerMixin(ProfileWorkerMixin):
         self._ssd_trace = StageTrace(root / f"kv-read-r{self.rank}-{os.getpid()}.jsonl")
         store = PageStore(root, size, rate, trace=self._ssd_trace, rank=self.rank)
         self._ssd_pager = StagePager(pages, cap, store)
-        self._rolling_policy = os.environ.get("HETERO_PP_REBATCH_POLICY") == "lookahead"
+        self._rolling_policy = os.environ.get("HETERO_PP_REBATCH_POLICY") in (
+            "lookahead",
+            "rl",
+        )
         store.estimate_queue = self._rolling_policy
         if self._rolling_policy or os.environ.get("HETERO_PP_STAGE_METER") == "1":
             import torch

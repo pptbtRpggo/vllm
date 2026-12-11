@@ -148,6 +148,7 @@ class RollingPlanner:
         self.max_items = max_items
         self.hold_s = hold_s
         self.models = [StageModel() for _ in capacities]
+        self.actor = None
 
     def feasible(self, batch, rank, pages):
         return (
@@ -280,6 +281,13 @@ class RollingPlanner:
                 if must_serve and local[0] not in batch:
                     continue
                 if not self.feasible(batch, rank, pages):
+                    continue
+                if self.actor is not None:
+                    value = self.actor.score(
+                        self, rank, batch, arrivals, busy, pages, since, deadlines, now
+                    )
+                    if best is None or -value < best:
+                        best, choice = -value, batch
                     continue
                 departed = self.rollout(
                     rank, arrivals, busy[rank], pages, batch, **timing

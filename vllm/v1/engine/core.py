@@ -268,7 +268,10 @@ class EngineCore:
 
             policy = os.environ.get("HETERO_PP_REBATCH_POLICY", "greedy")
             planning_trace = None
-            if policy == "lookahead" and os.environ.get("HETERO_PP_STAGE_METER") == "1":
+            if (
+                policy in ("lookahead", "rl")
+                and os.environ.get("HETERO_PP_STAGE_METER") == "1"
+            ):
                 from pathlib import Path
 
                 root = Path(os.environ["HETERO_PP_SSD_DIR"])
@@ -278,7 +281,7 @@ class EngineCore:
                 )
             rpc = stage_rpc
             prefetch = None
-            if policy == "lookahead":
+            if policy in ("lookahead", "rl"):
                 from vllm.distributed.hetero_pp.stage_exchange import StageRPC
 
                 prefetch = os.environ.get("HETERO_PP_REBATCH_PREFETCH", "selected")
@@ -297,6 +300,7 @@ class EngineCore:
                 prefetch=prefetch,
                 hold_s=float(os.environ.get("HETERO_PP_REBATCH_HOLD_MS", 3)) / 1000,
                 policy=policy,
+                rl_model=os.environ.get("HETERO_PP_RL_MODEL"),
                 planning_trace=planning_trace,
             )
             scheduler.rebatch_inflight = self.stage_controller.inflight

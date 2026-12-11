@@ -32,6 +32,7 @@ class StageController:
         *,
         hold_s,
         policy="greedy",
+        rl_model=None,
         planning_trace=None,
         prefetch=None,
     ):
@@ -62,12 +63,18 @@ class StageController:
         self.prefetch = prefetch
         self.reserved = [() for _ in capacities]
         self.decisions = [count() for _ in capacities]
-        if policy == "lookahead":
+        if policy in ("lookahead", "rl"):
             from .lookahead import RollingPlanner
 
             self.planner = RollingPlanner(
                 capacities, block_size, max_tokens, max_items, hold_s
             )
+            if policy == "rl":
+                from .stage_rl import BatchActor
+
+                if not rl_model:
+                    raise ValueError("rl policy requires a checkpoint")
+                self.planner.actor = BatchActor.load(rl_model)
         elif policy != "greedy":
             raise ValueError(f"unknown stage rebatch policy: {policy}")
 
