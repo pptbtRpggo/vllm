@@ -219,3 +219,28 @@ def test_native_receive_prefetches_and_demultiplexes_wire_layout(tmp_path, monke
         assert worker._rebatch_inbox.take((a, b))[
             "hidden_states"
         ].flatten().tolist() == [71, 13]
+
+
+def test_trace_verifier_checks_producer_identity_and_postponed_sibling():
+    from examples.online_serving.hetero_pp.verify_stage_rebatch import inspect_edges
+
+    def event(rank, seq, ids, sources):
+        return dict(
+            rank=rank,
+            sequence=seq,
+            op="stage_batch",
+            members=[[rid, 0, 0, 1, src] for rid, src in zip(ids, sources)],
+        )
+
+    rows = [
+        event(0, 0, "AB", [0, 0]),
+        event(0, 1, "CD", [1, 1]),
+        event(1, 0, "AC", [0, 1]),
+        event(1, 1, "BD", [0, 1]),
+    ]
+    result = inspect_edges(rows, 2)
+    assert result[0]["mixed_forwards"] == 2
+    assert result[0]["example"]["deferred_request"] in "BD"
+    rows[-1]["members"][0][-1] = 1
+    with pytest.raises(ValueError, match="producer"):
+        inspect_edges(rows, 2)
