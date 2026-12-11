@@ -567,7 +567,12 @@ class NativeWorkerMixin(ProfileWorkerMixin):
 
         def gather(original, num_tokens, intermediate_tensors, sync_self):
             assert self._rebatch_inbox is not None
-            packed = self._rebatch_inbox.take(actual_layout(), num_tokens)
+            stream = (
+                torch.npu.current_stream() if self._stage_jobs is not None else None
+            )
+            packed = self._rebatch_inbox.take(
+                actual_layout(), num_tokens, consumer_stream=stream
+            )
             return original(num_tokens, IntermediateTensors(packed), sync_self)
 
         def forward(original, *args, **kwargs):

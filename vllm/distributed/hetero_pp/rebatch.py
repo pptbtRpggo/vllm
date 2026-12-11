@@ -98,7 +98,13 @@ class ActivationInbox:
             if any(key in keys for keys in self.pending.values()):
                 self.cancelled.add(key)
 
-    def take(self, layout: tuple[Work, ...], padded_rows: int | None = None):
+    def take(
+        self,
+        layout: tuple[Work, ...],
+        padded_rows: int | None = None,
+        *,
+        consumer_stream=None,
+    ):
         with self.lock:
             if not layout or len(set(layout)) != len(layout):
                 raise ValueError("expected distinct nonempty activation selection")
@@ -110,6 +116,10 @@ class ActivationInbox:
             tensors = {}
             for name, first in pieces[0].items():
                 chunks = [piece[name] for piece in pieces]
+                if consumer_stream is not None:
+                    # cat can still be reading RX allocations after take returns.
+                    for chunk in chunks:
+                        chunk.record_stream(consumer_stream)
                 if size > rows:
                     chunks.append(first.new_zeros((size - rows, *first.shape[1:])))
                 tensors[name] = torch.cat(chunks)

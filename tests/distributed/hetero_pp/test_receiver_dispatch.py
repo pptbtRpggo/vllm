@@ -111,3 +111,25 @@ def test_receiver_only_reads_committed_member_while_receive_is_blocked(
             assert len(pager.prefetched[("C", 0)].result(timeout=1)) == 4
         finally:
             arrived.set()
+
+
+def test_input_storage_is_retained_on_the_consumer_stream(monkeypatch):
+    import torch
+
+    from vllm.distributed.hetero_pp.rebatch import ActivationInbox
+
+    a, b = (Work(x, 0, 0, 1) for x in "AB")
+    inbox = ActivationInbox(2, 8, 4)
+    inbox.reserve(0, (a, b))
+    inbox.deliver(0, (a, b), {"hidden": torch.tensor([[1], [2]], dtype=torch.int32)})
+    received = {inbox.ready[k]["hidden"].data_ptr() for k in (a, b)}
+    uses = []
+    stream = object()
+    monkeypatch.setattr(
+        torch.Tensor, "record_stream", lambda t, s: uses.append((t.data_ptr(), s))
+    )
+    assert inbox.take((b, a), consumer_stream=stream)["hidden"].flatten().tolist() == [
+        2,
+        1,
+    ]
+    assert set(uses) == {(ptr, stream) for ptr in received}
