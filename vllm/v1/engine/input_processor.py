@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
+import os
 import time
 from collections.abc import Mapping
 from typing import Any, Literal
@@ -86,6 +88,21 @@ class InputProcessor:
     ) -> None:
         """Raise `ValueError` if SamplingParams or PoolingParams is not valid."""
         if isinstance(params, SamplingParams):
+            if os.environ.get("HETERO_PP_STAGE_REBATCH") == "1":
+                if params.structured_outputs is not None:
+                    raise ValueError(
+                        "stage rebatching supports unconstrained text generation"
+                    )
+                extra = params.extra_args or {}
+                for key in ("pp_ttft_ms", "pp_tpot_ms"):
+                    if key in extra:
+                        value = extra[key]
+                        if (
+                            type(value) not in (int, float)
+                            or value <= 0
+                            or not math.isfinite(value)
+                        ):
+                            raise ValueError(f"{key} requires a finite positive number")
             supported_generation_tasks = [
                 task for task in supported_tasks if task in GENERATION_TASKS
             ]
@@ -297,6 +314,10 @@ class InputProcessor:
 
         encoder_inputs, decoder_inputs = split_enc_dec_input(processed_inputs)
         self._validate_model_inputs(encoder_inputs, decoder_inputs)
+        if os.environ.get("HETERO_PP_STAGE_REBATCH") == "1" and (
+            lora_request or encoder_inputs or decoder_inputs["type"] != "token"
+        ):
+            raise ValueError("stage rebatching requires decoder-only text token input")
 
         # Mypy can be conservative for TypedDict unions; normalize access.
         if decoder_inputs["type"] == "embeds":

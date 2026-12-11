@@ -99,6 +99,38 @@ def run(url, output, reference, ttft_ms, tpot_ms):
     print(f"{len(completed)} completed in cohort, one disconnected, tail completed")
 
 
+def witness(url, output, reference):
+    """Keep all twelve prefill chunks below one physical KV page."""
+
+    def infer(i):
+        body = dict(
+            request_id=f"rb-witness-{i}",
+            model="hetero-model",
+            prompt=[40 + (i + j) % 60 for j in range(18 + i)],
+            temperature=0,
+            max_tokens=5,
+            ignore_eos=True,
+            return_token_ids=True,
+            vllm_xargs={"pp_ttft_ms": 60000, "pp_tpot_ms": 10000},
+        )
+        req = urllib.request.Request(
+            url + "/v1/completions",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=120) as reply:
+            return json.load(reply)["choices"][0]["token_ids"]
+
+    with ThreadPoolExecutor(12) as pool:
+        rows = list(pool.map(infer, range(12)))
+    if not all(len(row) == 5 for row in rows):
+        raise RuntimeError("incomplete witness generation")
+    output.write_text(json.dumps(rows) + "\n")
+    if reference and rows != json.loads(reference.read_text()):
+        raise RuntimeError("witness token IDs differ from fixed batching")
+    print("12 requests completed with 60 token IDs")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--url", default="http://127.0.0.1:18781")
@@ -106,7 +138,13 @@ def main():
     p.add_argument("--reference", type=Path)
     p.add_argument("--ttft-ms", type=float, default=1000)
     p.add_argument("--tpot-ms", type=float, default=250)
+    p.add_argument(
+        "--witness", action="store_true", help="run the 12-request cross-batch workload"
+    )
     args = p.parse_args()
+    if args.witness:
+        witness(args.url, args.output, args.reference)
+        return
     run(args.url, args.output, args.reference, args.ttft_ms, args.tpot_ms)
 
 

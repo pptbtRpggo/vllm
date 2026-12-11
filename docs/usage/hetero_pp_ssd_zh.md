@@ -73,3 +73,35 @@ python examples/online_serving/hetero_pp/verify_stage_ssd.py overlap \
 ```
 
 工具通过 `hetero_pp.forward` 的 host→device flow 选取实际 AI Core/Vector 计算 kernel，按时钟误差收缩 kernel 区间，然后求其与真实 `preadv` 系统调用区间的并集交集。它排除了限速 sleep、读队列等待、H2D 和 kernel 间隙。正值说明至少有这段时间是 KV 读调用在途且 NPU 正在计算。实验同时报告 TTFT、TPOT 和吞吐，单凭重叠时间无法推断服务加速。
+
+## 四卡逐 stage 重组
+
+在两端已有的 native HCCL 分页启动命令各加上 `--stage-rebatch`。首轮跨批正确性实验可再加
+`--rebatch-max-reqs 2 --rebatch-hold-ms 100`。前者限制每次 forward 的请求数，后者限制下游
+为另一个已在途的上游批最多等待多少毫秒。默认上限分别取服务的 `max_num_seqs` 和 3 ms。
+单请求尾部在上游排空后可立即执行。当前支持 eager V1、TP1、私有 KV 的文本生成。
+
+可通过请求中的 `vllm_xargs.pp_ttft_ms` 和 `vllm_xargs.pp_tpot_ms` 指定正数毫秒预算。
+第一项从请求到达算起，第二项从上一生成 token 的引擎完成时间算起。确定性策略优先选择已过期的请求，
+随后考虑批来源和本地冷页。未指定预算的工作单元使用 1 秒老化阈值。该策略没有提供 SLO 保证。
+
+固定组批与重组服务应使用相同模型、核数、容量、读速和采样配置。在 head 的服务环境运行：
+
+```bash
+python examples/online_serving/hetero_pp/test_rebatch_serving.py --url "$BASE_URL" --witness --output fixed.json
+python examples/online_serving/hetero_pp/test_rebatch_serving.py --url "$REBATCH_URL" --witness --output regrouped.json --reference fixed.json
+```
+
+要测试错峰到达、流式返回、中途断开和单请求收尾，用相同命令移除 `--witness` 并更换输出文件名。
+重组 worker 在分页日志里记录 `stage_batch`，成员含请求 ID、代次、token 起点、行数和上游 forward 序号。
+收集本轮两个容器的日志，对已完整排空的见证负载按请求 ID 过滤后执行：
+
+```bash
+grep -h '"op": "stage_batch".*rb-witness' head/kv-read-*.jsonl peer/kv-read-*.jsonl > witness.jsonl
+python examples/online_serving/hetero_pp/verify_stage_rebatch.py witness.jsonl --stages 4
+```
+
+核对器在每一条边检查区间守恒、生产者身份、跨来源合批，以及同源成员推迟到另一次 forward 的证据。
+`pread` 里的 `upstream_sequence` 可定位触发预取的上游 forward。用这个序号匹配 profiler 中
+对应的设备 kernel，才能判断该批计算与它自己的下游预取有多少重叠。主机侧
+`kv_install_enqueued_ns` 和 `forward_enqueued_ns` 记录提交时间，设备执行时间取自 profiler。

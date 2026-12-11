@@ -305,3 +305,16 @@ def test_direct_read_trace_identifies_upstream_forward_and_request(tmp_path):
         "A",
         0,
     )
+
+
+@pytest.mark.parametrize("budget", ["soon", -3, float("nan"), float("inf")])
+def test_invalid_deadline_is_rejected_before_model_execution(monkeypatch, budget):
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.engine.input_processor import InputProcessor
+
+    monkeypatch.setenv("HETERO_PP_STAGE_REBATCH", "1")
+    processor = InputProcessor.__new__(InputProcessor)
+    with pytest.raises(ValueError, match="pp_ttft_ms"):
+        processor._validate_params(
+            SamplingParams(extra_args={"pp_ttft_ms": budget}), ("generate",)
+        )
