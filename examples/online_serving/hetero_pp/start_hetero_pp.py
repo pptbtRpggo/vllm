@@ -45,6 +45,15 @@ def argument_parser():
     )
     parser.add_argument("--head", help="主端 IPv4；单机 PP2 可省略")
     parser.add_argument("--peer", help="另一个节点 IPv4；单机 PP2 省略")
+    parser.add_argument(
+        "--stage-rebatch", action="store_true", help="按 stage 独立选取请求"
+    )
+    parser.add_argument(
+        "--rebatch-max-reqs", type=int, help="每次 stage forward 的最大请求数"
+    )
+    parser.add_argument(
+        "--rebatch-hold-ms", type=float, help="为等待另一上游批允许的最长时间"
+    )
     parser.add_argument("--kv-ssd-dir", type=Path, help="本节点的本地 SSD 目录")
     parser.add_argument(
         "--kv-capture", action="store_true", help="启用 NPU trace 采集接口"
@@ -306,6 +315,16 @@ def validate_options(args):
                 raise ValueError(
                     "supply one resident block count and read rate per stage"
                 )
+    if args.stage_rebatch and (not args.kv_ssd_dir or args.profile):
+        raise ValueError("--stage-rebatch requires native paged serving")
+    if args.rebatch_max_reqs is not None and (
+        not args.stage_rebatch or args.rebatch_max_reqs < 1
+    ):
+        raise ValueError("invalid --rebatch-max-reqs")
+    if args.rebatch_hold_ms is not None and (
+        not args.stage_rebatch or not 0 <= args.rebatch_hold_ms < float("inf")
+    ):
+        raise ValueError("invalid --rebatch-hold-ms")
     if args.pp_size == 2 and args.transport != "hccl":
         raise ValueError("PP2 使用原生 HCCL")
     if (args.pp_size == 4 or args.peer) and (not args.head or not args.peer):
@@ -647,6 +666,12 @@ def make_native_launch(args, node_ip, python, environment, plan, role):
         "VLLM_HETERO_PP_PLAN": json.dumps(plan),
         "HETERO_PP_RUN_MODE": "profile" if args.profile else "serve",
     }
+    if args.stage_rebatch:
+        updates["HETERO_PP_STAGE_REBATCH"] = "1"
+        if args.rebatch_max_reqs is not None:
+            updates["HETERO_PP_REBATCH_MAX_REQS"] = str(args.rebatch_max_reqs)
+        if args.rebatch_hold_ms is not None:
+            updates["HETERO_PP_REBATCH_HOLD_MS"] = str(args.rebatch_hold_ms)
     if args.kv_ssd_dir:
         updates.update(
             HETERO_PP_SSD_DIR=str(args.kv_ssd_dir),
@@ -741,6 +766,9 @@ def make_native_launch(args, node_ip, python, environment, plan, role):
         plan=plan,
         environment=updates,
         unset_environment=[
+            "HETERO_PP_STAGE_REBATCH",
+            "HETERO_PP_REBATCH_MAX_REQS",
+            "HETERO_PP_REBATCH_HOLD_MS",
             "HETERO_PP_RUN_MODE",
             "HETERO_PP_CHECKPOINT_SHA256",
             "HETERO_PP_PROFILE_COMPUTE_TIMING",

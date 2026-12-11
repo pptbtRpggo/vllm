@@ -338,6 +338,145 @@ class NativeWorkerMixin(ProfileWorkerMixin):
         )
         return self._hetero_profiler.identity
 
+    _rebatch_inbox = None
+
+    def rebatch_receive(self, rank, sequence, keys):
+        if self.rank != rank:
+            return None
+        from vllm.distributed.hetero_pp.rebatch import ActivationInbox
+        from vllm.distributed.parallel_state import get_pp_group
+
+        if self._rebatch_inbox is None:
+            scratch = self.model_runner.intermediate_tensors
+            width = sum(t[0].numel() * t.element_size() for _, t in scratch.items())
+            cfg = self.vllm_config
+            items = cfg.scheduler_config.max_num_seqs
+            tokens = (
+                cfg.scheduler_config.max_num_batched_tokens
+                * cfg.parallel_config.pipeline_parallel_size
+            )
+            self._rebatch_inbox = ActivationInbox(items, tokens * width, width)
+        inbox = self._rebatch_inbox
+        inbox.reserve(sequence, keys)
+        work = {k.request_id: (k.start, k.count) for k in keys}
+        assert self._ssd_pager is not None
+        self._ssd_pager.prefetch(work, self._ssd_block_size)
+        values = get_pp_group().recv_tensor_dict()
+        if values is None:
+            raise RuntimeError("missing native pipeline transfer")
+        wire_seq, layout = values.pop("rebatch_layout")
+        if wire_seq != sequence:
+            raise RuntimeError("unexpected pipeline handoff sequence")
+        inbox.deliver(sequence, layout, values)
+        return set(self._ssd_pager.disk), None
+
+    def rebatch_cleanup(self, rank, finished, preempted, stale):
+        if self.rank != rank:
+            return None
+        import torch
+
+        from vllm.v1.core.sched.output import SchedulerOutput
+
+        if self._rebatch_inbox is not None:
+            for key in stale:
+                self._rebatch_inbox.cancel(key)
+        assert self._ssd_pager is not None
+        self._ssd_pager.forget(finished | preempted)
+        out = SchedulerOutput.make_empty()
+        out.finished_req_ids = finished
+        with torch.inference_mode():
+            self.model_runner._update_states(out)
+        return set(self._ssd_pager.disk), None
+
+    def rebatch_forward(self, rank, sequence, keys, batch, origins):
+        if self.rank != rank:
+            return None
+        import time
+        from contextlib import ExitStack
+
+        import torch
+
+        from vllm.distributed.parallel_state import get_pp_group
+        from vllm.sequence import IntermediateTensors
+
+        runner = self.model_runner
+        pager = self._ssd_pager
+        group = get_pp_group()
+        if pager is None or runner.broadcast_pp_output:
+            raise RuntimeError("rebatching requires stage paging and rank-local logits")
+        work = {k.request_id: (k.start, k.count) for k in keys}
+        key_by_id = {k.request_id: k for k in keys}
+        pages = pager.prepare(work, self._ssd_block_size)
+
+        def actual_layout():
+            layout = tuple(key_by_id[rid] for rid in runner.input_batch.req_ids)
+            if len(layout) != len(keys) or set(layout) != set(keys):
+                raise RuntimeError("runner selected unexpected requests")
+            return layout
+
+        def install(original, out):
+            result = original(out)
+            for rid, ids in pages.finish().items():
+                runner.input_batch.block_table.add_row(
+                    (ids,), runner.input_batch.req_id_to_index[rid]
+                )
+            return result
+
+        def gather(original, num_tokens, intermediate_tensors, sync_self):
+            assert self._rebatch_inbox is not None
+            packed = self._rebatch_inbox.take(actual_layout(), num_tokens)
+            return original(num_tokens, IntermediateTensors(packed), sync_self)
+
+        start = time.time_ns()
+        with ExitStack() as stack:
+            stack.enter_context(_observe_method(runner, "_update_states", install))
+            if rank:
+                stack.enter_context(
+                    _observe_method(
+                        runner, "sync_and_gather_intermediate_tensors", gather
+                    )
+                )
+            with torch.profiler.record_function(f"hetero_pp.forward.{rank}.{sequence}"):
+                result = runner.execute_model(
+                    batch, IntermediateTensors({}) if rank else None
+                )
+        layout = actual_layout()
+        if group.is_last_rank:
+            if result is not None:
+                raise RuntimeError("expected native V1 generation logits")
+            result = runner.sample_tokens(None)
+        else:
+            rows = batch.total_num_scheduled_tokens
+            values = {k: t[:rows].contiguous() for k, t in result.tensors.items()}
+            values["rebatch_layout"] = (sequence, layout)
+            group.send_tensor_dict(values)
+            result = None
+        if self._ssd_trace is not None:
+            provenance = dict(zip(keys, origins, strict=True))
+            self._ssd_trace.write(
+                json.dumps(
+                    dict(
+                        op="stage_batch",
+                        rank=rank,
+                        sequence=sequence,
+                        start_ns=start,
+                        end_ns=time.time_ns(),
+                        members=[
+                            [
+                                k.request_id,
+                                k.generation,
+                                k.start,
+                                k.count,
+                                provenance[k],
+                            ]
+                            for k in layout
+                        ],
+                    )
+                )
+                + "\n"
+            )
+        return set(pager.disk), result
+
     def execute_model(self, scheduler_output):
         pager = self._ssd_pager
         if pager is None:

@@ -227,6 +227,59 @@ class EngineCore:
             and not self.use_spec_decode
         )
 
+        self.stage_controller = None
+        if os.environ.get("HETERO_PP_STAGE_REBATCH") == "1":
+            from vllm.distributed.hetero_pp.rebatch_engine import StageController
+            from vllm.v1.core.sched.scheduler import Scheduler as NativeScheduler
+            from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+
+            pp = vllm_config.parallel_config
+            caps = tuple(map(int, os.environ["HETERO_PP_SSD_BLOCKS"].split(",")))
+            if (
+                not isinstance(self.scheduler, NativeScheduler)
+                or not isinstance(self.model_executor, MultiprocExecutor)
+                or pp.tensor_parallel_size != 1
+                or pp.data_parallel_size != 1
+                or pp.pipeline_parallel_size != len(caps)
+                or len(caps) < 2
+                or self.is_pooling_model
+                or self.async_scheduling
+                or self.use_spec_decode
+                or vllm_config.cache_config.enable_prefix_caching
+                or vllm_config.ec_transfer_config
+                or vllm_config.kv_transfer_config
+                or not vllm_config.model_config.enforce_eager
+            ):
+                raise ValueError(
+                    "stage rebatching requires eager native TP1/PP with private KV"
+                )
+            scheduler = self.scheduler
+            cfg = vllm_config.scheduler_config
+
+            def stage_rpc(method, rank, *args):
+                return self.model_executor.collective_rpc(
+                    method,
+                    args=(rank, *args),
+                    unique_reply_rank=rank,
+                    non_block=True,
+                    timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS,
+                )
+
+            self.stage_controller = StageController(
+                caps,
+                scheduler.block_size,
+                cfg.max_num_batched_tokens,
+                min(
+                    cfg.max_num_seqs,
+                    int(os.environ.get("HETERO_PP_REBATCH_MAX_REQS", cfg.max_num_seqs)),
+                ),
+                stage_rpc,
+                hold_s=float(os.environ.get("HETERO_PP_REBATCH_HOLD_MS", 3)) / 1000,
+            )
+            scheduler.rebatch_inflight = self.stage_controller.inflight
+            self._rebatch_last_token: dict[str, float] = {}
+            self.step_fn = self.step_rebatch
+
         self.aborts_queue = queue.Queue[list[str]]()
 
         self._idle_state_callbacks: list[Callable] = []
@@ -377,6 +430,15 @@ class EngineCore:
                 "Disabling KVTransfer for this request."
             )
 
+        if self.stage_controller is not None and (
+            request.use_structured_output
+            or request.has_encoder_inputs
+            or request.lora_request
+            or request.prompt_embeds is not None
+        ):
+            raise ValueError(
+                "stage rebatching currently supports text generation with token IDs"
+            )
         self.scheduler.add_request(request)
         if request.abort_immediately:
             # Immediately abort so the connector's request_finished hook runs
@@ -478,6 +540,60 @@ class EngineCore:
         )
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
+
+    def step_rebatch(self):
+        from vllm.v1.core.sched.scheduler import Scheduler
+
+        controller = self.stage_controller
+        assert controller is not None
+        scheduler = cast(Scheduler, self.scheduler)
+        self._process_aborts_queue()
+        now = time.monotonic()
+        space = controller.max_tokens * len(controller.capacities) - sum(
+            k.count for k in controller.sources
+        )
+        eligible = (
+            scheduler.waiting
+            or scheduler.skipped_waiting
+            or any(r.request_id not in controller.inflight for r in scheduler.running)
+        )
+        scheduled = False
+        if scheduler.has_finished_requests() or (
+            eligible and space >= controller.max_tokens
+        ):
+            scheduler.rebatch_admission_tokens = max(0, space)
+            out = scheduler.schedule()
+            for rid in out.finished_req_ids:
+                self._rebatch_last_token.pop(rid, None)
+            deadlines = {}
+            for rid in out.num_scheduled_tokens:
+                request = scheduler.requests[rid]
+                assert request.sampling_params is not None
+                opts = request.sampling_params.extra_args or {}
+                if request.num_output_tokens:
+                    start = self._rebatch_last_token.get(rid, now)
+                    budget = opts.get("pp_tpot_ms")
+                else:
+                    start = now - (time.time() - request.arrival_time)
+                    budget = opts.get("pp_ttft_ms")
+                deadlines[rid] = (
+                    start + float(budget) / 1000 if budget is not None else now + 1
+                )
+            controller.admit(out, deadlines, now=now)
+            scheduled = bool(out.num_scheduled_tokens)
+        done = controller.advance(now=now)
+        if done is None:
+            if not scheduled:
+                time.sleep(0.0005)
+            return None, scheduled
+        batch, result = done
+        for rid in batch.num_scheduled_tokens:
+            if (
+                result.sampled_token_ids
+                and result.sampled_token_ids[result.req_id_to_index[rid]]
+            ):
+                self._rebatch_last_token[rid] = time.monotonic()
+        return scheduler.update_from_output(batch, result), True
 
     def post_step(self, model_executed: bool) -> None:
         # When using async scheduling we can't get draft token ids in advance,
@@ -1254,6 +1370,7 @@ class EngineCoreProc(EngineCore):
             self.engines_running
             or self.scheduler.has_requests()
             or bool(self.batch_queue)
+            or bool(self.stage_controller and self.stage_controller.has_work)
         )
 
     def is_running(self) -> bool:

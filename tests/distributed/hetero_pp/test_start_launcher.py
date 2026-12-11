@@ -1106,3 +1106,25 @@ time.sleep(0.1)
     assert receipt["health_http_status"] == 200
     assert receipt["model_inference_validated"] is False
     assert not (tmp_path / "complete.json").exists()
+
+
+def test_rebatch_launcher_supplies_rank_policy_only_for_native_paged_serving(model):
+    options = ("--stage-rebatch", "--rebatch-max-reqs", "2", "--rebatch-hold-ms", "25")
+    assert invoke(model, *options).returncode != 0
+    result = invoke(
+        model,
+        "--transport",
+        "hccl",
+        "--kv-ssd-dir",
+        "/tmp/stage-kv",
+        "--kv-resident-blocks",
+        "2,5,3,4",
+        "--kv-read-mib-s",
+        "128,64,96,48",
+        *options,
+    )
+    assert result.returncode == 0, result.stderr
+    env = json.loads(result.stdout)["environment"]
+    assert env["HETERO_PP_STAGE_REBATCH"] == "1"
+    assert env["HETERO_PP_REBATCH_MAX_REQS"] == "2"
+    assert float(env["HETERO_PP_REBATCH_HOLD_MS"]) == 25

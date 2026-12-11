@@ -149,12 +149,35 @@ class StagePager:
         self.store = store
         self.resident = OrderedDict()
         self.disk = {}
+        self.prefetched: dict[tuple[str, int], Future] = {}
         self.available = list(range(capacity, 0, -1))
         self.sizes = [t[0].numel() * t.element_size() for t in tensors]
         if not tensors or any(t.shape[0] != capacity + 1 for t in tensors):
             raise ValueError("unexpected physical stage KV shape")
         if sum(self.sizes) != store.page_bytes:
             raise ValueError("KV page size differs from backing file")
+
+    @staticmethod
+    def _pages(requests, block_size):
+        return {
+            req: [(req, i) for i in range((done + new + block_size - 1) // block_size)]
+            for req, (done, new) in requests.items()
+        }
+
+    def cold_pages(self, requests, block_size):
+        """Inspect SSD demand without touching LRU order or reserving device pages."""
+        return tuple(
+            key
+            for row in self._pages(requests, block_size).values()
+            for key in row
+            if key in self.disk and key not in self.resident
+        )
+
+    def prefetch(self, requests, block_size):
+        """Bound speculative host buffers to one stage working set."""
+        for key in self.cold_pages(requests, block_size):
+            if key not in self.prefetched and len(self.prefetched) < self.capacity:
+                self.prefetched[key] = self.store.get(self.disk[key])
 
     def forget(self, request_ids):
         if not request_ids:
@@ -164,16 +187,17 @@ class StagePager:
                 self.available.append(self.resident.pop(key))
         for key in list(self.disk):
             if key[0] in request_ids:
+                pending = self.prefetched.pop(key, None)
+                if pending is not None:
+                    pending.cancel()
+                # The store serializes even uncancellable reads before slot reuse.
                 self.store.free.append(self.disk.pop(key))
 
     def prepare(self, requests, block_size):
         import torch
 
         self.store.check_writes()
-        pages = {
-            req: [(req, i) for i in range((done + new + block_size - 1) // block_size)]
-            for req, (done, new) in requests.items()
-        }
+        pages = self._pages(requests, block_size)
         wanted = {key for row in pages.values() for key in row}
         if len(wanted) > self.capacity:
             raise ValueError("scheduled batch exceeds physical stage KV capacity")
@@ -185,7 +209,10 @@ class StagePager:
         reads = {}
         for key in missing:
             if key in self.disk:
-                reads[key] = self.store.get(self.disk[key])
+                pending = self.prefetched.pop(key, None)
+                reads[key] = (
+                    pending if pending is not None else self.store.get(self.disk[key])
+                )
             elif key[1] * block_size < requests[key[0]][0]:
                 raise RuntimeError("missing previously computed stage KV page")
 

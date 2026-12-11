@@ -150,6 +150,8 @@ class Scheduler(SchedulerInterface):
         num_gpu_blocks = self.cache_config.num_gpu_blocks
         assert num_gpu_blocks is not None and num_gpu_blocks > 0
 
+        self.rebatch_inflight: set[str] | None = None
+        self.rebatch_admission_tokens: int | None = None
         self.block_size = block_size
         resident = os.environ.get("HETERO_PP_SSD_BLOCKS")
         self.ssd_batch_capacity = min(map(int, resident.split(","))) if resident else 0
@@ -364,6 +366,8 @@ class Scheduler(SchedulerInterface):
         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
         num_scheduled_tokens: dict[str, int] = {}
         token_budget = self.max_num_scheduled_tokens
+        if self.rebatch_admission_tokens is not None:
+            token_budget = min(token_budget, self.rebatch_admission_tokens)
         if self._pause_state == PauseState.PAUSED_ALL:
             # Do not schedule any requests when paused.
             token_budget = 0
@@ -385,6 +389,9 @@ class Scheduler(SchedulerInterface):
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
+            if self.rebatch_inflight and request.request_id in self.rebatch_inflight:
+                req_index += 1
+                continue
 
             if (
                 request.num_output_placeholders > 0
@@ -486,6 +493,9 @@ class Scheduler(SchedulerInterface):
                         # The request can be scheduled.
                         break
 
+                    if self.rebatch_inflight:
+                        # Defer eviction until outstanding KV writers drain.
+                        break
                     # The request cannot be scheduled.
                     # Preempt the lowest-priority request.
                     if self.policy == SchedulingPolicy.PRIORITY:
