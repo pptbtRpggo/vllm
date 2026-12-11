@@ -11,6 +11,21 @@ import time
 from collections import OrderedDict, deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from threading import Lock, RLock
+
+
+class StageTrace:
+    def __init__(self, path):
+        self.file = path.open("x", buffering=1)
+        self.lock = Lock()
+
+    def write(self, line):
+        with self.lock:
+            self.file.write(line)
+
+    def close(self):
+        with self.lock:
+            self.file.close()
 
 
 class PageStore:
@@ -157,6 +172,7 @@ class StagePager:
     """LRU across this stage's private request pages. Physical slot 0 is padding."""
 
     def __init__(self, tensors, capacity, store):
+        self.lock = RLock()
         self.tensors = tensors
         self.capacity = capacity
         self.store = store
@@ -186,7 +202,7 @@ class StagePager:
             if key in self.disk and key not in self.resident
         )
 
-    def prefetch(self, requests, block_size, *, producer_sequence=None):
+    def prefetch(self, requests, block_size, *, producer_sequence=None, decision=None):
         """Bound speculative host buffers to one stage working set."""
         for key in self.cold_pages(requests, block_size):
             if key not in self.prefetched and len(self.prefetched) < self.capacity:
@@ -195,6 +211,8 @@ class StagePager:
                     request_id=key[0],
                     logical_page=key[1],
                 )
+                if decision is not None:
+                    context["decision"] = decision
                 self.prefetched[key] = self.store.get(self.disk[key], context=context)
 
     def forget(self, request_ids):
@@ -292,6 +310,7 @@ class PageBatch:
                     packed[offset : offset + size].view(dst.dtype).view(dst.shape)
                 )
                 offset += size
-            p.store.free.append(p.disk.pop(key))
+            with p.lock:
+                p.store.free.append(p.disk.pop(key))
         self.missing.clear()
         return self.rows

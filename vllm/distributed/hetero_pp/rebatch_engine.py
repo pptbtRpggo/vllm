@@ -33,6 +33,7 @@ class StageController:
         hold_s,
         policy="greedy",
         planning_trace=None,
+        prefetch=None,
     ):
         self.capacities = capacities
         self.block_size = block_size
@@ -56,6 +57,11 @@ class StageController:
         self.revision = 0
         self.deferred = {}
         self.planning_trace = planning_trace
+        if prefetch not in (None, "upstream", "selected"):
+            raise ValueError("unknown KV prefetch trigger")
+        self.prefetch = prefetch
+        self.reserved = [() for _ in capacities]
+        self.decisions = [count() for _ in capacities]
         if policy == "lookahead":
             from .lookahead import RollingPlanner
 
@@ -81,6 +87,8 @@ class StageController:
                 self._release(key)
                 for queue in self.ready:
                     queue.pop(key, None)
+            for rank, keys in enumerate(self.reserved):
+                self.reserved[rank] = tuple(k for k in keys if k not in stale)
             for rid in retired:
                 self.generation.pop(rid, None)
             for rank in range(len(self.ready)):
@@ -110,7 +118,7 @@ class StageController:
     def _batch(self, keys):
         return stage_batch([(k.request_id, self.sources[k]) for k in keys])
 
-    def _plan(self, rank, now):
+    def _plan(self, rank, now, *, preparing=False):
         revision, retry = self.deferred.get(rank, (-1, 0))
         if revision == self.revision and now < retry:
             return ()
@@ -124,11 +132,23 @@ class StageController:
                 for key in op.keys:
                     if key in self.sources:
                         transfers[op.rank][key] = (max(now, op.expected), op.dispatch)
+        announced = None
+        if preparing:
+            announced = {
+                k: dispatched for k, (_, dispatched) in transfers[rank].items()
+            }
         keys = self.planner.choose(
-            rank, self.ready, self.deadlines, busy, transfers, now
+            rank,
+            self.ready,
+            self.deadlines,
+            busy,
+            transfers,
+            now,
+            prefetch=self.prefetch,
+            announced=announced,
         )
         elapsed = time.perf_counter_ns() - start
-        if not keys:
+        if not keys and self.ready[rank]:
             retry = min(
                 min(t + self.hold_s, d) for _, t, d in self.ready[rank].values()
             )
@@ -148,7 +168,74 @@ class StageController:
             )
         return keys
 
+    def _selected_prefetch(self, rank, keys, now):
+        decision = next(self.decisions[rank])
+        if self.planning_trace:
+            self.planning_trace.write(
+                json.dumps(
+                    dict(
+                        op="commit_batch",
+                        rank=rank,
+                        decision=decision,
+                        mono_ns=round(now * 1e9),
+                        members=[
+                            [k.request_id, k.generation, k.start, k.count] for k in keys
+                        ],
+                        activation_ready=[k in self.ready[rank] for k in keys],
+                        incoming=[
+                            [op.sequence, [k.request_id for k in op.keys]]
+                            for op in self.ops
+                            if op.method == "receive" and op.rank == rank
+                        ],
+                    )
+                )
+                + "\n"
+            )
+        if self.prefetch == "selected":
+            f = self.rpc("rebatch_prefetch", rank, decision, keys)
+            self.ops.append(Operation("prefetch", rank, decision, keys, f, now))
+
+    def _receiver_batch(self, rank, busy, now):
+        ready = self.ready[rank]
+        reserved = self.reserved[rank]
+        if not reserved:
+            if not ready and not any(
+                op.rank == rank and op.method == "receive" for op in self.ops
+            ):
+                return ()
+            reserved = self._plan(rank, now, preparing=True)
+            if reserved:
+                self.reserved[rank] = reserved
+                self._selected_prefetch(rank, reserved, now)
+        if busy or not reserved:
+            return ()
+        if all(k in ready for k in reserved):
+            self.reserved[rank] = ()
+            return reserved
+        # Work already in HBM can use the lane during a late activation.
+        model = self.planner.models[rank]
+        others = [k for k in ready if k not in reserved]
+        pages = self.planner.pages(others)
+        hot = {
+            k: ready[k] for k in others if not any(p in model.disk for p in pages[k])
+        }
+        if hot:
+            keys = select_work(
+                hot,
+                set(),
+                self.max_items,
+                self.max_tokens,
+                self.capacities[rank],
+                self.block_size,
+                now=now,
+            )
+            self._selected_prefetch(rank, keys, now)
+            return keys
+        return ()
+
     def advance(self, *, now):
+        if self.prefetch is not None:
+            self.rpc.advance(now)
         completed = None
         for op in self.ops.copy():
             f = op.future
@@ -156,13 +243,13 @@ class StageController:
                 continue
             cold, result = f.result()
             self.revision += 1
-            if self.planner:
+            if self.planner and cold is not None:
                 model = self.planner.models[op.rank]
                 model.update(cold, now)
                 if op.method == "forward":
                     residual = max(0.0, now - op.expected + model.overhead_s)
                     model.overhead_s = 0.9 * model.overhead_s + 0.1 * residual
-            else:
+            elif not self.planner:
                 self.cold[op.rank] = cold
             self.ops.remove(op)
             active = tuple(k for k in op.keys if k in self.sources)
@@ -176,9 +263,9 @@ class StageController:
 
         for rank in reversed(range(len(self.ready))):
             ready = self.ready[rank]
-            if not ready or any(
-                op.method == "forward" and op.rank == rank for op in self.ops
-            ):
+            busy = any(op.method == "forward" and op.rank == rank for op in self.ops)
+            receiver = self.prefetch is not None and rank > 0
+            if not receiver and (not ready or busy):
                 continue
             # A bounded wait can expose a second upstream forward. Never wait
             # on an empty upstream or beyond the oldest item's local deadline.
@@ -191,7 +278,9 @@ class StageController:
                 ):
                     continue
             keys = (
-                self._plan(rank, now)
+                self._receiver_batch(rank, busy, now)
+                if receiver
+                else self._plan(rank, now)
                 if self.planner
                 else select_work(
                     ready,

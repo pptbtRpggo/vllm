@@ -54,7 +54,11 @@ class StageModel:
 class StageForecast:
     """One serial stage compute lane and one serial SSD service lane."""
 
-    def __init__(self, model, capacity, pages, incoming, free):
+    def __init__(
+        self, model, capacity, pages, incoming, free, *, selected=False, now=0.0
+    ):
+        self.selected = selected
+        self.next_selection = now
         self.model = model
         self.capacity = capacity
         self.pages = pages
@@ -75,8 +79,24 @@ class StageForecast:
 
     def take(self, keys, arrivals):
         dispatch = max(self.free, *(arrivals[k][0] for k in keys))
+        if self.selected:
+            # A stage can prepare one batch ahead of the compute lane. It must
+            # have heard about every member before committing this selection.
+            issue = max(self.next_selection, *(arrivals[k][1] or 0.0 for k in keys))
+            for k in keys:
+                for page in self.pages[k]:
+                    if (
+                        page in self.disk
+                        and page not in self.resident
+                        and page not in self.pending
+                        and len(self.pending) < self.capacity
+                    ):
+                        self.read(page, issue)
+            self.next_selection = dispatch
         while (
-            self.cursor < len(self.issues) and self.issues[self.cursor][0] <= dispatch
+            not self.selected
+            and self.cursor < len(self.issues)
+            and self.issues[self.cursor][0] <= dispatch
         ):
             issue, key = self.issues[self.cursor]
             self.cursor += 1
@@ -153,9 +173,19 @@ class RollingPlanner:
         )
         return state.take(keys, arrivals)[0]
 
-    def rollout(self, rank, arrivals, busy, pages, first=()):
+    def rollout(
+        self, rank, arrivals, busy, pages, first=(), *, selected=False, now=0.0
+    ):
         model = self.models[rank]
-        state = StageForecast(model, self.capacities[rank], pages, arrivals, busy)
+        state = StageForecast(
+            model,
+            self.capacities[rank],
+            pages,
+            arrivals,
+            busy,
+            selected=selected and rank > 0,
+            now=now,
+        )
         remaining = dict(arrivals)
         departed = {}
         while remaining:
@@ -170,7 +200,10 @@ class RollingPlanner:
                     missing = [p for p in pages[key] if p in state.disk]
                     reads = [p for p in missing if p not in state.pending]
                     if reads:
-                        io = max(state.io_free, t if issue is None else issue)
+                        issue_at = t if issue is None else issue
+                        if state.selected:
+                            issue_at = max(state.next_selection, issue or 0.0)
+                        io = max(state.io_free, issue_at)
                         t = max(t, io + len(reads) * model.read_s)
                     return max(
                         [t] + [state.pending[p] for p in missing if p in state.pending]
@@ -190,9 +223,24 @@ class RollingPlanner:
                 del remaining[k]
         return departed
 
-    def choose(self, rank, queues, deadlines, busy, transfers, now):
+    def choose(
+        self,
+        rank,
+        queues,
+        deadlines,
+        busy,
+        transfers,
+        now,
+        *,
+        prefetch=None,
+        announced=None,
+    ):
         # Always include the oldest locally ready item, even under overload.
-        local = sorted(queues[rank], key=lambda k: (queues[rank][k][1], deadlines[k]))
+        since = {k: v[1] for k, v in queues[rank].items()}
+        if announced is not None:
+            since.update(announced)
+        local = sorted(since, key=lambda k: (since[k], deadlines[k]))
+        timing = dict(selected=prefetch == "selected", now=now)
         if not local:
             return ()
         frontier = [local[0]] + sorted(
@@ -208,17 +256,18 @@ class RollingPlanner:
         arrivals = {}
         for r in range(rank):
             arrivals.update(base[r])
-            arrivals = self.rollout(r, arrivals, busy[r], pages)
+            arrivals = self.rollout(r, arrivals, busy[r], pages, **timing)
         arrivals.update(base[rank])
-        must_serve = now - queues[rank][local[0]][1] >= max(0.100, self.hold_s)
-        wait_end = min(
-            queues[rank][local[0]][1] + self.hold_s, min(deadlines[k] for k in local)
-        )
+        must_serve = now - since[local[0]] >= max(0.100, self.hold_s)
+        wait_end = min(since[local[0]] + self.hold_s, min(deadlines[k] for k in local))
         candidates = [
             k
             for k in frontier
             if k in arrivals
-            and (k in queues[rank] or (now < wait_end and arrivals[k][0] <= wait_end))
+            and (
+                k in since
+                or (announced is None and now < wait_end and arrivals[k][0] <= wait_end)
+            )
         ]
         if len(candidates) == 1 and self.feasible(candidates, rank, pages):
             return tuple(candidates)
@@ -226,16 +275,18 @@ class RollingPlanner:
         choice = ()
         for size in range(1, min(self.max_items, len(candidates)) + 1):
             for batch in combinations(candidates, size):
-                if not any(k in queues[rank] for k in batch):
+                if not any(k in since for k in batch):
                     continue
                 if must_serve and local[0] not in batch:
                     continue
                 if not self.feasible(batch, rank, pages):
                     continue
-                departed = self.rollout(rank, arrivals, busy[rank], pages, batch)
+                departed = self.rollout(
+                    rank, arrivals, busy[rank], pages, batch, **timing
+                )
                 for r in range(rank + 1, len(self.models)):
                     departed.update(base[r])
-                    departed = self.rollout(r, departed, busy[r], pages)
+                    departed = self.rollout(r, departed, busy[r], pages, **timing)
                 finish = {k: v[0] for k, v in departed.items()}
                 score = (
                     sum(t > deadlines[k] for k, t in finish.items()),
@@ -247,4 +298,4 @@ class RollingPlanner:
                     best, choice = score, batch
         if best is None:
             raise RuntimeError("no feasible first stage batch")
-        return choice if all(k in queues[rank] for k in choice) else ()
+        return choice if all(k in since for k in choice) else ()

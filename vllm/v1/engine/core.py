@@ -276,6 +276,15 @@ class EngineCore:
                 planning_trace = (root / f"planner-{os.getpid()}.jsonl").open(
                     "x", buffering=1
                 )
+            rpc = stage_rpc
+            prefetch = None
+            if policy == "lookahead":
+                from vllm.distributed.hetero_pp.stage_exchange import StageRPC
+
+                prefetch = os.environ.get("HETERO_PP_REBATCH_PREFETCH", "selected")
+                rpc = StageRPC(
+                    stage_rpc, len(caps), envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS
+                )
             self.stage_controller = StageController(
                 caps,
                 scheduler.block_size,
@@ -284,7 +293,8 @@ class EngineCore:
                     cfg.max_num_seqs,
                     int(os.environ.get("HETERO_PP_REBATCH_MAX_REQS", cfg.max_num_seqs)),
                 ),
-                stage_rpc,
+                rpc,
+                prefetch=prefetch,
                 hold_s=float(os.environ.get("HETERO_PP_REBATCH_HOLD_MS", 3)) / 1000,
                 policy=policy,
                 planning_trace=planning_trace,

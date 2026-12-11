@@ -3,6 +3,7 @@
 """Request-addressable activation storage on one pipeline edge."""
 
 from dataclasses import dataclass
+from threading import RLock
 
 import torch
 
@@ -25,6 +26,7 @@ class ActivationInbox:
     def __init__(self, max_items: int, max_bytes: int, bytes_per_token: int):
         if min(max_items, max_bytes, bytes_per_token) <= 0:
             raise ValueError("invalid activation capacity")
+        self.lock = RLock()
         self.max_items = max_items
         self.max_bytes = max_bytes
         self.bytes_per_token = bytes_per_token
@@ -35,75 +37,85 @@ class ActivationInbox:
         self.schema: dict | None = None
 
     def reserve(self, sequence: int, keys: tuple[Work, ...]):
-        if sequence != self.next_sequence or not keys or len(set(keys)) != len(keys):
-            raise ValueError("invalid activation transfer sequence or members")
-        used = set(self.ready)
-        for group in self.pending.values():
-            used.update(group)
-        if used.intersection(keys):
-            raise ValueError("duplicate activation reservation")
-        used.update(keys)
-        if (
-            len(used) > self.max_items
-            or sum(k.count for k in used) * self.bytes_per_token > self.max_bytes
-        ):
-            raise BufferError("activation inbox credit exhausted")
-        self.pending[sequence] = keys
-        self.next_sequence += 1
+        with self.lock:
+            if (
+                sequence != self.next_sequence
+                or not keys
+                or len(set(keys)) != len(keys)
+            ):
+                raise ValueError("invalid activation transfer sequence or members")
+            used = set(self.ready)
+            for group in self.pending.values():
+                used.update(group)
+            if used.intersection(keys):
+                raise ValueError("duplicate activation reservation")
+            used.update(keys)
+            if (
+                len(used) > self.max_items
+                or sum(k.count for k in used) * self.bytes_per_token > self.max_bytes
+            ):
+                raise BufferError("activation inbox credit exhausted")
+            self.pending[sequence] = keys
+            self.next_sequence += 1
 
     def deliver(self, sequence: int, layout: tuple[Work, ...], tensors: dict):
-        keys = self.pending.get(sequence)
-        if keys is None or len(layout) != len(keys) or set(layout) != set(keys):
-            raise ValueError("unexpected activation transfer")
-        rows = sum(k.count for k in layout)
-        if not tensors or any(
-            t.ndim < 1 or t.shape[0] < rows for t in tensors.values()
-        ):
-            raise ValueError("short activation payload")
-        schema = {name: (t.shape[1:], t.dtype, t.device) for name, t in tensors.items()}
-        width = sum(t[0].numel() * t.element_size() for t in tensors.values())
-        if width != self.bytes_per_token or (
-            self.schema is not None and schema != self.schema
-        ):
-            raise ValueError("activation tensor schema or row width changed")
-        incoming = {}
-        offset = 0
-        for key in layout:
-            if key not in self.cancelled:
-                # Copy only the live rows. A deferred request must not retain
-                # the storage of a whole upstream batch or runner scratch buffer.
-                incoming[key] = {
-                    name: t.narrow(0, offset, key.count).clone()
-                    for name, t in tensors.items()
-                }
-            offset += key.count
-        self.ready.update(incoming)
-        self.schema = schema
-        del self.pending[sequence]
-        self.cancelled.difference_update(layout)
+        with self.lock:
+            keys = self.pending.get(sequence)
+            if keys is None or len(layout) != len(keys) or set(layout) != set(keys):
+                raise ValueError("unexpected activation transfer")
+            rows = sum(k.count for k in layout)
+            if not tensors or any(
+                t.ndim < 1 or t.shape[0] < rows for t in tensors.values()
+            ):
+                raise ValueError("short activation payload")
+            schema = {
+                name: (t.shape[1:], t.dtype, t.device) for name, t in tensors.items()
+            }
+            width = sum(t[0].numel() * t.element_size() for t in tensors.values())
+            if width != self.bytes_per_token or (
+                self.schema is not None and schema != self.schema
+            ):
+                raise ValueError("activation tensor schema or row width changed")
+            incoming = {}
+            offset = 0
+            for key in layout:
+                if key not in self.cancelled:
+                    # Copy only the live rows. A deferred request must not retain
+                    # the storage of a whole upstream batch or runner scratch buffer.
+                    incoming[key] = {
+                        name: t.narrow(0, offset, key.count).clone()
+                        for name, t in tensors.items()
+                    }
+                offset += key.count
+            self.ready.update(incoming)
+            self.schema = schema
+            del self.pending[sequence]
+            self.cancelled.difference_update(layout)
 
     def cancel(self, key: Work):
-        self.ready.pop(key, None)
-        if any(key in keys for keys in self.pending.values()):
-            self.cancelled.add(key)
+        with self.lock:
+            self.ready.pop(key, None)
+            if any(key in keys for keys in self.pending.values()):
+                self.cancelled.add(key)
 
     def take(self, layout: tuple[Work, ...], padded_rows: int | None = None):
-        if not layout or len(set(layout)) != len(layout):
-            raise ValueError("expected distinct nonempty activation selection")
-        pieces = [self.ready[k] for k in layout]
-        rows = sum(k.count for k in layout)
-        size = rows if padded_rows is None else padded_rows
-        if size < rows:
-            raise ValueError("runner row budget below selected token count")
-        tensors = {}
-        for name, first in pieces[0].items():
-            chunks = [piece[name] for piece in pieces]
-            if size > rows:
-                chunks.append(first.new_zeros((size - rows, *first.shape[1:])))
-            tensors[name] = torch.cat(chunks)
-        for key in layout:
-            del self.ready[key]
-        return tensors
+        with self.lock:
+            if not layout or len(set(layout)) != len(layout):
+                raise ValueError("expected distinct nonempty activation selection")
+            pieces = [self.ready[k] for k in layout]
+            rows = sum(k.count for k in layout)
+            size = rows if padded_rows is None else padded_rows
+            if size < rows:
+                raise ValueError("runner row budget below selected token count")
+            tensors = {}
+            for name, first in pieces[0].items():
+                chunks = [piece[name] for piece in pieces]
+                if size > rows:
+                    chunks.append(first.new_zeros((size - rows, *first.shape[1:])))
+                tensors[name] = torch.cat(chunks)
+            for key in layout:
+                del self.ready[key]
+            return tensors
 
 
 def stage_batch(members):

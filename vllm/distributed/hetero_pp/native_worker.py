@@ -188,6 +188,7 @@ class NativeWorkerMixin(ProfileWorkerMixin):
     _ssd_pager = None
     _ssd_trace = None
     _stage_meter = None
+    _stage_jobs = None
     _rolling_policy = False
     _copy_s = 0.0
     _ssd_sequence = 0
@@ -199,7 +200,11 @@ class NativeWorkerMixin(ProfileWorkerMixin):
 
         from dataclasses import replace
 
-        from vllm.distributed.hetero_pp.stage_ssd import PageStore, StagePager
+        from vllm.distributed.hetero_pp.stage_ssd import (
+            PageStore,
+            StagePager,
+            StageTrace,
+        )
         from vllm.v1.kv_cache_interface import FullAttentionSpec
 
         cfg = self.vllm_config
@@ -242,9 +247,7 @@ class NativeWorkerMixin(ProfileWorkerMixin):
         rate = int(os.environ["HETERO_PP_SSD_MIB_S"].split(",")[self.rank]) * 2**20
         root = Path(os.environ["HETERO_PP_SSD_DIR"])
         root.mkdir(parents=True, exist_ok=True)
-        self._ssd_trace = (root / f"kv-read-r{self.rank}-{os.getpid()}.jsonl").open(
-            "x", buffering=1
-        )
+        self._ssd_trace = StageTrace(root / f"kv-read-r{self.rank}-{os.getpid()}.jsonl")
         store = PageStore(root, size, rate, trace=self._ssd_trace, rank=self.rank)
         self._ssd_pager = StagePager(pages, cap, store)
         self._rolling_policy = os.environ.get("HETERO_PP_REBATCH_POLICY") == "lookahead"
@@ -353,34 +356,34 @@ class NativeWorkerMixin(ProfileWorkerMixin):
 
     _rebatch_inbox = None
 
-    def _rebatch_state(self):
+    def _rebatch_state(self, *, samples=True):
         pager = self._ssd_pager
         if not self._rolling_policy:
             return set(pager.disk)
         import time
 
         now = time.monotonic()
-        self._stage_meter.drain()
-        samples = list(self._stage_meter.samples)
-        self._stage_meter.samples.clear()
-        return dict(
-            resident=tuple(pager.resident),
-            disk=set(pager.disk),
-            pending={
-                key: 0.0 if f.done() else max(0.0, f.estimated_ready - now)
-                for key, f in pager.prefetched.items()
-            },
-            read_s=pager.store.read_service_s,
-            queue_s=max(0.0, pager.store.read_eta - now),
-            copy_s=self._copy_s,
-            samples=samples,
-        )
+        measured = []
+        if samples:
+            self._stage_meter.drain()
+            measured = list(self._stage_meter.samples)
+            self._stage_meter.samples.clear()
+        with pager.lock:
+            return dict(
+                resident=tuple(pager.resident),
+                disk=set(pager.disk),
+                pending={
+                    key: 0.0 if f.done() else max(0.0, f.estimated_ready - now)
+                    for key, f in pager.prefetched.items()
+                },
+                read_s=pager.store.read_service_s,
+                queue_s=max(0.0, pager.store.read_eta - now),
+                copy_s=self._copy_s,
+                samples=measured,
+            )
 
-    def rebatch_receive(self, rank, sequence, keys):
-        if self.rank != rank:
-            return None
+    def _reserve_receive(self, sequence, keys):
         from vllm.distributed.hetero_pp.rebatch import ActivationInbox
-        from vllm.distributed.parallel_state import get_pp_group
 
         if self._rebatch_inbox is None:
             scratch = self.model_runner.intermediate_tensors
@@ -392,19 +395,110 @@ class NativeWorkerMixin(ProfileWorkerMixin):
                 * cfg.parallel_config.pipeline_parallel_size
             )
             self._rebatch_inbox = ActivationInbox(items, tokens * width, width)
-        inbox = self._rebatch_inbox
-        inbox.reserve(sequence, keys)
+        self._rebatch_inbox.reserve(sequence, keys)
+
+    def _read_members(self, sequence, keys, *, selected):
         work = {k.request_id: (k.start, k.count) for k in keys}
         assert self._ssd_pager is not None
-        self._ssd_pager.prefetch(work, self._ssd_block_size, producer_sequence=sequence)
+        pager = self._ssd_pager
+        with pager.lock:
+            pager.prefetch(
+                work,
+                self._ssd_block_size,
+                producer_sequence=None if selected else sequence,
+                decision=sequence if selected else None,
+            )
+
+    def rebatch_receive(self, rank, sequence, keys):
+        if self.rank != rank:
+            return None
+        self._reserve_receive(sequence, keys)
+        self._read_members(sequence, keys, selected=False)
+        self._receive_activation(sequence)
+        return self._rebatch_state(), None
+
+    def _receive_activation(self, sequence):
+        from vllm.distributed.parallel_state import get_pp_group
+
         values = get_pp_group().recv_tensor_dict()
         if values is None:
             raise RuntimeError("missing native pipeline transfer")
         wire_seq, layout = values.pop("rebatch_layout")
         if wire_seq != sequence:
             raise RuntimeError("unexpected pipeline handoff sequence")
-        inbox.deliver(sequence, layout, values)
-        return self._rebatch_state(), None
+        self._rebatch_inbox.deliver(sequence, layout, values)
+
+    def _finish_receive(self, sequence):
+        import time
+
+        import torch
+
+        with torch.inference_mode():
+            self._receive_activation(sequence)
+            # Cross-thread delivery must include all asynchronous activation copies.
+            torch.npu.current_stream().synchronize()
+        if self._ssd_trace:
+            self._ssd_trace.write(
+                json.dumps(
+                    dict(
+                        op="activation_received",
+                        rank=self.rank,
+                        sequence=sequence,
+                        mono_ns=time.monotonic_ns(),
+                    )
+                )
+                + "\n"
+            )
+        return None, None
+
+    def _run_stage_model(self, method, args):
+        import torch
+
+        with torch.inference_mode():
+            return getattr(self, method)(self.rank, *args)
+
+    def _prefetch_selected(self, decision, keys):
+        self._read_members(decision, keys, selected=True)
+        return self._rebatch_state(samples=False), None
+
+    def rebatch_exchange(self, rank, commands):
+        if self.rank != rank:
+            return None
+        import torch
+
+        from .stage_exchange import StageJobs
+
+        if self._stage_jobs is None:
+            model_stream = torch.npu.current_stream()
+            recv_stream = torch.npu.Stream(device=self.device)
+
+            def bind(stream):
+                torch.npu.set_device(self.device)
+                torch.npu.set_stream(stream)
+
+            self._stage_jobs = StageJobs(
+                lambda: bind(model_stream), lambda: bind(recv_stream)
+            )
+        for ticket, method, args in commands:
+            if method == "rebatch_receive":
+                sequence, keys = args
+                self._reserve_receive(sequence, keys)
+                if os.environ.get("HETERO_PP_REBATCH_PREFETCH") == "upstream":
+                    self._read_members(sequence, keys, selected=False)
+                self._stage_jobs.submit(
+                    ticket, "receive", self._finish_receive, (sequence,)
+                )
+            elif method == "rebatch_prefetch":
+                self._stage_jobs.submit(
+                    ticket, "control", self._prefetch_selected, args
+                )
+            elif method in ("rebatch_forward", "rebatch_cleanup"):
+                self._stage_jobs.submit(
+                    ticket, "compute", self._run_stage_model, (method, args)
+                )
+            else:
+                raise ValueError(f"unknown stage command: {method}")
+        return self._stage_jobs.collect()
 
     def rebatch_cleanup(self, rank, finished, preempted, stale):
         if self.rank != rank:
@@ -417,7 +511,8 @@ class NativeWorkerMixin(ProfileWorkerMixin):
             for key in stale:
                 self._rebatch_inbox.cancel(key)
         assert self._ssd_pager is not None
-        self._ssd_pager.forget(finished | preempted)
+        with self._ssd_pager.lock:
+            self._ssd_pager.forget(finished | preempted)
         out = SchedulerOutput.make_empty()
         out.finished_req_ids = finished
         with torch.inference_mode():
@@ -442,7 +537,8 @@ class NativeWorkerMixin(ProfileWorkerMixin):
             raise RuntimeError("rebatching requires stage paging and rank-local logits")
         work = {k.request_id: (k.start, k.count) for k in keys}
         key_by_id = {k.request_id: k for k in keys}
-        pages = pager.prepare(work, self._ssd_block_size)
+        with pager.lock:
+            pages = pager.prepare(work, self._ssd_block_size)
 
         def actual_layout():
             layout = tuple(key_by_id[rid] for rid in runner.input_batch.req_ids)
@@ -647,6 +743,8 @@ class NativeWorkerMixin(ProfileWorkerMixin):
 
     def shutdown(self):
         try:
+            if self._stage_jobs is not None:
+                self._stage_jobs.close()
             if self._ssd_pager is not None:
                 try:
                     self._ssd_pager.store.close()

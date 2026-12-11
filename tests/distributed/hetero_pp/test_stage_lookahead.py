@@ -87,7 +87,10 @@ def test_read_wait_excludes_completed_future(monkeypatch):
     from vllm.distributed.hetero_pp import stage_ssd
 
     t = torch.zeros((2, 1), dtype=torch.uint8)
+    from threading import RLock
+
     p = SimpleNamespace(
+        lock=RLock(),
         tensors=[t],
         sizes=[1],
         resident={"a": 1},
