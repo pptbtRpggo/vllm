@@ -54,3 +54,24 @@ def test_defer_cold_prefill_only_while_live_decode_can_return():
     del due[hot]
     ready[1].clear()
     assert pick(0.01) == (cold,)
+
+
+def test_return_hint_survives_sampling_gap_and_releases_at_cleanup():
+    from vllm.distributed.hetero_pp.stage_rl import FEATURES, BatchActor
+
+    planner = RollingPlanner([1, 2], 16, 16, 1, 0.1)
+    planner.actor = BatchActor([0] * len(FEATURES), reuse_horizon=12)
+    planner.models[0].resident = (("hot", 0),)
+    planner.models[1].read_s = 0.3
+    cold = Work("cold", 1, 0, 4)
+    ready = [{cold: (0, 0.0, 0.5)}, {}]
+
+    def pick(now):
+        return planner.choose(0, ready, {cold: 0.5}, [now, now], [{}, {}], now)
+
+    planner.started_requests.add("hot")
+    assert pick(0.01) == ()
+    # A waiting request with a still-reachable SLO gets a bounded delay.
+    assert pick(0.5) == (cold,)
+    planner.started_requests.clear()
+    assert pick(0.01) == (cold,)

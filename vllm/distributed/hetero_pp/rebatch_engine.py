@@ -89,6 +89,8 @@ class StageController:
         if retired or out.num_scheduled_tokens:
             self.revision += 1
         if retired:
+            if self.planner and self.planner.actor is not None:
+                self.planner.started_requests.difference_update(retired)
             stale = tuple(k for k in self.sources if k.request_id in retired)
             for key in stale:
                 self._release(key)
@@ -303,6 +305,8 @@ class StageController:
                 if self.planner:
                     continue
                 raise RuntimeError("no queued request fits local stage budgets")
+            if rank == 0 and self.planner and self.planner.actor is not None:
+                self.planner.started_requests.update(k.request_id for k in keys)
             origins = tuple(ready.pop(k)[0] for k in keys)
             seq = next(self.sequences[rank])
             batch = self._batch(keys)

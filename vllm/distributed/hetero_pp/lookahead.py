@@ -149,6 +149,7 @@ class RollingPlanner:
         self.hold_s = hold_s
         self.models = [StageModel() for _ in capacities]
         self.actor = None
+        self.started_requests = set()
 
     def feasible(self, batch, rank, pages):
         return (
@@ -284,10 +285,9 @@ class RollingPlanner:
             if fits:
                 candidates = fits
                 must_serve = must_serve and local[0] in fits
-            elif any(
-                k not in since and k.request_id in {p[0] for p in protected}
-                for k in deadlines
-            ):
+            elif {p[0] for p in protected} & (
+                self.started_requests | {k.request_id for k in deadlines}
+            ) - {k.request_id for k in since}:
                 return ()
             else:
                 protected = ()

@@ -38,7 +38,7 @@ class BatchActor:
         )
 
     def protection_end(self, planner, oldest, deadlines, since):
-        budget = min(2.0, self.reuse_horizon * max(m.read_s for m in planner.models))
+        budget = min(8.0, self.reuse_horizon * max(m.read_s for m in planner.models))
         end = since[oldest] + budget
         # If the SLO was still attainable at admission, leave the estimated
         # compute path available to that request before its deadline.
@@ -55,6 +55,7 @@ class BatchActor:
         if now >= self.protection_end(planner, local[0], deadlines, since):
             return ()
         live = {k.request_id for k in deadlines if k not in since or k.start > 0}
+        live.update(planner.started_requests)
         return tuple(p for p in model.resident if p[0] in live)
 
     def score(self, planner, rank, batch, arrivals, busy, pages, since, deadlines, now):

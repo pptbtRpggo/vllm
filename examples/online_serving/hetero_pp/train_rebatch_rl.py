@@ -78,6 +78,7 @@ def episode(actor, seed, count):
                 emitted[i] += 1
                 if emitted[i] == lengths[i]:
                     active.remove(i)
+                    planner.started_requests.discard(k.request_id)
                     for model in planner.models:
                         model.resident = tuple(
                             p for p in model.resident if p[0] != k.request_id
@@ -130,6 +131,8 @@ def episode(actor, seed, count):
             if busy[rank] > now or any(k not in ready[rank] for k in batch):
                 continue
             reserved[rank] = ()
+            if rank == 0:
+                planner.started_requests.update(k.request_id for k in batch)
             for k in batch:
                 del ready[rank][k]
             model = planner.models[rank]
@@ -158,7 +161,7 @@ def train(path, rounds, pairs, count):
     val_seeds = [42001, 42002, 42003]
 
     def evaluate(params, seeds):
-        actor = BatchActor(params[:-1], reuse_horizon=max(0.0, 6 * params[-1]))
+        actor = BatchActor(params[:-1], reuse_horizon=max(0.0, 12 * params[-1]))
         return sum(episode(actor, s, count) for s in seeds) / len(seeds)
 
     best = list(weights)
@@ -194,7 +197,7 @@ def train(path, rounds, pairs, count):
             dict(
                 version=1,
                 weights=dict(zip(FEATURES, best[:-1], strict=True)),
-                reuse_horizon=max(0.0, 6 * best[-1]),
+                reuse_horizon=max(0.0, 12 * best[-1]),
                 training=dict(
                     environment="synthetic PP4",
                     initial_validation=initial,
