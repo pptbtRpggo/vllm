@@ -252,6 +252,7 @@ class PageBatch:
         self.missing = missing
         self.reads = reads
         self.rows = rows
+        self.read_wait_ns = 0
 
     def finish(self):
         import torch
@@ -263,7 +264,13 @@ class PageBatch:
                 for t in p.tensors:
                     t[slot].zero_()
                 continue
-            data = self.reads[key].result()
+            future = self.reads[key]
+            if future.done():
+                data = future.result()
+            else:
+                before = time.monotonic_ns()
+                data = future.result()
+                self.read_wait_ns += time.monotonic_ns() - before
             p.store.check_writes()
             packed = torch.frombuffer(data, dtype=torch.uint8).to(p.tensors[0].device)
             offset = 0

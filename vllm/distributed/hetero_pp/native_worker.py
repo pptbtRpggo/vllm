@@ -187,6 +187,7 @@ class NativeWorkerMixin(ProfileWorkerMixin):
 
     _ssd_pager = None
     _ssd_trace = None
+    _stage_meter = None
     _ssd_sequence = 0
 
     def initialize_from_config(self, kv_cache_config):
@@ -244,6 +245,14 @@ class NativeWorkerMixin(ProfileWorkerMixin):
         )
         store = PageStore(root, size, rate, trace=self._ssd_trace, rank=self.rank)
         self._ssd_pager = StagePager(pages, cap, store)
+        if os.environ.get("HETERO_PP_STAGE_METER") == "1":
+            import torch
+
+            from .stage_meter import StageMeter
+
+            self._stage_meter = StageMeter(
+                self.rank, self._ssd_trace, lambda: torch.npu.Event(enable_timing=True)
+            )
         logger.info(
             "PP SSD rank=%d logical=%d resident=%d bytes/page=%d read_Bps=%d",
             self.rank,
@@ -433,6 +442,9 @@ class NativeWorkerMixin(ProfileWorkerMixin):
         def forward(original, *args, **kwargs):
             milestones["forward_enqueued_ns"] = time.time_ns()
             with torch.profiler.record_function(f"hetero_pp.forward.{rank}.{sequence}"):
+                if self._stage_meter is not None and work:
+                    with self._stage_meter.forward(tuple(work), pages.read_wait_ns):
+                        return original(*args, **kwargs)
                 return original(*args, **kwargs)
 
         start = time.time_ns()
@@ -524,6 +536,9 @@ class NativeWorkerMixin(ProfileWorkerMixin):
             with torch.profiler.record_function(
                 f"hetero_pp.forward.{self.rank}.{sequence}"
             ):
+                if self._stage_meter is not None and work:
+                    with self._stage_meter.forward(tuple(work), batch.read_wait_ns):
+                        return original(*args, **kwargs)
                 return original(*args, **kwargs)
 
         with (
