@@ -244,6 +244,7 @@ class MultiprocExecutor(Executor):
                 response_mq.wait_until_ready()
 
             self.futures_queue = deque[FutureWrapper]()
+            self.stage_reply_queues: dict[int, deque[FutureWrapper]] = {}
 
             self._post_init_executor()
 
@@ -360,6 +361,7 @@ class MultiprocExecutor(Executor):
         non_block: bool = False,
         unique_reply_rank: int | None = None,
         kv_output_aggregator: KVOutputAggregator | None = None,
+        stage_reply: bool = False,
     ) -> Any:
         """Returns single result if unique_reply_rank and/or kv_output_aggregator
         is provided, otherwise list."""
@@ -380,6 +382,20 @@ class MultiprocExecutor(Executor):
         else:
             output_rank = unique_reply_rank
             aggregate = lambda x: x
+
+        queue = self.futures_queue
+        if stage_reply:
+            if output_rank is None:
+                raise ValueError("a stage operation requires a single reply rank")
+            # The same MQ may still contain an earlier ordinary collective reply.
+            if queue:
+                queue[0].result()
+            queue = self.stage_reply_queues.setdefault(output_rank, deque())
+        elif self.stage_reply_queues:
+            # Drain earlier stage replies before changing the owner of a rank's MQ.
+            for pending in self.stage_reply_queues.values():
+                if pending:
+                    pending[0].result()
 
         if isinstance(method, str):
             send_method = method
@@ -410,7 +426,7 @@ class MultiprocExecutor(Executor):
             return responses[0] if output_rank is not None else responses
 
         future = FutureWrapper(
-            self.futures_queue,
+            queue,
             get_response=get_response,
             aggregate=aggregate,
             response_ready=lambda: (

@@ -261,6 +261,7 @@ class EngineCore:
                     method,
                     args=(rank, *args),
                     unique_reply_rank=rank,
+                    stage_reply=True,
                     non_block=True,
                     timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS,
                 )

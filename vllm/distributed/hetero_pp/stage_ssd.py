@@ -91,10 +91,10 @@ class PageStore:
             if n != self.stride:
                 raise OSError("short SSD KV write")
 
-    def get(self, slot):
-        return self.queue.submit(self._read, slot)
+    def get(self, slot, *, context=None):
+        return self.queue.submit(self._read, slot, context)
 
-    def _read(self, slot):
+    def _read(self, slot, context):
         with mmap.mmap(-1, self.stride) as buf:
             # One page-aligned burst at most. Count physical bytes incl. padding.
             burst = 1024**2
@@ -133,6 +133,7 @@ class PageStore:
                                 start_ns=start_ns,
                                 end_ns=end_ns,
                                 bytes=got,
+                                **(context or {}),
                             )
                         )
                         + "\n"
@@ -173,11 +174,16 @@ class StagePager:
             if key in self.disk and key not in self.resident
         )
 
-    def prefetch(self, requests, block_size):
+    def prefetch(self, requests, block_size, *, producer_sequence=None):
         """Bound speculative host buffers to one stage working set."""
         for key in self.cold_pages(requests, block_size):
             if key not in self.prefetched and len(self.prefetched) < self.capacity:
-                self.prefetched[key] = self.store.get(self.disk[key])
+                context = dict(
+                    upstream_sequence=producer_sequence,
+                    request_id=key[0],
+                    logical_page=key[1],
+                )
+                self.prefetched[key] = self.store.get(self.disk[key], context=context)
 
     def forget(self, request_ids):
         if not request_ids:

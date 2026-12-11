@@ -244,3 +244,64 @@ def test_trace_verifier_checks_producer_identity_and_postponed_sibling():
     rows[-1]["members"][0][-1] = 1
     with pytest.raises(ValueError, match="producer"):
         inspect_edges(rows, 2)
+
+
+def test_final_stage_reply_can_pass_unrelated_slow_rank():
+    from collections import deque
+    from types import SimpleNamespace
+
+    from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProc
+
+    class Replies:
+        def __init__(self):
+            self.values: deque = deque()
+
+        def is_readable(self):
+            return bool(self.values)
+
+        def dequeue(self, timeout):
+            return WorkerProc.ResponseStatus.SUCCESS, self.values.popleft()
+
+    executor = MultiprocExecutor.__new__(MultiprocExecutor)
+    executor.is_failed = False
+    executor.rpc_broadcast_mq = SimpleNamespace(enqueue=lambda item: None)
+    executor.response_mqs = [Replies(), Replies()]
+    executor.futures_queue = deque()
+    executor.stage_reply_queues = {}
+    submit = executor.collective_rpc
+    slow = submit(
+        "rebatch_forward", non_block=True, unique_reply_rank=0, stage_reply=True
+    )
+    fast = submit(
+        "rebatch_forward", non_block=True, unique_reply_rank=1, stage_reply=True
+    )
+    executor.response_mqs[1].values.append("sampled A")
+    assert fast.poll() and fast.result() == "sampled A"
+    assert not slow.poll()
+    executor.response_mqs[0].values.append("computed B")
+    # A normal collective health call must never consume a pending stage response.
+    executor.response_mqs[0].values.append("healthy")
+    executor.response_mqs[1].values.append("healthy")
+    assert submit("check_health") == ["healthy", "healthy"]
+    assert slow.result() == "computed B"
+
+
+def test_direct_read_trace_identifies_upstream_forward_and_request(tmp_path):
+    import io
+    import json
+
+    from vllm.distributed.hetero_pp.stage_ssd import PageStore, StagePager
+
+    trace = io.StringIO()
+    with PageStore(tmp_path, 16, 0, direct=False, trace=trace) as store:
+        pager = StagePager([torch.zeros(2, 4, dtype=torch.int32)], 1, store)
+        pager.prepare({"A": (0, 1)}, 4).finish()
+        pager.prepare({"B": (0, 1)}, 4).finish()
+        pager.prefetch({"A": (1, 1)}, 4, producer_sequence=17)
+        pager.prepare({"A": (1, 1)}, 4).finish()
+    ev = json.loads(trace.getvalue())
+    assert (ev["upstream_sequence"], ev["request_id"], ev["logical_page"]) == (
+        17,
+        "A",
+        0,
+    )

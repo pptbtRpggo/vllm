@@ -360,7 +360,7 @@ class NativeWorkerMixin(ProfileWorkerMixin):
         inbox.reserve(sequence, keys)
         work = {k.request_id: (k.start, k.count) for k in keys}
         assert self._ssd_pager is not None
-        self._ssd_pager.prefetch(work, self._ssd_block_size)
+        self._ssd_pager.prefetch(work, self._ssd_block_size, producer_sequence=sequence)
         values = get_pp_group().recv_tensor_dict()
         if values is None:
             raise RuntimeError("missing native pipeline transfer")
@@ -414,18 +414,26 @@ class NativeWorkerMixin(ProfileWorkerMixin):
                 raise RuntimeError("runner selected unexpected requests")
             return layout
 
+        milestones = {}
+
         def install(original, out):
             result = original(out)
             for rid, ids in pages.finish().items():
                 runner.input_batch.block_table.add_row(
                     (ids,), runner.input_batch.req_id_to_index[rid]
                 )
+            milestones["kv_install_enqueued_ns"] = time.time_ns()
             return result
 
         def gather(original, num_tokens, intermediate_tensors, sync_self):
             assert self._rebatch_inbox is not None
             packed = self._rebatch_inbox.take(actual_layout(), num_tokens)
             return original(num_tokens, IntermediateTensors(packed), sync_self)
+
+        def forward(original, *args, **kwargs):
+            milestones["forward_enqueued_ns"] = time.time_ns()
+            with torch.profiler.record_function(f"hetero_pp.forward.{rank}.{sequence}"):
+                return original(*args, **kwargs)
 
         start = time.time_ns()
         with ExitStack() as stack:
@@ -436,10 +444,10 @@ class NativeWorkerMixin(ProfileWorkerMixin):
                         runner, "sync_and_gather_intermediate_tensors", gather
                     )
                 )
-            with torch.profiler.record_function(f"hetero_pp.forward.{rank}.{sequence}"):
-                result = runner.execute_model(
-                    batch, IntermediateTensors({}) if rank else None
-                )
+            stack.enter_context(_observe_method(runner.model, "forward", forward))
+            result = runner.execute_model(
+                batch, IntermediateTensors({}) if rank else None
+            )
         layout = actual_layout()
         if group.is_last_rank:
             if result is not None:
@@ -461,6 +469,7 @@ class NativeWorkerMixin(ProfileWorkerMixin):
                         sequence=sequence,
                         start_ns=start,
                         end_ns=time.time_ns(),
+                        **milestones,
                         members=[
                             [
                                 k.request_id,
