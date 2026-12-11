@@ -19,9 +19,12 @@ FEATURES = (
 
 
 class BatchActor:
-    def __init__(self, weights):
+    def __init__(self, weights, reuse_horizon=0.0):
         if len(weights) != len(FEATURES) or not all(math.isfinite(v) for v in weights):
             raise ValueError("invalid PP batch actor weights")
+        if not math.isfinite(reuse_horizon) or reuse_horizon < 0:
+            raise ValueError("invalid reuse horizon")
+        self.reuse_horizon = reuse_horizon
         self.weights = tuple(weights)
 
     @classmethod
@@ -29,7 +32,30 @@ class BatchActor:
         data = json.loads(Path(path).read_text())
         if data["version"] != 1 or set(data["weights"]) != set(FEATURES):
             raise ValueError("invalid PP batch actor schema")
-        return cls([float(data["weights"][k]) for k in FEATURES])
+        return cls(
+            [float(data["weights"][k]) for k in FEATURES],
+            data.get("reuse_horizon", 0.0),
+        )
+
+    def protection_end(self, planner, oldest, deadlines, since):
+        budget = min(2.0, self.reuse_horizon * max(m.read_s for m in planner.models))
+        end = since[oldest] + budget
+        # If the SLO was still attainable at admission, leave the estimated
+        # compute path available to that request before its deadline.
+        if deadlines[oldest] > since[oldest]:
+            remaining = sum(m.compute((oldest,)) + m.overhead_s for m in planner.models)
+            end = min(end, deadlines[oldest] - remaining)
+        return end
+
+    def protect_returning(self, planner, rank, local, deadlines, since, now):
+        """Bound how long a conflicting first-stage dispatch can be deferred."""
+        if rank or not self.reuse_horizon:
+            return ()
+        model = planner.models[0]
+        if now >= self.protection_end(planner, local[0], deadlines, since):
+            return ()
+        live = {k.request_id for k in deadlines if k not in since or k.start > 0}
+        return tuple(p for p in model.resident if p[0] in live)
 
     def score(self, planner, rank, batch, arrivals, busy, pages, since, deadlines, now):
         model = planner.models[rank]

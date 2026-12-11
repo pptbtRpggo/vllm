@@ -33,3 +33,24 @@ def test_actor_selects_hot_page_and_respects_oldest(tmp_path):
     model.write_text(json.dumps({"version": 1, "weights": weights}))
     with pytest.raises(ValueError):
         BatchActor.load(model)
+
+
+def test_defer_cold_prefill_only_while_live_decode_can_return():
+    from vllm.distributed.hetero_pp.stage_rl import FEATURES, BatchActor
+
+    planner = RollingPlanner([1, 2], 16, 16, 1, 0.1)
+    planner.actor = BatchActor([0.0] * len(FEATURES), reuse_horizon=2)
+    hot, cold = Work("hot", 0, 5, 1), Work("cold", 1, 0, 4)
+    planner.models[0].resident = (("hot", 0),)
+    planner.models[1].read_s = 0.3
+    ready = [{cold: (0, 0.0, 1.0)}, {hot: (0, 0.0, 1.0)}]
+    due = {k: 1.0 for k in (hot, cold)}
+
+    def pick(now):
+        return planner.choose(0, ready, due, [now, now], [{}, {}], now)
+
+    assert pick(0.01) == ()
+    assert pick(1.1) == (cold,)
+    del due[hot]
+    ready[1].clear()
+    assert pick(0.01) == (cold,)

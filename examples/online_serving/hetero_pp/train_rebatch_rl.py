@@ -63,6 +63,8 @@ def episode(actor, seed, count):
         now = events[0][0]
         while events and events[0][0] == now:
             _, _, rank, keys = heapq.heappop(events)
+            if rank == -2:
+                continue
             if rank == -1:
                 waiting.extend(keys)
                 continue
@@ -109,6 +111,13 @@ def episode(actor, seed, count):
                     announced=announced,
                 )
                 if not batch:
+                    if not rank and actor is not None:
+                        since = {k: v[1] for k, v in ready[rank].items()}
+                        oldest = min(since, key=lambda k: (since[k], deadlines[k]))
+                        wake = actor.protection_end(planner, oldest, deadlines, since)
+                        if wake > now and (not events or events[0][0] > wake):
+                            heapq.heappush(events, (wake, serial, -2, ()))
+                            serial += 1
                     continue
                 reserved[rank] = batch
                 model = planner.models[rank]
@@ -144,12 +153,12 @@ def episode(actor, seed, count):
 
 def train(path, rounds, pairs, count):
     rng = random.Random(23011)
-    weights = [0.0] * len(FEATURES)
+    weights = [0.0] * (len(FEATURES) + 1)
     history = []
     val_seeds = [42001, 42002, 42003]
 
     def evaluate(params, seeds):
-        actor = BatchActor(params)
+        actor = BatchActor(params[:-1], reuse_horizon=max(0.0, 6 * params[-1]))
         return sum(episode(actor, s, count) for s in seeds) / len(seeds)
 
     best = list(weights)
@@ -184,7 +193,8 @@ def train(path, rounds, pairs, count):
         json.dumps(
             dict(
                 version=1,
-                weights=dict(zip(FEATURES, best)),
+                weights=dict(zip(FEATURES, best[:-1], strict=True)),
+                reuse_horizon=max(0.0, 6 * best[-1]),
                 training=dict(
                     environment="synthetic PP4",
                     initial_validation=initial,

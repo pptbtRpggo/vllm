@@ -270,6 +270,27 @@ class RollingPlanner:
                 or (announced is None and now < wait_end and arrivals[k][0] <= wait_end)
             )
         ]
+        protected = (
+            self.actor.protect_returning(self, rank, local, deadlines, since, now)
+            if self.actor
+            else ()
+        )
+        if protected:
+            fits = [
+                k
+                for k in candidates
+                if len(set(protected).union(pages[k])) <= self.capacities[rank]
+            ]
+            if fits:
+                candidates = fits
+                must_serve = must_serve and local[0] in fits
+            elif any(
+                k not in since and k.request_id in {p[0] for p in protected}
+                for k in deadlines
+            ):
+                return ()
+            else:
+                protected = ()
         if len(candidates) == 1 and self.feasible(candidates, rank, pages):
             return tuple(candidates)
         best = None
@@ -281,6 +302,12 @@ class RollingPlanner:
                 if must_serve and local[0] not in batch:
                     continue
                 if not self.feasible(batch, rank, pages):
+                    continue
+                if (
+                    protected
+                    and len(set(protected).union(*(pages[k] for k in batch)))
+                    > self.capacities[rank]
+                ):
                     continue
                 if self.actor is not None:
                     value = self.actor.score(
