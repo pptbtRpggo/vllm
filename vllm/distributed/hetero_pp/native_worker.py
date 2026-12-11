@@ -188,6 +188,8 @@ class NativeWorkerMixin(ProfileWorkerMixin):
     _ssd_pager = None
     _ssd_trace = None
     _stage_meter = None
+    _rolling_policy = False
+    _copy_s = 0.0
     _ssd_sequence = 0
 
     def initialize_from_config(self, kv_cache_config):
@@ -245,7 +247,9 @@ class NativeWorkerMixin(ProfileWorkerMixin):
         )
         store = PageStore(root, size, rate, trace=self._ssd_trace, rank=self.rank)
         self._ssd_pager = StagePager(pages, cap, store)
-        if os.environ.get("HETERO_PP_STAGE_METER") == "1":
+        self._rolling_policy = os.environ.get("HETERO_PP_REBATCH_POLICY") == "lookahead"
+        store.estimate_queue = self._rolling_policy
+        if self._rolling_policy or os.environ.get("HETERO_PP_STAGE_METER") == "1":
             import torch
 
             from .stage_meter import StageMeter
@@ -349,6 +353,29 @@ class NativeWorkerMixin(ProfileWorkerMixin):
 
     _rebatch_inbox = None
 
+    def _rebatch_state(self):
+        pager = self._ssd_pager
+        if not self._rolling_policy:
+            return set(pager.disk)
+        import time
+
+        now = time.monotonic()
+        self._stage_meter.drain()
+        samples = list(self._stage_meter.samples)
+        self._stage_meter.samples.clear()
+        return dict(
+            resident=tuple(pager.resident),
+            disk=set(pager.disk),
+            pending={
+                key: 0.0 if f.done() else max(0.0, f.estimated_ready - now)
+                for key, f in pager.prefetched.items()
+            },
+            read_s=pager.store.read_service_s,
+            queue_s=max(0.0, pager.store.read_eta - now),
+            copy_s=self._copy_s,
+            samples=samples,
+        )
+
     def rebatch_receive(self, rank, sequence, keys):
         if self.rank != rank:
             return None
@@ -377,7 +404,7 @@ class NativeWorkerMixin(ProfileWorkerMixin):
         if wire_seq != sequence:
             raise RuntimeError("unexpected pipeline handoff sequence")
         inbox.deliver(sequence, layout, values)
-        return set(self._ssd_pager.disk), None
+        return self._rebatch_state(), None
 
     def rebatch_cleanup(self, rank, finished, preempted, stale):
         if self.rank != rank:
@@ -395,7 +422,7 @@ class NativeWorkerMixin(ProfileWorkerMixin):
         out.finished_req_ids = finished
         with torch.inference_mode():
             self.model_runner._update_states(out)
-        return set(self._ssd_pager.disk), None
+        return self._rebatch_state(), None
 
     def rebatch_forward(self, rank, sequence, keys, batch, origins):
         if self.rank != rank:
@@ -427,7 +454,15 @@ class NativeWorkerMixin(ProfileWorkerMixin):
 
         def install(original, out):
             result = original(out)
-            for rid, ids in pages.finish().items():
+            reads = len(pages.reads)
+            before = time.monotonic()
+            rows = pages.finish()
+            if self._rolling_policy and reads:
+                per_page = (
+                    time.monotonic() - before - pages.read_wait_ns / 1e9
+                ) / reads
+                self._copy_s = 0.8 * self._copy_s + 0.2 * max(0.0, per_page)
+            for rid, ids in rows.items():
                 runner.input_batch.block_table.add_row(
                     (ids,), runner.input_batch.req_id_to_index[rid]
                 )
@@ -443,7 +478,12 @@ class NativeWorkerMixin(ProfileWorkerMixin):
             milestones["forward_enqueued_ns"] = time.time_ns()
             with torch.profiler.record_function(f"hetero_pp.forward.{rank}.{sequence}"):
                 if self._stage_meter is not None and work:
-                    with self._stage_meter.forward(tuple(work), pages.read_wait_ns):
+                    from .lookahead import batch_shape
+
+                    shape = batch_shape(keys) if self._rolling_policy else None
+                    with self._stage_meter.forward(
+                        tuple(work), pages.read_wait_ns, shape
+                    ):
                         return original(*args, **kwargs)
                 return original(*args, **kwargs)
 
@@ -496,7 +536,7 @@ class NativeWorkerMixin(ProfileWorkerMixin):
                 )
                 + "\n"
             )
-        return set(pager.disk), result
+        return self._rebatch_state(), result
 
     def execute_model(self, scheduler_output):
         pager = self._ssd_pager

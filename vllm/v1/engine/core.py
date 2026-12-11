@@ -266,6 +266,16 @@ class EngineCore:
                     timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS,
                 )
 
+            policy = os.environ.get("HETERO_PP_REBATCH_POLICY", "greedy")
+            planning_trace = None
+            if policy == "lookahead" and os.environ.get("HETERO_PP_STAGE_METER") == "1":
+                from pathlib import Path
+
+                root = Path(os.environ["HETERO_PP_SSD_DIR"])
+                root.mkdir(parents=True, exist_ok=True)
+                planning_trace = (root / f"planner-{os.getpid()}.jsonl").open(
+                    "x", buffering=1
+                )
             self.stage_controller = StageController(
                 caps,
                 scheduler.block_size,
@@ -276,6 +286,8 @@ class EngineCore:
                 ),
                 stage_rpc,
                 hold_s=float(os.environ.get("HETERO_PP_REBATCH_HOLD_MS", 3)) / 1000,
+                policy=policy,
+                planning_trace=planning_trace,
             )
             scheduler.rebatch_inflight = self.stage_controller.inflight
             self._rebatch_last_token: dict[str, float] = {}
@@ -749,6 +761,9 @@ class EngineCore:
 
     def shutdown(self):
         logger.debug_once("[shutdown] EngineCore: tearing down local resources")
+        controller = getattr(self, "stage_controller", None)
+        if controller is not None and controller.planning_trace is not None:
+            controller.planning_trace.close()
         self.structured_output_manager.clear_backend()
         if self.model_executor:
             self.model_executor.shutdown()

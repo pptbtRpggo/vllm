@@ -33,6 +33,9 @@ class PageStore:
         self.rate = read_bps
         self.rank = rank
         self.next_read = 0.0
+        self.estimate_queue = False
+        self.read_eta = 0.0
+        self.read_service_s = self.stride / read_bps if read_bps else 0.001
         self.trace = trace
         self.host = socket.gethostname()
         # The fd lives until shutdown, including when the process exits abnormally.
@@ -92,9 +95,14 @@ class PageStore:
                 raise OSError("short SSD KV write")
 
     def get(self, slot, *, context=None):
-        return self.queue.submit(self._read, slot, context)
+        future = self.queue.submit(self._read, slot, context)
+        if self.estimate_queue:
+            self.read_eta = max(time.monotonic(), self.read_eta) + self.read_service_s
+            future.estimated_ready = self.read_eta
+        return future
 
     def _read(self, slot, context):
+        began = time.monotonic()
         with mmap.mmap(-1, self.stride) as buf:
             # One page-aligned burst at most. Count physical bytes incl. padding.
             burst = 1024**2
@@ -138,6 +146,10 @@ class PageStore:
                         )
                         + "\n"
                     )
+            if self.estimate_queue and not self.rate:
+                self.read_service_s = 0.8 * self.read_service_s + 0.2 * (
+                    time.monotonic() - began
+                )
             return bytearray(buf[: self.page_bytes])
 
 

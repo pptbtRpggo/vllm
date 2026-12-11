@@ -1109,7 +1109,16 @@ time.sleep(0.1)
 
 
 def test_rebatch_launcher_supplies_rank_policy_only_for_native_paged_serving(model):
-    options = ("--stage-rebatch", "--rebatch-max-reqs", "2", "--rebatch-hold-ms", "25")
+    options = (
+        "--stage-rebatch",
+        "--rebatch-max-reqs",
+        "2",
+        "--rebatch-hold-ms",
+        "25",
+        "--rebatch-policy",
+        "lookahead",
+    )
+    assert invoke(model, "--rebatch-policy", "lookahead").returncode != 0
     assert invoke(model, *options).returncode != 0
     result = invoke(
         model,
@@ -1127,4 +1136,5 @@ def test_rebatch_launcher_supplies_rank_policy_only_for_native_paged_serving(mod
     env = json.loads(result.stdout)["environment"]
     assert env["HETERO_PP_STAGE_REBATCH"] == "1"
     assert env["HETERO_PP_REBATCH_MAX_REQS"] == "2"
+    assert env["HETERO_PP_REBATCH_POLICY"] == "lookahead"
     assert float(env["HETERO_PP_REBATCH_HOLD_MS"]) == 25

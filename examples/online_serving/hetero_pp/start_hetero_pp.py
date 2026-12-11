@@ -51,6 +51,7 @@ def argument_parser():
     parser.add_argument(
         "--rebatch-max-reqs", type=int, help="每次 stage forward 的最大请求数"
     )
+    parser.add_argument("--rebatch-policy", choices=("greedy", "lookahead"))
     parser.add_argument(
         "--rebatch-hold-ms", type=float, help="为等待另一上游批允许的最长时间"
     )
@@ -321,6 +322,8 @@ def validate_options(args):
         not args.stage_rebatch or args.rebatch_max_reqs < 1
     ):
         raise ValueError("invalid --rebatch-max-reqs")
+    if args.rebatch_policy is not None and not args.stage_rebatch:
+        raise ValueError("--rebatch-policy requires --stage-rebatch")
     if args.rebatch_hold_ms is not None and (
         not args.stage_rebatch or not 0 <= args.rebatch_hold_ms < float("inf")
     ):
@@ -668,6 +671,8 @@ def make_native_launch(args, node_ip, python, environment, plan, role):
     }
     if args.stage_rebatch:
         updates["HETERO_PP_STAGE_REBATCH"] = "1"
+        if args.rebatch_policy:
+            updates["HETERO_PP_REBATCH_POLICY"] = args.rebatch_policy
         if args.rebatch_max_reqs is not None:
             updates["HETERO_PP_REBATCH_MAX_REQS"] = str(args.rebatch_max_reqs)
         if args.rebatch_hold_ms is not None:
@@ -769,6 +774,7 @@ def make_native_launch(args, node_ip, python, environment, plan, role):
             "HETERO_PP_STAGE_REBATCH",
             "HETERO_PP_REBATCH_MAX_REQS",
             "HETERO_PP_REBATCH_HOLD_MS",
+            "HETERO_PP_REBATCH_POLICY",
             "HETERO_PP_RUN_MODE",
             "HETERO_PP_CHECKPOINT_SHA256",
             "HETERO_PP_PROFILE_COMPUTE_TIMING",
