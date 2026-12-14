@@ -105,3 +105,20 @@ python examples/online_serving/hetero_pp/verify_stage_rebatch.py witness.jsonl -
 `pread` 里的 `upstream_sequence` 可定位触发预取的上游 forward。用这个序号匹配 profiler 中
 对应的设备 kernel，才能判断该批计算与它自己的下游预取有多少重叠。主机侧
 `kv_install_enqueued_ns` 和 `forward_enqueued_ns` 记录提交时间，设备执行时间取自 profiler。
+
+### 跨级预读历史 KV
+
+使用 `--stage-rebatch --rebatch-policy rl --rebatch-rl-model actor.json --rebatch-prefetch cross-stage`。
+例如 stage 0 已经派发 C，stage 2 可以从自己的 SSD 读取 C 的历史页到主机内存，此时 stage 1 可以还没有派发 C。
+stage 2 仍可先执行已收到激活的 A。只有执行 C 时才安装 C 的设备页，同一 token 区间仍须逐级传递激活。
+
+控制器比较立即读取和等相邻上游派发后再读时预计暴露的读盘等待。它优先服务当前已知的本地需求，
+并检查 SSD 队列和主机预读页额度。通过以下命令在模拟器上固定组批权重、搜索预读阈值。
+
+```bash
+python examples/online_serving/hetero_pp/train_rebatch_rl.py --tune-read-ahead actor.json --read-speed-factor 4 --count 60 --output actor-cross.json
+```
+
+从中心日志的 `read_ahead` 取得目标级和 decision，在目标机器的分页日志用同一 decision 关联
+`pread` 与 `read_ahead_used`。后者的 `ready` 表示执行批准备页面时该异步读取是否已完成。
+将目标和相邻上游放在同一台机器，可直接比较其主机时间戳。跨机器对时和设备 kernel 时间需单独核验。

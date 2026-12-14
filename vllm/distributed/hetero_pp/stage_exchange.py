@@ -62,7 +62,16 @@ class StageRPC:
         self.queue[rank].append((ticket, method, args))
         return future
 
-    def advance(self, now):
+    def flush(self, rank, now):
+        if self.queue[rank] and self.exchange[rank] is None:
+            self._send(rank, now)
+
+    def _send(self, rank, now):
+        commands, self.queue[rank] = self.queue[rank], []
+        self.exchange[rank] = self.rpc("rebatch_exchange", rank, commands)
+        self.retry[rank] = now + 0.003
+
+    def advance(self, now, *, poll_idle=True):
         for rank, pending in enumerate(self.jobs):
             for _, deadline in pending.values():
                 if now > deadline:
@@ -77,7 +86,7 @@ class StageRPC:
                     future, _ = pending.pop(ticket)
                     future.set_result(result)
                 self.exchange[rank] = None
-            if pending and (self.queue[rank] or now >= self.retry[rank]):
-                commands, self.queue[rank] = self.queue[rank], []
-                self.exchange[rank] = self.rpc("rebatch_exchange", rank, commands)
-                self.retry[rank] = now + 0.003
+            if pending and (
+                self.queue[rank] or (poll_idle and now >= self.retry[rank])
+            ):
+                self._send(rank, now)

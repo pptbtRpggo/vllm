@@ -464,6 +464,20 @@ class NativeWorkerMixin(ProfileWorkerMixin):
         self._read_members(decision, keys, selected=True)
         return self._rebatch_state(samples=False), None
 
+    def _read_ahead(self, decision, keys, source_rank, source_sequence):
+        (key,) = keys
+        pager = self._ssd_pager
+        with pager.lock:
+            pager.prefetch(
+                {key.request_id: (key.start, key.count)},
+                self._ssd_block_size,
+                producer_sequence=source_sequence,
+                decision=decision,
+                source_rank=source_rank,
+                generation=key.generation,
+            )
+        return self._rebatch_state(samples=False), None
+
     def rebatch_exchange(self, rank, commands):
         if self.rank != rank:
             return None
@@ -495,6 +509,8 @@ class NativeWorkerMixin(ProfileWorkerMixin):
                 self._stage_jobs.submit(
                     ticket, "control", self._prefetch_selected, args
                 )
+            elif method == "rebatch_read_ahead":
+                self._stage_jobs.submit(ticket, "control", self._read_ahead, args)
             elif method in ("rebatch_forward", "rebatch_cleanup"):
                 self._stage_jobs.submit(
                     ticket, "compute", self._run_stage_model, (method, args)

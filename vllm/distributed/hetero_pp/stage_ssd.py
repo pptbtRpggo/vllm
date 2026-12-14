@@ -202,7 +202,16 @@ class StagePager:
             if key in self.disk and key not in self.resident
         )
 
-    def prefetch(self, requests, block_size, *, producer_sequence=None, decision=None):
+    def prefetch(
+        self,
+        requests,
+        block_size,
+        *,
+        producer_sequence=None,
+        decision=None,
+        source_rank=None,
+        generation=None,
+    ):
         """Bound speculative host buffers to one stage working set."""
         for key in self.cold_pages(requests, block_size):
             if key not in self.prefetched and len(self.prefetched) < self.capacity:
@@ -213,7 +222,12 @@ class StagePager:
                 )
                 if decision is not None:
                     context["decision"] = decision
-                self.prefetched[key] = self.store.get(self.disk[key], context=context)
+                if source_rank is not None:
+                    context.update(source_rank=source_rank, generation=generation)
+                future = self.store.get(self.disk[key], context=context)
+                if source_rank is not None and self.store.trace is not None:
+                    future.read_ahead_context = context
+                self.prefetched[key] = future
 
     def forget(self, request_ids):
         if not request_ids:
@@ -246,6 +260,20 @@ class StagePager:
         for key in missing:
             if key in self.disk:
                 pending = self.prefetched.pop(key, None)
+                context = getattr(pending, "read_ahead_context", None)
+                if context is not None:
+                    self.store.trace.write(
+                        json.dumps(
+                            dict(
+                                op="read_ahead_used",
+                                rank=self.store.rank,
+                                time_ns=time.time_ns(),
+                                ready=pending.done(),
+                                **context,
+                            )
+                        )
+                        + "\n"
+                    )
                 reads[key] = (
                     pending if pending is not None else self.store.get(self.disk[key])
                 )

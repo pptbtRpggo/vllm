@@ -59,14 +59,18 @@ class StageController:
         self.revision = 0
         self.deferred = {}
         self.planning_trace = planning_trace
-        if prefetch not in (None, "upstream", "selected"):
+        if prefetch not in (None, "upstream", "selected", "cross-stage"):
             raise ValueError("unknown KV prefetch trigger")
         self.prefetch = prefetch
         self.intact = os.environ.get("HETERO_PP_INTACT_BATCHES") == "1"
         if self.intact and (
-            policy != "rl" or prefetch != "selected" or min(capacities) != capacities[0]
+            policy != "rl"
+            or prefetch not in ("selected", "cross-stage")
+            or min(capacities) != capacities[0]
         ):
-            raise ValueError("intact replay requires selected RL and stage 0 to fit all stages")
+            raise ValueError(
+                "intact replay requires selected RL and stage 0 to fit all stages"
+            )
         self.reserved = [() for _ in capacities]
         self.decisions = [count() for _ in capacities]
         if policy in ("lookahead", "rl"):
@@ -83,6 +87,13 @@ class StageController:
                 self.planner.actor = BatchActor.load(rl_model)
         elif policy != "greedy":
             raise ValueError(f"unknown stage rebatch policy: {policy}")
+        self.read_ahead = None
+        if prefetch == "cross-stage":
+            from .read_ahead import ReadAhead
+
+            if self.planner is None:
+                raise ValueError("cross-stage prefetch requires lookahead or rl")
+            self.read_ahead = ReadAhead(self.planner)
 
     @property
     def has_work(self):
@@ -126,6 +137,8 @@ class StageController:
             self.ready[0][key] = (seq, now, deadlines[rid])
 
     def _release(self, key):
+        if self.read_ahead is not None:
+            self.read_ahead.forget(key)
         del self.sources[key]
         del self.deadlines[key]
         self.inflight.remove(key.request_id)
@@ -159,7 +172,9 @@ class StageController:
                     by_origin.setdefault(sequence, []).append(key)
                 for op in self.ops:
                     if op.method == "receive" and op.rank == rank:
-                        by_origin[op.sequence] = [k for k in op.keys if k in self.sources]
+                        by_origin[op.sequence] = [
+                            k for k in op.keys if k in self.sources
+                        ]
                 groups = tuple(tuple(g) for g in by_origin.values() if g)
         keys = self.planner.choose(
             rank,
@@ -168,7 +183,7 @@ class StageController:
             busy,
             transfers,
             now,
-            prefetch=self.prefetch,
+            prefetch="selected" if self.read_ahead is not None else self.prefetch,
             announced=announced,
             intact_groups=groups,
         )
@@ -216,7 +231,7 @@ class StageController:
                 )
                 + "\n"
             )
-        if self.prefetch == "selected":
+        if self.prefetch in ("selected", "cross-stage"):
             f = self.rpc("rebatch_prefetch", rank, decision, keys)
             self.ops.append(Operation("prefetch", rank, decision, keys, f, now))
 
@@ -231,6 +246,8 @@ class StageController:
             reserved = self._plan(rank, now, preparing=True)
             if reserved:
                 self.reserved[rank] = reserved
+                if self.read_ahead is not None:
+                    self.revision += 1
                 self._selected_prefetch(rank, reserved, now)
         if busy or not reserved:
             return ()
@@ -264,8 +281,50 @@ class StageController:
             return keys
         return ()
 
+    def _issue_read_ahead(self, rank, busy_until, now):
+        notices = self.read_ahead.notices[rank]
+        if not notices:
+            return
+        demand = set(self.ready[rank])
+        for op in self.ops:
+            if op.rank != rank:
+                continue
+            if op.method in ("read_ahead", "cleanup"):
+                return
+            demand.update(op.keys)
+        choice = self.read_ahead.choose(rank, demand, self.deadlines, busy_until, now)
+        if choice is None:
+            return
+        key, notice = choice
+        decision = next(self.decisions[rank])
+        keys = (key,)
+        f = self.rpc(
+            "rebatch_read_ahead", rank, decision, keys, notice.origin, notice.sequence
+        )
+        self.ops.append(Operation("read_ahead", rank, decision, keys, f, now))
+        self.revision += 1
+        if self.planning_trace:
+            self.planning_trace.write(
+                json.dumps(
+                    dict(
+                        op="read_ahead",
+                        rank=rank,
+                        decision=decision,
+                        source_rank=notice.origin,
+                        source_sequence=notice.sequence,
+                        member=[key.request_id, key.generation, key.start, key.count],
+                        mono_ns=round(now * 1e9),
+                        activation_eta=notice.activation_eta,
+                        predecessor_start=notice.predecessor_start,
+                    )
+                )
+                + "\n"
+            )
+
     def advance(self, *, now):
-        if self.prefetch is not None:
+        if self.read_ahead is not None:
+            self.rpc.advance(now, poll_idle=False)
+        elif self.prefetch is not None:
             self.rpc.advance(now)
         completed = None
         for op in self.ops.copy():
@@ -292,7 +351,13 @@ class StageController:
                 for key in active:
                     self._release(key)
 
-        for rank in reversed(range(len(self.ready))):
+        ranks = range(len(self.ready))
+        if self.read_ahead is not None:
+            busy_until = [now] * len(self.ready)
+            for op in self.ops:
+                if op.method == "forward":
+                    busy_until[op.rank] = max(now, op.expected)
+        for rank in ranks if self.read_ahead is not None else reversed(ranks):
             ready = self.ready[rank]
             busy = any(op.method == "forward" and op.rank == rank for op in self.ops)
             receiver = self.prefetch is not None and rank > 0
@@ -338,9 +403,17 @@ class StageController:
                 self.planner.finish_time(rank, keys, now) if self.planner else 0.0
             )
             self.ops.append(Operation("forward", rank, seq, keys, f, now, expected))
+            if self.read_ahead is not None:
+                self.rpc.flush(rank, now)
+                busy_until[rank] = expected
+                self.read_ahead.announce(rank, seq, keys, expected, busy_until)
             if rank + 1 < len(self.ready):
                 recv = self.rpc("rebatch_receive", rank + 1, seq, keys)
                 self.ops.append(
                     Operation("receive", rank + 1, seq, keys, recv, now, expected)
                 )
+        if self.read_ahead is not None:
+            for rank in ranks:
+                self._issue_read_ahead(rank, busy_until[rank], now)
+            self.rpc.advance(now)
         return completed

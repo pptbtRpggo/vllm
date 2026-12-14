@@ -19,12 +19,15 @@ FEATURES = (
 
 
 class BatchActor:
-    def __init__(self, weights, reuse_horizon=0.0):
+    def __init__(self, weights, reuse_horizon=0.0, read_ahead_min_gain=0.0):
         if len(weights) != len(FEATURES) or not all(math.isfinite(v) for v in weights):
             raise ValueError("invalid PP batch actor weights")
         if not math.isfinite(reuse_horizon) or reuse_horizon < 0:
             raise ValueError("invalid reuse horizon")
         self.reuse_horizon = reuse_horizon
+        if not 0 <= read_ahead_min_gain <= 1:
+            raise ValueError("invalid cross-stage read gain threshold")
+        self.read_ahead_min_gain = read_ahead_min_gain
         self.weights = tuple(weights)
 
     @classmethod
@@ -35,6 +38,7 @@ class BatchActor:
         return cls(
             [float(data["weights"][k]) for k in FEATURES],
             data.get("reuse_horizon", 0.0),
+            data.get("read_ahead_min_gain", 0.0),
         )
 
     def protection_end(self, planner, oldest, deadlines, since):

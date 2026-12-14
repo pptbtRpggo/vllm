@@ -608,9 +608,12 @@ class EngineCore:
                 )
             controller.admit(out, deadlines, now=now)
             scheduled = bool(out.num_scheduled_tokens)
+        before = controller.revision
         done = controller.advance(now=now)
         if done is None:
-            if not scheduled:
+            if not scheduled and (
+                controller.read_ahead is None or before == controller.revision
+            ):
                 time.sleep(0.0005)
             return None, scheduled
         batch, result = done

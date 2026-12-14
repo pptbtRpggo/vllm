@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from vllm.distributed.hetero_pp.lookahead import RollingPlanner, StageForecast
+from vllm.distributed.hetero_pp.read_ahead import ReadAhead
 from vllm.distributed.hetero_pp.stage_rl import FEATURES, BatchActor
 
 
@@ -22,7 +23,7 @@ class Interval:
     count: int
 
 
-def episode(actor, seed, count):
+def episode(actor, seed, count, *, cross_stage=False, speed=1, metrics=None):
     # Synthetic workload. The agent only observes issued intervals and deadlines.
     rng = random.Random(seed)
     prompts = ([13, 23, 37, 49, 65, 89, 109, 124, 127, 148] * count)[:count]
@@ -31,6 +32,10 @@ def episode(actor, seed, count):
     rng.shuffle(lengths)
     planner = RollingPlanner((2, 5, 3, 4), 128, 256, 2, 0.1)
     planner.actor = actor
+    ahead = ReadAhead(planner) if cross_stage else None
+    early_reads = 0
+    first = [0.0] * count
+    attained = 0
     ready = [{} for _ in planner.models]
     arrivals = [{} for _ in planner.models]
     reserved = [() for _ in planner.models]
@@ -48,7 +53,7 @@ def episode(actor, seed, count):
         serial += 1
     busy = [0.0] * 4
     for rank, model in enumerate(planner.models):
-        model.read_s = 16 / (128, 64, 96, 48)[rank]
+        model.read_s = 16 / ((128, 64, 96, 48)[rank] * speed)
         model.copy_s = 0.006
         model.overhead_s = 0.012
         for n in (1, 2):
@@ -74,9 +79,17 @@ def episode(actor, seed, count):
                     ready[rank + 1][k] = (0, now, deadlines[k])
                     continue
                 del deadlines[k]
+                if ahead is not None:
+                    ahead.forget(k)
                 i = int(k.request_id)
                 emitted[i] += 1
+                if emitted[i] == 1:
+                    first[i] = now
                 if emitted[i] == lengths[i]:
+                    attained += (
+                        first[i] - offered[k.request_id] <= 1.0
+                        and (now - first[i]) / (lengths[i] - 1) <= 0.250
+                    )
                     active.remove(i)
                     planner.started_requests.discard(k.request_id)
                     for model in planner.models:
@@ -124,7 +137,17 @@ def episode(actor, seed, count):
                 model = planner.models[rank]
                 for row in planner.pages(batch).values():
                     for page in row:
-                        if page in model.disk and page not in model.pending:
+                        if (
+                            page in model.disk
+                            and page not in model.pending
+                            and (
+                                not cross_stage
+                                or (
+                                    page not in model.resident
+                                    and len(model.pending) < planner.capacities[rank]
+                                )
+                            )
+                        ):
                             model.queue_free = max(model.queue_free, now) + model.read_s
                             model.pending[page] = model.queue_free
             batch = reserved[rank]
@@ -149,9 +172,74 @@ def episode(actor, seed, count):
             serial += 1
             if rank < 3:
                 arrivals[rank + 1].update(dict.fromkeys(batch, (finish, now)))
+            if ahead is not None:
+                ahead.announce(rank, serial, batch, finish, busy)
+        if ahead is not None:
+            for rank, model in enumerate(planner.models):
+                local = ready[rank].keys() | arrivals[rank].keys()
+                choice = ahead.choose(rank, local, deadlines, busy[rank], now)
+                if choice:
+                    key, _ = choice
+                    pages = planner.pages((key,))[key]
+                    for page in pages:
+                        if (
+                            page in model.disk
+                            and page not in model.pending
+                            and page not in model.resident
+                        ):
+                            model.queue_free = max(model.queue_free, now) + model.read_s
+                            model.pending[page] = model.queue_free
+                            early_reads += 1
     if emitted != lengths or active or waiting:
         raise RuntimeError("simulator did not drain")
+    if metrics is not None:
+        metrics.update(early_reads=early_reads, goodput=attained / now)
     return sum(emitted) / now
+
+
+def tune_read_ahead(path, checkpoint, count, speed):
+    """Choose a read-versus-defer threshold with the batch policy frozen."""
+    actor = BatchActor.load(checkpoint)
+    data = json.loads(checkpoint.read_text())
+
+    def evaluate(threshold, seeds):
+        actor.read_ahead_min_gain = threshold
+        goodput = tps = 0.0
+        pages = 0
+        for seed in seeds:
+            metrics = {}
+            tps += episode(
+                actor, seed, count, cross_stage=True, speed=speed, metrics=metrics
+            )
+            goodput += metrics["goodput"]
+            pages += metrics["early_reads"]
+        return dict(
+            threshold=threshold,
+            goodput=goodput / len(seeds),
+            tps=tps / len(seeds),
+            early_pages=pages,
+        )
+
+    def objective(row):
+        return row["goodput"], row["tps"], -row["early_pages"]
+
+    training_seeds = (51001, 51002, 51003)
+    validation_seeds = (52001, 52002, 52003)
+    rows = [evaluate(t, training_seeds) for t in (0, 0.25, 0.5, 0.75, 1)]
+    # Validate the two best training candidates plus the no-early-read control.
+    finalists = {row["threshold"] for row in sorted(rows, key=objective)[-2:]}
+    valid = [evaluate(t, validation_seeds) for t in sorted(finalists | {1})]
+    data["read_ahead_min_gain"] = max(valid, key=objective)["threshold"]
+    data["read_ahead_training"] = dict(
+        training=rows,
+        validation=valid,
+        training_seeds=training_seeds,
+        validation_seeds=validation_seeds,
+        count=count,
+        read_speed_factor=speed,
+    )
+    path.write_text(json.dumps(data, indent=2) + "\n")
+    return data["read_ahead_min_gain"]
 
 
 def train(path, rounds, pairs, count):
@@ -221,7 +309,20 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=16)
     parser.add_argument("--pairs", type=int, default=4)
     parser.add_argument("--count", type=int, default=50)
+    parser.add_argument("--tune-read-ahead", type=Path, metavar="BATCH_ACTOR")
+    parser.add_argument("--read-speed-factor", type=float, default=1)
     args = parser.parse_args()
     if min(args.count, args.pairs, args.rounds) <= 0:
         parser.error("positive training sizes required")
-    print(train(args.output, args.rounds, args.pairs, args.count))
+    if not math.isfinite(args.read_speed_factor) or args.read_speed_factor <= 0:
+        parser.error("read speed factor must be positive and finite")
+    if args.tune_read_ahead:
+        print(
+            tune_read_ahead(
+                args.output, args.tune_read_ahead, args.count, args.read_speed_factor
+            )
+        )
+    else:
+        if args.read_speed_factor != 1:
+            parser.error("--read-speed-factor requires --tune-read-ahead")
+        print(train(args.output, args.rounds, args.pairs, args.count))

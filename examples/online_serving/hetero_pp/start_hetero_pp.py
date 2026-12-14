@@ -51,7 +51,9 @@ def argument_parser():
     parser.add_argument(
         "--rebatch-max-reqs", type=int, help="每次 stage forward 的最大请求数"
     )
-    parser.add_argument("--rebatch-prefetch", choices=("selected", "upstream"))
+    parser.add_argument(
+        "--rebatch-prefetch", choices=("selected", "upstream", "cross-stage")
+    )
     parser.add_argument("--rebatch-policy", choices=("greedy", "lookahead", "rl"))
     parser.add_argument("--rebatch-rl-model", type=Path)
     parser.add_argument(
