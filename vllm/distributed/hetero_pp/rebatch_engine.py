@@ -36,6 +36,7 @@ class StageController:
         rl_model=None,
         planning_trace=None,
         prefetch=None,
+        dispatch_policy="reserved",
     ):
         self.capacities = capacities
         self.block_size = block_size
@@ -71,6 +72,16 @@ class StageController:
             raise ValueError(
                 "intact replay requires selected RL and stage 0 to fit all stages"
             )
+        if dispatch_policy not in ("reserved", "ready-rl") or (
+            dispatch_policy == "ready-rl"
+            and (policy != "rl" or prefetch != "cross-stage" or self.intact)
+        ):
+            raise ValueError(
+                "ready-rl dispatch requires cross-stage RL with free batch membership"
+            )
+        self.dispatch_policy = dispatch_policy
+        self.wait_since = [None for _ in capacities]
+        self.next_probe = [0.0 for _ in capacities]
         self.reserved = [() for _ in capacities]
         self.decisions = [count() for _ in capacities]
         if policy in ("lookahead", "rl"):
@@ -249,6 +260,15 @@ class StageController:
                 if self.read_ahead is not None:
                     self.revision += 1
                 self._selected_prefetch(rank, reserved, now)
+        if self.dispatch_policy == "ready-rl":
+            if (
+                busy
+                or not ready
+                or any(op.rank == rank and op.method == "cleanup" for op in self.ops)
+            ):
+                self.wait_since[rank] = None
+                return ()
+            return self._dispatch_received(rank, now)
         if busy or not reserved:
             return ()
         if all(k in ready for k in reserved):
@@ -280,6 +300,80 @@ class StageController:
             self._selected_prefetch(rank, keys, now)
             return keys
         return ()
+
+    def _dispatch_received(self, rank, now):
+        from .ready_dispatch import dispatch_choice
+
+        ready = self.ready[rank]
+        prepared = self.reserved[rank]
+        model = self.planner.models[rank]
+        keys, missing, reason = dispatch_choice(
+            self.planner, rank, ready, self.deadlines, now
+        )
+        # A bounded host staging buffer can leave part of a prepared batch
+        # unissued. Demand paging must still make progress under this pressure.
+        if prepared and all(k in ready for k in prepared):
+            unissued = any(missing[k].difference(model.pending) for k in prepared)
+            pending_submit = any(
+                op.rank == rank and op.method in ("prefetch", "read_ahead", "cleanup")
+                for op in self.ops
+            )
+            oldest = min(ready[k][1] for k in prepared)
+            if (
+                unissued
+                and not pending_submit
+                and (not keys or now - oldest >= max(0.1, self.hold_s))
+            ):
+                keys, reason = prepared, "demand"
+
+        if not keys:
+            if self.wait_since[rank] is None:
+                self.wait_since[rank] = now
+            # ETA is only a hint to poll the actual future. Limit to one probe
+            # in flight, and back off if a read exceeds its predicted duration.
+            if (
+                now >= self.next_probe[rank]
+                and any(
+                    model.pending.get(p, float("inf")) <= now
+                    for row in missing.values()
+                    for p in row
+                )
+                and not any(
+                    op.rank == rank and op.method == "kv_status" for op in self.ops
+                )
+            ):
+                f = self.rpc("rebatch_kv_status", rank)
+                self.ops.append(Operation("kv_status", rank, -1, (), f, now))
+                self.next_probe[rank] = now + 0.003
+            return ()
+
+        if self.planning_trace:
+
+            def member(k):
+                return (k.request_id, k.generation, k.start, k.count)
+
+            self.planning_trace.write(
+                json.dumps(
+                    dict(
+                        op="dispatch_choice",
+                        rank=rank,
+                        mono_ns=round(now * 1e9),
+                        reason=reason,
+                        prepared=list(map(member, prepared)),
+                        chosen=list(map(member, keys)),
+                        received=[(member(k), len(row)) for k, row in missing.items()],
+                        controller_wait_ns=(
+                            round((now - self.wait_since[rank]) * 1e9)
+                            if self.wait_since[rank] is not None
+                            else 0
+                        ),
+                    )
+                )
+                + "\n"
+            )
+        self.wait_since[rank] = None
+        self.reserved[rank] = tuple(k for k in prepared if k not in keys)
+        return keys
 
     def _issue_read_ahead(self, rank, busy_until, now):
         notices = self.read_ahead.notices[rank]

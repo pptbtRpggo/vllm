@@ -298,6 +298,9 @@ class EngineCore:
                 ),
                 rpc,
                 prefetch=prefetch,
+                dispatch_policy=os.environ.get(
+                    "HETERO_PP_REBATCH_DISPATCH", "reserved"
+                ),
                 hold_s=float(os.environ.get("HETERO_PP_REBATCH_HOLD_MS", 3)) / 1000,
                 policy=policy,
                 rl_model=os.environ.get("HETERO_PP_RL_MODEL"),

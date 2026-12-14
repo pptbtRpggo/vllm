@@ -21,6 +21,8 @@ class StageModel:
         self.resident = ()
         self.disk = set()
         self.pending = {}
+        self.buffered = set()
+        self.snapshot_ns = -1
         self.read_s = self.copy_s = 0.0
         self.queue_free = 0.0
         self.overhead_s = 0.0
@@ -41,14 +43,19 @@ class StageModel:
         return self.times[nearest]
 
     def update(self, feedback, now):
+        for shape, seconds in feedback["samples"]:
+            self.observe(shape, seconds)
+        snapshot = feedback.get("snapshot_ns", self.snapshot_ns)
+        if snapshot < self.snapshot_ns:
+            return
+        self.snapshot_ns = snapshot
+        self.buffered = feedback.get("buffered", set())
         self.resident = feedback["resident"]
         self.disk = feedback["disk"]
         self.read_s = feedback["read_s"]
         self.copy_s = feedback["copy_s"]
         self.pending = {key: now + left for key, left in feedback["pending"].items()}
         self.queue_free = now + feedback["queue_s"]
-        for shape, seconds in feedback["samples"]:
-            self.observe(shape, seconds)
 
 
 class StageForecast:

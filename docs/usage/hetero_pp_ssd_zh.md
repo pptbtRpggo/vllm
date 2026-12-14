@@ -122,3 +122,11 @@ python examples/online_serving/hetero_pp/train_rebatch_rl.py --tune-read-ahead a
 从中心日志的 `read_ahead` 取得目标级和 decision，在目标机器的分页日志用同一 decision 关联
 `pread` 与 `read_ahead_used`。后者的 `ready` 表示执行批准备页面时该异步读取是否已完成。
 将目标和相邻上游放在同一台机器，可直接比较其主机时间戳。跨机器对时和设备 kernel 时间需单独核验。
+
+在上述跨级预读配置中，添加 `--rebatch-dispatch ready-rl` 可在下游派发
+forward 前用同一个 RL checkpoint 重选批成员。主循环继续轮询，各级先发预读。
+只有已收到激活的请求参与执行选择。历史页可以驻留 HBM 或已完整读到主机；
+读盘 ETA 仅用来安排就绪查询或短等。预读主机槽位不足时保留按需换入路径。
+`dispatch_choice` 记录预读成员、已收到激活的候选及其尚缺页数、真正派发的成员，
+以及调度器在有激活但尚未派发时累计的等待。计算 worker 等待读取的时间仍由
+`stage_meter.read_wait_ns` 记录。

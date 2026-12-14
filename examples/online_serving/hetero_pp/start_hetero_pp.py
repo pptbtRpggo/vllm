@@ -55,6 +55,7 @@ def argument_parser():
         "--rebatch-prefetch", choices=("selected", "upstream", "cross-stage")
     )
     parser.add_argument("--rebatch-policy", choices=("greedy", "lookahead", "rl"))
+    parser.add_argument("--rebatch-dispatch", choices=("reserved", "ready-rl"))
     parser.add_argument("--rebatch-rl-model", type=Path)
     parser.add_argument(
         "--rebatch-hold-ms", type=float, help="为等待另一上游批允许的最长时间"
@@ -328,6 +329,10 @@ def validate_options(args):
         raise ValueError("invalid --rebatch-max-reqs")
     if (args.rebatch_policy == "rl") != bool(args.rebatch_rl_model):
         raise ValueError("--rebatch-policy rl requires --rebatch-rl-model")
+    if args.rebatch_dispatch == "ready-rl" and (
+        args.rebatch_policy != "rl" or args.rebatch_prefetch != "cross-stage"
+    ):
+        raise ValueError("--rebatch-dispatch ready-rl requires cross-stage RL")
     if args.rebatch_prefetch and args.rebatch_policy not in ("lookahead", "rl"):
         raise ValueError("--rebatch-prefetch requires lookahead or rl")
     if args.rebatch_policy is not None and not args.stage_rebatch:
@@ -685,6 +690,8 @@ def make_native_launch(args, node_ip, python, environment, plan, role):
             updates["HETERO_PP_RL_MODEL"] = str(args.rebatch_rl_model.resolve())
         if args.rebatch_policy in ("lookahead", "rl"):
             updates["HETERO_PP_REBATCH_PREFETCH"] = args.rebatch_prefetch or "selected"
+            if args.rebatch_dispatch:
+                updates["HETERO_PP_REBATCH_DISPATCH"] = args.rebatch_dispatch
         if args.rebatch_max_reqs is not None:
             updates["HETERO_PP_REBATCH_MAX_REQS"] = str(args.rebatch_max_reqs)
         if args.rebatch_hold_ms is not None:
@@ -789,6 +796,7 @@ def make_native_launch(args, node_ip, python, environment, plan, role):
             "HETERO_PP_REBATCH_POLICY",
             "HETERO_PP_RL_MODEL",
             "HETERO_PP_REBATCH_PREFETCH",
+            "HETERO_PP_REBATCH_DISPATCH",
             "HETERO_PP_RUN_MODE",
             "HETERO_PP_CHECKPOINT_SHA256",
             "HETERO_PP_PROFILE_COMPUTE_TIMING",

@@ -190,6 +190,7 @@ class NativeWorkerMixin(ProfileWorkerMixin):
     _stage_meter = None
     _stage_jobs = None
     _rolling_policy = False
+    _ready_dispatch = False
     _copy_s = 0.0
     _ssd_sequence = 0
 
@@ -253,6 +254,9 @@ class NativeWorkerMixin(ProfileWorkerMixin):
         self._rolling_policy = os.environ.get("HETERO_PP_REBATCH_POLICY") in (
             "lookahead",
             "rl",
+        )
+        self._ready_dispatch = (
+            os.environ.get("HETERO_PP_REBATCH_DISPATCH") == "ready-rl"
         )
         store.estimate_queue = self._rolling_policy
         if self._rolling_policy or os.environ.get("HETERO_PP_STAGE_METER") == "1":
@@ -372,7 +376,14 @@ class NativeWorkerMixin(ProfileWorkerMixin):
             measured = list(self._stage_meter.samples)
             self._stage_meter.samples.clear()
         with pager.lock:
+            extra = {}
+            if self._ready_dispatch:
+                extra = dict(
+                    snapshot_ns=time.monotonic_ns(),
+                    buffered={k for k, f in pager.prefetched.items() if f.done()},
+                )
             return dict(
+                **extra,
                 resident=tuple(pager.resident),
                 disk=set(pager.disk),
                 pending={
@@ -464,6 +475,9 @@ class NativeWorkerMixin(ProfileWorkerMixin):
         self._read_members(decision, keys, selected=True)
         return self._rebatch_state(samples=False), None
 
+    def _prefetch_status(self):
+        return self._rebatch_state(samples=False), None
+
     def _read_ahead(self, decision, keys, source_rank, source_sequence):
         (key,) = keys
         pager = self._ssd_pager
@@ -509,6 +523,8 @@ class NativeWorkerMixin(ProfileWorkerMixin):
                 self._stage_jobs.submit(
                     ticket, "control", self._prefetch_selected, args
                 )
+            elif method == "rebatch_kv_status":
+                self._stage_jobs.submit(ticket, "control", self._prefetch_status, ())
             elif method == "rebatch_read_ahead":
                 self._stage_jobs.submit(ticket, "control", self._read_ahead, args)
             elif method in ("rebatch_forward", "rebatch_cleanup"):
