@@ -1,0 +1,52 @@
+{
+  "schema": 1,
+  "system_runtime_reserve_bytes": 2147483648,
+  "scratch_pages": 8,
+  "kv_spill_quota_bytes": 8589934592,
+  "stages": [
+    {
+      "name": "Orin Nano 8GB original",
+      "fp16_tflops": 10,
+      "dram_gb_s": 68,
+      "ram_bytes": 8000000000,
+      "weight_bytes": 3500408832,
+      "kv_pages": 44,
+      "flash_bytes": 64000000000,
+      "flash_read_mib_s": 80,
+      "flash_write_mib_s": 25
+    },
+    {
+      "name": "Orin NX 16GB original",
+      "fp16_tflops": 15,
+      "dram_gb_s": 102,
+      "ram_bytes": 16000000000,
+      "weight_bytes": 3238133760,
+      "kv_pages": 208,
+      "flash_bytes": 500000000000,
+      "flash_read_mib_s": 320,
+      "flash_write_mib_s": 200
+    },
+    {
+      "name": "Atlas 200I A2 20 TOPS 8GB",
+      "fp16_tflops": 10,
+      "dram_gb_s": 34.1,
+      "ram_bytes": 8000000000,
+      "weight_bytes": 3238133760,
+      "kv_pages": 49,
+      "flash_bytes": 64000000000,
+      "flash_read_mib_s": 80,
+      "flash_write_mib_s": 25
+    },
+    {
+      "name": "Orin NX 8GB original",
+      "fp16_tflops": 13,
+      "dram_gb_s": 102,
+      "ram_bytes": 8000000000,
+      "weight_bytes": 3500417024,
+      "kv_pages": 44,
+      "flash_bytes": 500000000000,
+      "flash_read_mib_s": 320,
+      "flash_write_mib_s": 200
+    }
+  ]
+}

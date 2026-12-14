@@ -193,9 +193,13 @@ class NativeWorkerMixin(ProfileWorkerMixin):
     _ready_dispatch = False
     _copy_s = 0.0
     _ssd_sequence = 0
+    _edge_stage = None
 
     def initialize_from_config(self, kv_cache_config):
         configured = os.environ.get("HETERO_PP_SSD_BLOCKS")
+        profile = os.environ.get("HETERO_PP_EDGE_PROFILE")
+        if profile and not configured:
+            raise ValueError("edge profile requires the common stage pager")
         if not configured:
             return super().initialize_from_config(kv_cache_config)  # type: ignore[misc]
 
@@ -249,7 +253,30 @@ class NativeWorkerMixin(ProfileWorkerMixin):
         root = Path(os.environ["HETERO_PP_SSD_DIR"])
         root.mkdir(parents=True, exist_ok=True)
         self._ssd_trace = StageTrace(root / f"kv-read-r{self.rank}-{os.getpid()}.jsonl")
-        store = PageStore(root, size, rate, trace=self._ssd_trace, rank=self.rank)
+        write_bps = max_bytes = 0
+        if profile:
+            from .edge_resource import EdgeStage
+
+            edge = EdgeStage.load(
+                profile, os.environ["HETERO_PP_EDGE_SHA256"], self.rank, cfg, size
+            )
+            if (
+                edge.resident_pages != cap
+                or edge.read_mib_s * 2**20 != rate
+                or self._native_plan.partition != "8,8,8,8"
+            ):
+                raise ValueError("launcher and edge profile disagree")
+            self._edge_stage = edge
+            write_bps, max_bytes = edge.write_mib_s * 2**20, edge.spill_bytes
+        store = PageStore(
+            root,
+            size,
+            rate,
+            trace=self._ssd_trace,
+            rank=self.rank,
+            write_bps=write_bps,
+            max_bytes=max_bytes,
+        )
         self._ssd_pager = StagePager(pages, cap, store)
         self._rolling_policy = os.environ.get("HETERO_PP_REBATCH_POLICY") in (
             "lookahead",
@@ -554,6 +581,13 @@ class NativeWorkerMixin(ProfileWorkerMixin):
             self.model_runner._update_states(out)
         return self._rebatch_state(), None
 
+    def _run_profiled_forward(self, original, work, args, kwargs):
+        if self._edge_stage is not None and work:
+            return self._edge_stage.forward(
+                original, work, self._ssd_trace, args, kwargs
+            )
+        return original(*args, **kwargs)
+
     def rebatch_forward(self, rank, sequence, keys, batch, origins):
         if self.rank != rank:
             return None
@@ -620,8 +654,8 @@ class NativeWorkerMixin(ProfileWorkerMixin):
                     with self._stage_meter.forward(
                         tuple(work), pages.read_wait_ns, shape
                     ):
-                        return original(*args, **kwargs)
-                return original(*args, **kwargs)
+                        return self._run_profiled_forward(original, work, args, kwargs)
+                return self._run_profiled_forward(original, work, args, kwargs)
 
         start = time.time_ns()
         with ExitStack() as stack:
@@ -714,8 +748,8 @@ class NativeWorkerMixin(ProfileWorkerMixin):
             ):
                 if self._stage_meter is not None and work:
                     with self._stage_meter.forward(tuple(work), batch.read_wait_ns):
-                        return original(*args, **kwargs)
-                return original(*args, **kwargs)
+                        return self._run_profiled_forward(original, work, args, kwargs)
+                return self._run_profiled_forward(original, work, args, kwargs)
 
         with (
             _observe_method(runner, "_update_states", restore),

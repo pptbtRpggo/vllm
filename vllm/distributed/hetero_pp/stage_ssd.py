@@ -40,12 +40,16 @@ class PageStore:
         direct=True,
         trace=None,
         rank=0,
+        write_bps=0,
+        max_bytes=0,
     ):
-        if page_bytes < 1 or read_bps < 0:
+        if page_bytes < 1 or min(read_bps, write_bps, max_bytes) < 0:
             raise ValueError("invalid KV page size or read rate")
         self.page_bytes = page_bytes
         self.stride = (page_bytes + 4095) // 4096 * 4096
         self.rate = read_bps
+        self.write_bps = write_bps
+        self.max_bytes = max_bytes
         self.rank = rank
         self.next_read = 0.0
         self.estimate_queue = False
@@ -83,21 +87,24 @@ class PageStore:
         while self.writes and (wait or self.writes[0].done()):
             self.writes.popleft().result()
 
-    def put(self, data):
+    def put(self, data, *, slot=None):
         if len(data) != self.page_bytes:
             raise ValueError("incomplete stage KV page")
         # Bound D2H snapshots even if the SSD cannot keep up.
         if len(self.writes) >= 2:
             self.writes.popleft().result()
-        if self.free:
+        if slot is None and self.free:
             slot = self.free.pop()
-        else:
+        if slot is None:
             slot = self.high_water
+            if self.max_bytes and (slot + 1) * self.stride > self.max_bytes:
+                raise OSError("stage KV flash quota exhausted")
             self.high_water += 1
         self.writes.append(self.queue.submit(self._write, slot, data))
         return slot
 
     def _write(self, slot, data):
+        start = time.monotonic_ns()
         with mmap.mmap(-1, self.stride) as buf:
             buf[: self.page_bytes] = data
             offset = slot * self.stride
@@ -108,6 +115,29 @@ class PageStore:
             )
             if n != self.stride:
                 raise OSError("short SSD KV write")
+        if self.write_bps:
+            self._finish_service("write", start, self.write_bps)
+
+    def _finish_service(self, direction, start, bps):
+        remaining = self.stride / bps - (time.monotonic_ns() - start) / 1e9
+        if remaining > 0:
+            time.sleep(remaining)
+        end = time.monotonic_ns()
+        if self.trace is not None:
+            self.trace.write(
+                json.dumps(
+                    dict(
+                        op="edge_io",
+                        rank=self.rank,
+                        direction=direction,
+                        bytes=self.stride,
+                        begin_ns=start,
+                        end_ns=end,
+                        elapsed_ns=end - start,
+                    )
+                )
+                + "\n"
+            )
 
     def get(self, slot, *, context=None):
         future = self.queue.submit(self._read, slot, context)
@@ -118,6 +148,7 @@ class PageStore:
 
     def _read(self, slot, context):
         began = time.monotonic()
+        start = time.monotonic_ns()
         with mmap.mmap(-1, self.stride) as buf:
             # One page-aligned burst at most. Count physical bytes incl. padding.
             burst = 1024**2
@@ -165,7 +196,10 @@ class PageStore:
                 self.read_service_s = 0.8 * self.read_service_s + 0.2 * (
                     time.monotonic() - began
                 )
-            return bytearray(buf[: self.page_bytes])
+            data = bytearray(buf[: self.page_bytes])
+        if self.max_bytes and self.rate:
+            self._finish_service("read", start, self.rate)
+        return data
 
 
 class StagePager:
@@ -296,7 +330,9 @@ class StagePager:
                         for t in self.tensors
                     ]
                 )
-                self.disk[victim] = self.store.put(packed.cpu().numpy().tobytes())
+                self.disk[victim] = self.store.put(
+                    packed.cpu().numpy().tobytes(), slot=self.disk.get(victim)
+                )
             self.resident[key] = slot
         rows = {
             req: [self.resident[key] for key in keys] for req, keys in pages.items()
