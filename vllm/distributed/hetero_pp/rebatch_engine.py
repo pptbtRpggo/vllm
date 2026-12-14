@@ -3,6 +3,7 @@
 """Engine-owned controller for request-addressable native PP."""
 
 import json
+import os
 import time
 from dataclasses import dataclass
 from itertools import count
@@ -61,6 +62,11 @@ class StageController:
         if prefetch not in (None, "upstream", "selected"):
             raise ValueError("unknown KV prefetch trigger")
         self.prefetch = prefetch
+        self.intact = os.environ.get("HETERO_PP_INTACT_BATCHES") == "1"
+        if self.intact and (
+            policy != "rl" or prefetch != "selected" or min(capacities) != capacities[0]
+        ):
+            raise ValueError("intact replay requires selected RL and stage 0 to fit all stages")
         self.reserved = [() for _ in capacities]
         self.decisions = [count() for _ in capacities]
         if policy in ("lookahead", "rl"):
@@ -142,10 +148,19 @@ class StageController:
                     if key in self.sources:
                         transfers[op.rank][key] = (max(now, op.expected), op.dispatch)
         announced = None
+        groups = None
         if preparing:
             announced = {
                 k: dispatched for k, (_, dispatched) in transfers[rank].items()
             }
+            if self.intact:
+                by_origin = {}
+                for key, (sequence, _, _) in self.ready[rank].items():
+                    by_origin.setdefault(sequence, []).append(key)
+                for op in self.ops:
+                    if op.method == "receive" and op.rank == rank:
+                        by_origin[op.sequence] = [k for k in op.keys if k in self.sources]
+                groups = tuple(tuple(g) for g in by_origin.values() if g)
         keys = self.planner.choose(
             rank,
             self.ready,
@@ -155,6 +170,7 @@ class StageController:
             now,
             prefetch=self.prefetch,
             announced=announced,
+            intact_groups=groups,
         )
         elapsed = time.perf_counter_ns() - start
         if not keys and self.ready[rank]:
@@ -228,16 +244,22 @@ class StageController:
         hot = {
             k: ready[k] for k in others if not any(p in model.disk for p in pages[k])
         }
+        if self.intact:
+            blocked = {v[0] for k, v in ready.items() if k not in hot}
+            hot = {k: v for k, v in hot.items() if v[0] not in blocked}
         if hot:
             keys = select_work(
                 hot,
                 set(),
-                self.max_items,
+                1 if self.intact else self.max_items,
                 self.max_tokens,
                 self.capacities[rank],
                 self.block_size,
                 now=now,
             )
+            if self.intact:
+                origin = hot[keys[0]][0]
+                keys = tuple(k for k, v in hot.items() if v[0] == origin)
             self._selected_prefetch(rank, keys, now)
             return keys
         return ()

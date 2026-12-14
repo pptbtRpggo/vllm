@@ -236,6 +236,7 @@ class RollingPlanner:
         *,
         prefetch=None,
         announced=None,
+        intact_groups=None,
     ):
         # Always include the oldest locally ready item, even under overload.
         since = {k: v[1] for k, v in queues[rank].items()}
@@ -248,6 +249,13 @@ class RollingPlanner:
         frontier = [local[0]] + sorted(
             (k for k in deadlines if k != local[0]), key=deadlines.get
         )[: self.horizon - 1]
+        if intact_groups is not None:
+            visible = set(frontier)
+            frontier.extend(
+                k for group in intact_groups if visible.intersection(group)
+                for k in group if k not in visible
+            )
+            admissible = {frozenset(group) for group in intact_groups}
         horizon = set(frontier)
         pages = self.pages(frontier)
         base = []
@@ -291,12 +299,15 @@ class RollingPlanner:
                 return ()
             else:
                 protected = ()
-        if len(candidates) == 1 and self.feasible(candidates, rank, pages):
+        if (len(candidates) == 1 and self.feasible(candidates, rank, pages)
+                and (intact_groups is None or frozenset(candidates) in admissible)):
             return tuple(candidates)
         best = None
         choice = ()
         for size in range(1, min(self.max_items, len(candidates)) + 1):
             for batch in combinations(candidates, size):
+                if intact_groups is not None and frozenset(batch) not in admissible:
+                    continue
                 if not any(k in since for k in batch):
                     continue
                 if must_serve and local[0] not in batch:
