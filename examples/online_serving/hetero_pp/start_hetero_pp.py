@@ -70,6 +70,12 @@ def argument_parser():
     parser.add_argument(
         "--kv-read-mib-s", help="每个 stage 的 SSD 读速率，0 表示不限速"
     )
+    parser.add_argument(
+        "--kv-write-mib-s", help="每个 stage 的 SSD 写速率，0 表示不限速"
+    )
+    parser.add_argument(
+        "--kv-spill-quota-gib", type=int, help="每个 stage 的 KV 文件容量上限 (GiB)"
+    )
     parser.add_argument("--middle", help="三机 Gloo PP3 的中间节点 IPv4")
     parser.add_argument(
         "--gloo-links",
@@ -302,7 +308,14 @@ def validate_options(args):
         raise ValueError("--middle 和 --middle-soc 仅用于三机 PP3")
     args.head_soc = args.head_soc or ("310p" if args.pp_size == 3 else "910b")
     if any(
-        (args.kv_ssd_dir, args.kv_resident_blocks, args.kv_read_mib_s, args.kv_capture)
+        (
+            args.kv_ssd_dir,
+            args.kv_resident_blocks,
+            args.kv_read_mib_s,
+            args.kv_capture,
+            args.kv_write_mib_s is not None,
+            args.kv_spill_quota_gib is not None,
+        )
     ):
         if (
             args.transport != "hccl"
@@ -313,13 +326,18 @@ def validate_options(args):
             raise ValueError(
                 "SSD paging needs native HCCL, sync scheduling and an absolute path"
             )
-        for values, minimum in [(args.kv_resident_blocks, 1), (args.kv_read_mib_s, 0)]:
+        if args.kv_spill_quota_gib is not None and args.kv_spill_quota_gib < 1:
+            raise ValueError("KV spill quota must be positive")
+        limits = [(args.kv_resident_blocks, 1), (args.kv_read_mib_s, 0)]
+        if args.kv_write_mib_s is not None:
+            limits.append((args.kv_write_mib_s, 0))
+        for values, minimum in limits:
             fields = values.split(",") if values else []
             if len(fields) != args.pp_size or any(
                 not f.isdecimal() or int(f) < minimum for f in fields
             ):
                 raise ValueError(
-                    "supply one resident block count and read rate per stage"
+                    "supply one block count and each configured SSD rate per stage"
                 )
     if args.stage_rebatch and (not args.kv_ssd_dir or args.profile):
         raise ValueError("--stage-rebatch requires native paged serving")
@@ -702,6 +720,10 @@ def make_native_launch(args, node_ip, python, environment, plan, role):
             HETERO_PP_SSD_BLOCKS=args.kv_resident_blocks,
             HETERO_PP_SSD_MIB_S=args.kv_read_mib_s,
         )
+        if args.kv_write_mib_s is not None:
+            updates["HETERO_PP_SSD_WRITE_MIB_S"] = args.kv_write_mib_s
+        if args.kv_spill_quota_gib is not None:
+            updates["HETERO_PP_SSD_QUOTA_BYTES"] = str(args.kv_spill_quota_gib * 2**30)
     interface = args.interface or environment.get("GLOO_SOCKET_IFNAME")
     if interface:
         updates.update(GLOO_SOCKET_IFNAME=interface, TP_SOCKET_IFNAME=interface)
@@ -790,6 +812,8 @@ def make_native_launch(args, node_ip, python, environment, plan, role):
         plan=plan,
         environment=updates,
         unset_environment=[
+            "HETERO_PP_SSD_WRITE_MIB_S",
+            "HETERO_PP_SSD_QUOTA_BYTES",
             "HETERO_PP_STAGE_REBATCH",
             "HETERO_PP_REBATCH_MAX_REQS",
             "HETERO_PP_REBATCH_HOLD_MS",

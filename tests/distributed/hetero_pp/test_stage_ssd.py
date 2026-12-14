@@ -1,13 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import mmap
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
 
 class TestStageSSD(unittest.TestCase):
+    def test_single_io_mapping_preserves_queued_read_results(self):
+        from vllm.distributed.hetero_pp.stage_ssd import PageStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(mmap, "mmap", wraps=mmap.mmap) as mappings:
+                with PageStore(Path(tmp), 65, 0, direct=False) as store:
+                    a = store.put(b"a" * 65)
+                    b = store.put(b"b" * 65)
+                    first = store.get(a)
+                    second = store.get(b)
+                    store.put(b"c" * 65, slot=a)
+                    last = store.get(a)
+                self.assertEqual(mappings.call_count, 1)
+            self.assertEqual(first.result(), b"a" * 65)
+            self.assertEqual(second.result(), b"b" * 65)
+            self.assertEqual(last.result(), b"c" * 65)
+
     def test_pressure_restores_only_this_stages_k_and_v(self):
         from vllm.distributed.hetero_pp.stage_ssd import PageStore, StagePager
 

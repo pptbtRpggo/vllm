@@ -25,3 +25,20 @@ Use the same checkpoint, request trace and resource arguments for every policy:
 ```
 
 Set a local KV spill directory and use the same native transport, eager execution and scheduling mode. The worker validates the local profile digest, page geometry, layer partition, and launcher rates at startup. For stage rebatching set the same six-request stage limit. Record the policy flags, the fork commit, trace and actor hashes, and generated token IDs. For each timed run retain the four rank-local edge_forward and edge_io streams. Report matched fixed-batch results separately from any upstream executable that cannot use this resource adapter.
+
+## Qwen PP4 high-speed SSD scenario
+
+For Qwen2.5-7B-Instruct FP16, seven layers per rank and 128 tokens per block,
+the expected rank-local KV page is 1.75 MiB. Use the same settings in every
+policy arm. The Qwen storage settings can be used independently of the
+CodeLlama-specific forward timing profile.
+
+```text
+--layers 7,7,7,7 --npu-core-fractions 1/3,3/4,1/5,2/5
+--kv-resident-blocks 269,1920,467,269 --num-gpu-blocks-override 4096
+--kv-read-mib-s 512,3072,256,1024 --kv-write-mib-s 384,4096,160,768
+--kv-spill-quota-gib 8 --block-size 128
+```
+
+Pass a local SSD directory with `--kv-ssd-dir`. The read and write rates
+are service ceilings in MiB/s. Check actual page rates on the deployment.

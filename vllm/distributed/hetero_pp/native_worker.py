@@ -253,7 +253,10 @@ class NativeWorkerMixin(ProfileWorkerMixin):
         root = Path(os.environ["HETERO_PP_SSD_DIR"])
         root.mkdir(parents=True, exist_ok=True)
         self._ssd_trace = StageTrace(root / f"kv-read-r{self.rank}-{os.getpid()}.jsonl")
-        write_bps = max_bytes = 0
+        write_rates = os.environ.get("HETERO_PP_SSD_WRITE_MIB_S")
+        quota = os.environ.get("HETERO_PP_SSD_QUOTA_BYTES")
+        write_bps = int(write_rates.split(",")[self.rank]) * 2**20 if write_rates else 0
+        max_bytes = int(quota) if quota else 0
         if profile:
             from .edge_resource import EdgeStage
 
@@ -263,6 +266,8 @@ class NativeWorkerMixin(ProfileWorkerMixin):
             if (
                 edge.resident_pages != cap
                 or edge.read_mib_s * 2**20 != rate
+                or (write_rates is not None and write_bps != edge.write_mib_s * 2**20)
+                or (quota is not None and max_bytes != edge.spill_bytes)
                 or self._native_plan.partition != "8,8,8,8"
             ):
                 raise ValueError("launcher and edge profile disagree")
@@ -295,12 +300,15 @@ class NativeWorkerMixin(ProfileWorkerMixin):
                 self.rank, self._ssd_trace, lambda: torch.npu.Event(enable_timing=True)
             )
         logger.info(
-            "PP SSD rank=%d logical=%d resident=%d bytes/page=%d read_Bps=%d",
+            "PP SSD rank=%d logical=%d resident=%d bytes/page=%d "
+            "read_Bps=%d write_Bps=%d quota_bytes=%d",
             self.rank,
             logical,
             cap,
             size,
             rate,
+            write_bps,
+            max_bytes,
         )
 
     def load_model(self):

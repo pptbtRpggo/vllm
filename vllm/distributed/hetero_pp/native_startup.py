@@ -77,6 +77,8 @@ def check_native_startup(worker, plan):
         use_v2_model_runner=cfg.use_v2_model_runner,
         ssd_blocks=os.environ.get("HETERO_PP_SSD_BLOCKS"),
         ssd_read_mib_s=os.environ.get("HETERO_PP_SSD_MIB_S"),
+        ssd_write_mib_s=os.environ.get("HETERO_PP_SSD_WRITE_MIB_S"),
+        ssd_quota_bytes=os.environ.get("HETERO_PP_SSD_QUOTA_BYTES"),
         seed=cfg.model_config.seed,
         stages={
             str(i): dict(

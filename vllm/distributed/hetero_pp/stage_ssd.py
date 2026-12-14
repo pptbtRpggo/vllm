@@ -62,6 +62,9 @@ class PageStore:
             flags = getattr(os, "O_DIRECT", 0)
             if direct and not flags:
                 raise ValueError("direct KV paging requires Linux O_DIRECT")
+            # Only the serial I/O thread uses this page-aligned staging buffer.
+            # A read copies its result before the next operation can overwrite it.
+            self._io_buffer = mmap.mmap(-1, self.stride)
             self.fd = os.open(tmp.name, os.O_RDWR | (flags if direct else 0))
         self.queue = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stage-kv-io")
         self.writes: deque[Future] = deque()
@@ -82,6 +85,7 @@ class PageStore:
             finally:
                 os.close(self.fd)
                 self.fd = -1
+                self._io_buffer.close()
 
     def check_writes(self, *, wait=False):
         while self.writes and (wait or self.writes[0].done()):
@@ -105,7 +109,7 @@ class PageStore:
 
     def _write(self, slot, data):
         start = time.monotonic_ns()
-        with mmap.mmap(-1, self.stride) as buf:
+        with memoryview(self._io_buffer) as buf:
             buf[: self.page_bytes] = data
             offset = slot * self.stride
             n = (
@@ -149,7 +153,7 @@ class PageStore:
     def _read(self, slot, context):
         began = time.monotonic()
         start = time.monotonic_ns()
-        with mmap.mmap(-1, self.stride) as buf:
+        with memoryview(self._io_buffer) as buf:
             # One page-aligned burst at most. Count physical bytes incl. padding.
             burst = 1024**2
             for offset in range(0, self.stride, burst):
@@ -166,7 +170,7 @@ class PageStore:
                     if delay < -period:
                         self.next_read = now + period
                 start_ns = time.time_ns()
-                with memoryview(buf)[offset : offset + size] as dst:
+                with buf[offset : offset + size] as dst:
                     address = slot * self.stride + offset
                     if hasattr(os, "preadv"):
                         got = os.preadv(self.fd, [dst], address)

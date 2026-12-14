@@ -1138,3 +1138,30 @@ def test_rebatch_launcher_supplies_rank_policy_only_for_native_paged_serving(mod
     assert env["HETERO_PP_REBATCH_MAX_REQS"] == "2"
     assert env["HETERO_PP_REBATCH_POLICY"] == "lookahead"
     assert float(env["HETERO_PP_REBATCH_HOLD_MS"]) == 25
+
+
+def test_ssd_write_rate_and_quota_without_compute_profile(model):
+    common = (
+        "--transport",
+        "hccl",
+        "--kv-ssd-dir",
+        "/tmp/stage-kv",
+        "--kv-resident-blocks",
+        "269,1920,467,269",
+        "--kv-read-mib-s",
+        "512,3072,256,1024",
+    )
+    result = invoke(
+        model,
+        *common,
+        "--kv-write-mib-s",
+        "384,4096,160,768",
+        "--kv-spill-quota-gib",
+        "8",
+    )
+    assert result.returncode == 0, result.stderr
+    env = json.loads(result.stdout)["environment"]
+    assert env["HETERO_PP_SSD_WRITE_MIB_S"] == "384,4096,160,768"
+    assert env["HETERO_PP_SSD_QUOTA_BYTES"] == str(8 * 2**30)
+    assert invoke(model, *common, "--kv-write-mib-s", "384,4096").returncode != 0
+    assert invoke(model, *common, "--kv-spill-quota-gib", "0").returncode != 0
