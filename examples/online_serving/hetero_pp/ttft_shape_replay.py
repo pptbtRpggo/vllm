@@ -37,6 +37,17 @@ FEATURES = (
 )
 
 
+def _missing_phase(phase: int) -> ValueError:
+    message = f"no measured {PHASES[phase]} batches for this workload"
+    if PHASES[phase] == "mixed":
+        message += (
+            "。回放需要同批处理 prefill 和 decode，采样未记录这种混合批。"
+            "请保留原采样，用 --replan-ttft 原目录 并发:请求数 "
+            "--mixed-trace 同版本同配置且含混合批的采样目录 重算。"
+        )
+    return ValueError(message)
+
+
 def features(shape):
     prompt = sum(p for _, _, p in shape)
     decode = sum(q - p for q, _, p in shape)
@@ -82,7 +93,7 @@ class ShapeCost:
     def __call__(self, parts, shape):
         phase = PHASES.index(_phase(shape))
         if np.isnan(self.fixed[phase, 0]):
-            raise ValueError(f"no measured {PHASES[phase]} batches for this workload")
+            raise _missing_phase(phase)
         x = features(shape)
         layer = np.maximum(0.01, self.weights @ x)
         link = self.links[phase]
@@ -249,9 +260,7 @@ def fast_scorer(cost, work, limits, host):
             ttft,
         )
         if 10 <= code < 13:
-            raise ValueError(
-                f"no measured {PHASES[code - 10]} batches for this workload"
-            )
+            raise _missing_phase(code - 10)
         if code or not np.isfinite(ttft).all():
             raise ValueError(f"invalid native replay result (code {code})")
         return ttft.tolist()

@@ -33,6 +33,28 @@ def test_compiled_replay_tracks_each_request_under_sequence_and_token_limits():
         fast(parts)
 
 
+def test_missing_mixed_phase_explains_how_to_reuse_the_capture():
+    from examples.online_serving.hetero_pp.ttft_shape_replay import (
+        ShapeCost,
+        fast_scorer,
+    )
+
+    fixed = np.ones((3, 2))
+    fixed[1] = np.nan
+    cost = ShapeCost(np.zeros((2, 13)), fixed, np.zeros((3, 1, 2)))
+    with pytest.raises(ValueError, match="no measured mixed.*--mixed-trace"):
+        cost((1, 1), ((1, 1, 0), (2, 0, 2)))
+    fast = fast_scorer(
+        cost,
+        [RequestSize(1, 3), RequestSize(2, 3)],
+        Limits(2, 4, 2, 2),
+        HostTiming(admit_gap_ms=1, dispatch_ms=3),
+    )
+    if fast is not None:
+        with pytest.raises(ValueError, match="no measured mixed.*--mixed-trace"):
+            fast((1, 1))
+
+
 def test_layers_with_equal_token_counts_can_cost_different_times():
     from examples.online_serving.hetero_pp.ttft_shape_replay import fit_shape_cost
 

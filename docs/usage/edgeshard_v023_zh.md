@@ -554,6 +554,15 @@ Linux 和 macOS 上，规划器自动用本机 `c++` 在临时目录构建 CPU �
 
 离线重算可以加 `--request-lengths lengths.json`，按实际发送顺序提供长度，如 `[{"prompt":45,"output":256},{"prompt":73,"output":256}]`。条数须与目标请求数一致，每条的输出长度须与采样一致。若原采样缺少回放需要的混合批，可在离线命令上加 `--mixed-trace /路径/补充采样目录`，提供相同模型、设备、传输和服务配置下含混合批的 TTFT 采样。
 
+如果第 3 步报 `no measured mixed batches`，保留第 1 步的采样目录。纯 decode 批再多也无法提供同一批内同时执行 prefill 和 decode 的实测耗时。多 token 校准只有一组多请求时也会分两次提交。第二次提交期间，多进程引擎会等已派发的计算结束，保留正在生成的请求，等新请求入队后再恢复调度。此操作仅用于校准。是否采到混合批，以日志出现 `mixed 实测` 为准。
+
+已有另一份含混合批的记录时，在 head 上按原来的并发、请求数和目标重算。下例使用并发 96、150 条请求和 P90。两个目录的采集源码哈希、模型、分层、设备配置、传输、计时方式、引擎配置及输出长度必须一致。没有兼容记录时，在所有节点更新到相同版本，按原命令重新采集。
+
+```bash
+bash examples/online_serving/hetero_pp/start_hetero_pp_docker.sh \
+  --replan-ttft "$TRACE" 96:150 --ttft-metric p90 --mixed-trace "$MIXED_TRACE"
+```
+
 输出长度沿用采样配置。扩大并发时，查看 `batches_outside_measured_token_range` 判断有多少批使用了采样范围外的估值。旧采样仍可使用原离线固定组批入口，`--profile` 仍走原 EdgeShard latency DP。
 
 ### 旧采样的固定组批模型

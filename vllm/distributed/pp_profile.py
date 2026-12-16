@@ -258,18 +258,22 @@ def _run_staggered_round(
     split = len(prompts)
     if params.max_tokens > 1 and not full_prefill:
         split = max(1, split // 2)
-    # A SyncMPClient's engine runs independently while this loop sends ADDs.
-    # Queue the first cohort before letting that engine schedule it. An in-process
-    # engine does not run until step() and already has the whole cohort by then.
     utility = getattr(getattr(engine, "engine_core", None), "call_utility", None)
-    if utility is not None and split > 1:
+
+    def submit(start, end, *, barrier):
+        # SyncMPClient schedules independently. Drain in-flight steps but keep
+        # their decoders live so the next schedule also sees the new prompts.
+        # An in-process engine cannot schedule until the next step() call.
+        if utility is None or not barrier:
+            admit(start, end)
+            return
         utility("pause_scheduler", "keep", False)
         try:
-            admit(0, split)
+            admit(start, end)
         finally:
             utility("resume_scheduler")
-    else:
-        admit(0, split)
+
+    submit(0, split, barrier=split > 1)
     while pending:
         if not engine.has_unfinished_requests():
             raise ValueError("calibration engine stopped before all requests finished")
@@ -296,7 +300,8 @@ def _run_staggered_round(
                     )
                 pending.remove(row.request_id)
         if returned_token and split < len(prompts):
-            admit(split, len(prompts))
+            # Only measured TTFT rounds need the additional refill barrier.
+            submit(split, len(prompts), barrier=observations is not None)
             split = len(prompts)
 
 
@@ -337,7 +342,10 @@ def run_traced_generate(llm: Any, workload: ProfileWorkload, *, pp_size=4):
         for offset, rounds in ((0, warmup_batches), (len(warmup_batches), measured)):
             multiple = [j for j, group in enumerate(rounds) if len(group) > 1]
             if workload.ttft_calibration:
-                wide_rounds.update(offset + j for j in multiple[::2])
+                # With e.g. [1, 63] the only multi-request round must stagger
+                # admission, otherwise no round can produce a mixed batch.
+                if len(multiple) > 1:
+                    wide_rounds.update(offset + j for j in multiple[::2])
             elif len(multiple) >= 2:
                 wide_rounds.add(offset + max(multiple, key=lambda j: len(rounds[j])))
     for i, prompts in enumerate([*warmup_batches, *measured]):

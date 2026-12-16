@@ -161,6 +161,103 @@ def test_calibration_submits_wide_prefill_before_multiprocess_core_can_step(
     assert not engine.paused
 
 
+@pytest.mark.parametrize("width", [32, 65, 96])
+def test_ttft_collects_mixed_batches_even_when_one_wide_group_fits(width):
+    profile = load_profile()
+    work = profile.build_profile_workload(
+        num_prompts=4,
+        num_iters=16,
+        num_iters_warmup=8,
+        input_len=64,
+        output_len=2,
+        calibration_width=width,
+        staggered=True,
+        ttft_calibration=True,
+    )
+    active: dict[str, int] = {}
+    batches = []
+    paused = recording = False
+
+    def utility(method, *args):
+        nonlocal paused, recording
+        if method == "pp_calibration_clock":
+            recording = args[0]
+            return {}
+        if method == "pause_scheduler":
+            assert not paused and args == ("keep", False)
+            paused = True
+        else:
+            assert method == "resume_scheduler" and paused
+            paused = False
+
+    def add(key, prompt, params):
+        if recording and any(active.values()):
+            assert paused, "prefill may run separately while decode is in flight"
+        active[key] = 0
+        return key
+
+    def step():
+        assert not paused
+        if recording:
+            batches.append(set(active.values()))
+        result = []
+        for key, previous in list(active.items()):
+            done = previous == 1
+            if done:
+                del active[key]
+            else:
+                active[key] = 1
+            out = NS(
+                token_ids=[7] * (previous + 1), finish_reason="length" if done else None
+            )
+            result.append(NS(request_id=key, finished=done, outputs=[out]))
+        return result
+
+    engine = NS(
+        engine_core=NS(call_utility=utility),
+        add_request=add,
+        step=step,
+        has_unfinished_requests=lambda: bool(active),
+    )
+    llm = NS(llm_engine=engine, collective_rpc=lambda *a, **kw: [True, True])
+    report = profile.run_traced_generate(llm, work, pp_size=2)
+    assert len(report["requests"]) == 64
+    assert sum(map(len, work.warmup_batches())) == 32
+    assert {0} in batches and {1} in batches and {0, 1} in batches
+
+
+def test_ttft_resumes_scheduler_if_refill_fails():
+    profile = load_profile()
+    paused = False
+
+    def control(method, *args):
+        nonlocal paused
+        paused = method == "pause_scheduler"
+
+    def add(key, prompt, params):
+        if key == "pp-cal-0-1":
+            assert paused
+            raise ValueError("refill failed")
+        return key
+
+    row = NS(request_id="pp-cal-0-0", finished=False, outputs=[NS(token_ids=[1])])
+    engine = NS(
+        engine_core=NS(call_utility=control),
+        add_request=add,
+        step=lambda: [row],
+        has_unfinished_requests=lambda: True,
+    )
+    with pytest.raises(ValueError, match="refill failed"):
+        profile._run_staggered_round(
+            engine,
+            [{"prompt_token_ids": [1]}] * 2,
+            NS(max_tokens=2),
+            0,
+            observations={},
+        )
+    assert not paused
+
+
 def test_staggered_profile_reserves_one_wide_prefill_per_phase(monkeypatch):
     profile = load_profile()
     workload = profile.build_profile_workload(
