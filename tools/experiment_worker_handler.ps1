@@ -25,9 +25,13 @@ switch ($Job.parameters.action) {
     }
     "inventory" {
         $Ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
-        $Probe = 'hostname; lscpu | awk -F: ''/^CPU\(s\):|^Model name:/ {print}''; free -h; if command -v npu-smi >/dev/null 2>&1; then npu-smi info; else ls -l /dev/davinci[0-9]*; exit 2; fi'
+        $Probe = 'hostname; lscpu | awk -F: ''/^CPU\(s\):|^Model name:/ {print}''; free -h; if command -v npu-smi >/dev/null 2>&1; then timeout 15s npu-smi info; else ls -l /dev/davinci[0-9]*; exit 2; fi'
         $Failed = $false
-        foreach ($Target in @("experiment-head", "experiment-peer")) {
+        $Targets = @("experiment-head", "experiment-peer")
+        if ($Job.parameters.include_55 -eq $true) {
+            $Targets += "experiment-55"
+        }
+        foreach ($Target in $Targets) {
             Write-Output "=== $Target ==="
             & $Ssh -n -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 $Target $Probe
             if ($LASTEXITCODE -ne 0) {
