@@ -15,7 +15,8 @@ function Find-ExperimentSshTarget($Ssh, $Alias, $Address) {
 
     $SshConfig = & $Ssh -G $Address 2>$null
     $DefaultUser = $SshConfig | Where-Object { $_ -like "user *" } | Select-Object -First 1
-    if ($DefaultUser -and $DefaultUser.Substring(5) -ne $env:USERNAME) {
+    # Windows OpenSSH may include the domain in its implicit default user.
+    if ($DefaultUser -and $DefaultUser.Substring(5).Split("\")[-1] -ne $env:USERNAME) {
         return $Address
     }
     $HistoryDir = Join-Path $env:APPDATA "Microsoft\Windows\PowerShell\PSReadLine"
