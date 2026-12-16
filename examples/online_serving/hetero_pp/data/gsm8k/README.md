@@ -18,3 +18,13 @@ Do not correct spelling, normalize text, or otherwise edit the upstream data.
 
 Paper: Cobbe et al., *Training Verifiers to Solve Math Word Problems* (2021),
 [arXiv:2110.14168](https://arxiv.org/abs/2110.14168).
+
+## Qwen2.5-7B-Instruct long questions
+
+`qwen25_long150.jsonl` contains the 150 longest prompts from this test split
+under the [Qwen2.5-7B-Instruct tokenizer and default chat template](https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/tree/a09a35458c702b33eeacc393d103063234e8bc28).
+Each prompt consists of the stripped `question` as one user message, rendered
+with `add_generation_prompt=True`. The selected prompts span 117–217 tokens,
+or 88–188 tokens for the question text alone. Ties go to the earlier source
+row. The file keeps the selected rows in their original order and preserves
+their original bytes. SHA256 `d12099585dcd6b36338597f4dc86e285d506f5e03358710b586a49dd37870326`.
