@@ -4,4 +4,5 @@
 
 # Preserve the pinned upstream data and license bytes on every platform.
 data/gsm8k/test.jsonl -text
+data/gsm8k/sharegpt_medium150.jsonl -text
 data/gsm8k/LICENSE -text
