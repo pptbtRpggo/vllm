@@ -42,5 +42,12 @@
       "action": "inventory",
       "include_55": true
     }
+  },
+  {
+    "id": "job-smoke-005",
+    "commit": "f723f815c018c7ccab90d101c0c06c95dca3c8fb",
+    "parameters": {
+      "action": "smoke"
+    }
   }
 ]
