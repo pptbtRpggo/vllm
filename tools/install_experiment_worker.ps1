@@ -91,6 +91,8 @@ New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
 
 $Worker = Join-Path $StateDir "run_experiment_queue.py"
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "run_experiment_queue.py") -Destination $Worker
+$TaskLauncher = Join-Path $StateDir "run_experiment_task.ps1"
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot "run_experiment_task.ps1") -Destination $TaskLauncher
 $Arguments = @("-3", $Worker, "--repo", $Repo, "--state-dir", $StateDir,
     "--handler", $Handler, "--queue-branch", $QueueBranch, "--code-ref", $CodeRef)
 if ($ReportDir) {
@@ -103,8 +105,11 @@ if ($ReportDir) {
 if ($ReportGitRepo) {
     $Arguments += @("--report-git-repo", (Resolve-Path -LiteralPath $ReportGitRepo).Path)
 }
-$ArgumentLine = ($Arguments | ForEach-Object { '"' + $_ + '"' }) -join " "
-$Action = New-ScheduledTaskAction -Execute $Python -Argument $ArgumentLine -WorkingDirectory $Repo
+$LaunchConfig = @{ python = $Python; arguments = $Arguments; repo = $Repo }
+$LaunchConfig | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $StateDir "task-launch.json") -Encoding UTF8
+$ArgumentLine = '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "' + $TaskLauncher + '"'
+$WindowsPowerShell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+$Action = New-ScheduledTaskAction -Execute $WindowsPowerShell -Argument $ArgumentLine -WorkingDirectory $Repo
 $Trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
 $Settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero)
 $Identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
