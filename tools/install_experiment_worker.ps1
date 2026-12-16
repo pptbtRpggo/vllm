@@ -5,12 +5,14 @@ param(
     [string]$StateDir = (Join-Path $env:LOCALAPPDATA "vllm-experiment-worker"),
     [string]$Handler,
     [string]$ReportDir,
+    [string]$ReportGitRepo,
     [string]$CodeRef = "refs/heads/ysy/hetero-pp-v023",
     [string]$QueueBranch = "ysy/experiment-queue",
     [string]$TaskName = "vLLM Experiment Worker"
 )
 
 $ErrorActionPreference = "Stop"
+if ($ReportDir -and $ReportGitRepo) { throw "Choose ReportDir or ReportGitRepo." }
 $Existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 if ($Existing -and $Existing.State -eq "Running") {
     throw "The existing worker is running. Update it after the current poll or job finishes."
@@ -37,6 +39,9 @@ if ($ReportDir) {
         throw "ReportDir must be an existing shared directory."
     }
     $Arguments += @("--report-dir", $ReportDir)
+}
+if ($ReportGitRepo) {
+    $Arguments += @("--report-git-repo", (Resolve-Path -LiteralPath $ReportGitRepo).Path)
 }
 $ArgumentLine = ($Arguments | ForEach-Object { '"' + $_ + '"' }) -join " "
 $Action = New-ScheduledTaskAction -Execute $Python -Argument $ArgumentLine -WorkingDirectory $Repo

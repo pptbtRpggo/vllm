@@ -106,8 +106,28 @@ def sync_reports(state, destination):
 
 def publish_reports(args):
     try:
-        sync_reports(args.state_dir, args.report_dir)
-    except OSError as error:
+        if args.report_git_repo is None:
+            sync_reports(args.state_dir, args.report_dir)
+            return
+        repo = args.report_git_repo
+        # The results checkout belongs to one worker and uses its own branch.
+        if git(
+            repo, "status", "--porcelain", "--", ".", ":(exclude)results", capture=True
+        ).strip():
+            raise OSError("Unexpected changes outside results in the report checkout")
+        results = repo / "results"
+        results.mkdir(exist_ok=True)
+        sync_reports(args.state_dir, results)
+        git(repo, "add", "--", "results")
+        staged = git(repo, "diff", "--cached", "--name-only", capture=True).splitlines()
+        if any(not name.startswith("results/") for name in staged):
+            raise OSError("Unexpected staged files in the report checkout")
+        if staged:
+            git(repo, "commit", "-m", "Update experiment results")
+        pending = git(repo, "rev-list", "--count", "@{upstream}..HEAD", capture=True)
+        if int(pending):
+            git(repo, "push")
+    except (OSError, subprocess.SubprocessError) as error:
         print(f"Report transfer will retry on the next poll: {error}", flush=True)
 
 
@@ -164,8 +184,14 @@ def main():
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--state-dir", type=Path, required=True)
     parser.add_argument("--handler", type=Path, required=True)
-    parser.add_argument(
+    report = parser.add_mutually_exclusive_group()
+    report.add_argument(
         "--report-dir", type=Path, help="existing shared result directory"
+    )
+    report.add_argument(
+        "--report-git-repo",
+        type=Path,
+        help="dedicated checkout of a private Git results branch with push access",
     )
     parser.add_argument("--remote", default="origin")
     parser.add_argument("--queue-branch", default="ysy/experiment-queue")
@@ -173,6 +199,13 @@ def main():
     args = parser.parse_args()
     args.repo = args.repo.resolve(strict=True)
     args.handler = args.handler.resolve(strict=True)
+    if args.report_git_repo is not None:
+        args.report_git_repo = args.report_git_repo.resolve(strict=True)
+        if (
+            args.report_git_repo == args.repo
+            or not (args.report_git_repo / ".git").exists()
+        ):
+            parser.error("--report-git-repo needs a separate Git checkout")
     if not args.handler.is_file():
         parser.error("--handler must point to a local script")
     state = args.state_dir.resolve()
