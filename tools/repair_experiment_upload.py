@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 MAIN = "refs/heads/main"
+RECEIPTS = "worker-receipts"
 
 
 def results_checkout():
@@ -19,7 +20,14 @@ def results_checkout():
     if config.is_file():
         args = json.loads(config.read_text("utf-8-sig"))["arguments"]
         if "--report-git-repo" in args:
-            return Path(args[args.index("--report-git-repo") + 1])
+            repo = Path(args[args.index("--report-git-repo") + 1])
+            if repo == config.parent / RECEIPTS:
+                # The original results checkout remains the manual upload source.
+                common = git(
+                    repo, "rev-parse", "--path-format=absolute", "--git-common-dir"
+                )
+                return Path(common).parent
+            return repo
     parent = Path(__file__).resolve().parents[2]
     for name in ("vllm-experiment-results", "r"):
         if (parent / name / ".git").is_dir():
@@ -88,9 +96,53 @@ def checked_origin(repo):
         raise ValueError("CHECK-RESULTS-ORIGIN")
 
 
-def remote_head(repo):
-    ref = git(repo, "ls-remote", "--exit-code", "origin", MAIN, network=True)
+def remote_head(repo, branch=MAIN):
+    ref = git(repo, "ls-remote", "--exit-code", "origin", branch, network=True)
     return ref.split("\t")[0]
+
+
+def separate_receipts(repo, state):
+    """Start a dedicated worker checkout from published data, never local main."""
+    checked_origin(repo)
+    job = "job-smoke-005"
+    status = state / job / "status.json"
+    if not status.is_file():
+        raise ValueError("NO-SMOKE-RECEIPT")
+    data = json.loads(status.read_text("utf-8"))
+    if data.get("id") != job or data.get("status") not in ("passed", "failed"):
+        raise ValueError("CHECK-SMOKE-RECEIPT")
+    # No local experiment files, paths, or command output in the connectivity test.
+    receipt = {"id": job, "status": data["status"]}
+    base = remote_head(repo)
+    dest = state / RECEIPTS
+    branch = f"refs/heads/{RECEIPTS}"
+    if not dest.exists():
+        git(repo, "worktree", "add", "-b", RECEIPTS, str(dest), base)
+    if (
+        git(dest, "symbolic-ref", "HEAD") != branch
+        or git(dest, "remote", "get-url", "origin")
+        != git(repo, "remote", "get-url", "origin")
+        or git(dest, "status", "--porcelain")
+    ):
+        raise ValueError("CHECK-RECEIPT-WORKTREE")
+    checked_origin(dest)
+    name = f"results/{job}.json"
+    if git(dest, "rev-parse", "HEAD") == base:
+        (dest / "results").mkdir(exist_ok=True)
+        (dest / name).write_text(json.dumps(receipt) + "\n", encoding="utf-8")
+        git(dest, "add", "--", name)
+        git(dest, "commit", "-qm", "Check worker receipt delivery", "--", name)
+    head = git(dest, "rev-parse", "HEAD")
+    if (
+        git(dest, "rev-list", "--parents", "-1", head) != f"{head} {base}"
+        or git(dest, "diff", "--no-renames", "--name-only", base, head) != name
+        or json.loads(git(dest, "show", f"{head}:{name}")) != receipt
+    ):
+        raise ValueError("CHECK-RECEIPT-WORKTREE")
+    git(dest, "push", "--quiet", "-u", "origin", f"{branch}:{branch}", network=True)
+    if remote_head(dest, branch) != head:
+        raise RuntimeError("CHECK-REMOTE-HEAD")
+    return "VERIFIED-RECEIPTS " + head[:12]
 
 
 def repair(repo):
@@ -144,7 +196,11 @@ def repair(repo):
 
 def main():
     try:
-        result = repair(results_checkout())
+        if sys.argv[1:] == ["--receipts"]:
+            state = Path(os.environ["LOCALAPPDATA"]) / "vllm-experiment-worker"
+            result = separate_receipts(results_checkout(), state)
+        else:
+            result = repair(results_checkout())
     except (RuntimeError, ValueError) as error:
         code = str(error)
         result = code if re.fullmatch("[A-Z0-9-]+", code) else "CHECK-CONFIG"
@@ -153,7 +209,11 @@ def main():
     except (OSError, KeyError, IndexError, TypeError):
         result = "CHECK-CONFIG"
     print("RESULT " + result)
-    return 0 if result.startswith(("VERIFIED ", "UP-TO-DATE ")) else 1
+    return (
+        0
+        if result.startswith(("VERIFIED ", "VERIFIED-RECEIPTS ", "UP-TO-DATE "))
+        else 1
+    )
 
 
 if __name__ == "__main__":

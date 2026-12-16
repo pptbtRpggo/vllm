@@ -77,3 +77,40 @@ def test_repair_preserves_commits_and_working_tree(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="CHECK-PENDING-PATHS"):
         upload.repair(repo)
     assert git(origin, "rev-parse", "HEAD") == head
+
+
+def test_receipt_uses_published_parent_only(tmp_path, monkeypatch):
+    git = upload.git
+    repo = tmp_path / "main"
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "init", "--bare", "-b", "main", str(origin))
+    git(tmp_path, "clone", str(origin), str(repo))
+    git(repo, "config", "user.name", "Test")
+    git(repo, "config", "user.email", "test@localhost")
+    git(repo, "commit", "--allow-empty", "-m", "initial")
+    git(repo, "push", "-u", "origin", "HEAD")
+    base = git(repo, "rev-parse", "HEAD")
+    monkeypatch.setattr(upload, "checked_origin", lambda repo: None)
+    (repo / "results").mkdir()
+    (repo / "results/experiment.zip").write_text("never upload")
+    git(repo, "add", "results")
+    git(repo, "commit", "-m", "local result")
+    pending = git(repo, "rev-parse", "HEAD")
+    state = tmp_path / "worker state"
+    job = state / "job-smoke-005"
+    job.mkdir(parents=True)
+    status = {"id": job.name, "status": "passed", "extra": "not for upload"}
+    (job / "status.json").write_text(json.dumps(status))
+    assert upload.separate_receipts(repo, state).startswith("VERIFIED-RECEIPTS")
+    ref = upload.RECEIPTS
+    assert git(repo, "rev-parse", "HEAD") == pending
+    assert git(origin, "rev-parse", "main") == base
+    assert git(origin, "rev-parse", f"{ref}^") == base
+    name = "results/job-smoke-005.json"
+    assert git(origin, "ls-tree", "-r", "--name-only", ref) == name
+    assert json.loads(git(origin, "show", f"{ref}:{name}")) == {
+        "id": job.name,
+        "status": "passed",
+    }
+    assert git(state / ref, "rev-parse", "--abbrev-ref", "@{u}") == f"origin/{ref}"
+    assert upload.separate_receipts(repo, state).startswith("VERIFIED-RECEIPTS")
