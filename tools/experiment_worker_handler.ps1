@@ -23,7 +23,22 @@ switch ($Job.parameters.action) {
         Write-Output "Experiment scripts available at $Commit"
         exit 0
     }
+    "inventory" {
+        $Ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
+        $Probe = 'hostname; lscpu | awk -F: ''/^CPU\(s\):|^Model name:/ {print}''; free -h; if command -v npu-smi >/dev/null 2>&1; then npu-smi info; else ls -l /dev/davinci[0-9]*; exit 2; fi'
+        $Failed = $false
+        foreach ($Target in @("experiment-head", "experiment-peer")) {
+            Write-Output "=== $Target ==="
+            & $Ssh -n -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 $Target $Probe
+            if ($LASTEXITCODE -ne 0) {
+                Write-Output "Inventory for $Target returned exit code $LASTEXITCODE"
+                $Failed = $true
+            }
+        }
+        if ($Failed) { exit 1 }
+        exit 0
+    }
     default {
-        throw "This worker is configured for smoke jobs. Supply the local experiment handler for NPU jobs."
+        throw "This worker accepts smoke and inventory jobs."
     }
 }
