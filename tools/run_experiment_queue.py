@@ -7,6 +7,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
@@ -60,7 +61,7 @@ def now():
 
 
 def sync_reports(state, destination):
-    """Copy status and optional TTFT aggregates to a preconfigured shared folder."""
+    """Copy final logs and status to a shared folder configured by the operator."""
     if destination is None:
         return
     if not destination.is_dir():
@@ -68,8 +69,6 @@ def sync_reports(state, destination):
         return
     for path in sorted(state.glob("job-*/status.json")):
         status = json.loads(path.read_text("utf-8"))
-        # Local diagnostics can contain paths and command arguments.
-        status.pop("error", None)
         metrics_file = path.with_name("ttft_ms.json")
         if status["status"] == "passed" and metrics_file.is_file():
             try:
@@ -85,9 +84,31 @@ def sync_reports(state, destination):
                 )
             ):
                 status["ttft_ms"] = metrics
+        log = path.with_name("run.log")
+        if status["status"] in {"passed", "failed"} and log.is_file():
+            target_log = destination / f"{path.parent.name}.log"
+            if (
+                not target_log.is_file()
+                or target_log.stat().st_size != log.stat().st_size
+            ):
+                temporary_log = target_log.with_suffix(".log.part")
+                shutil.copyfile(log, temporary_log)
+                temporary_log.replace(target_log)
+            status["log_file"] = target_log.name
         target = destination / f"{path.parent.name}.json"
-        if not target.is_file() or json.loads(target.read_text("utf-8")) != status:
+        try:
+            published = json.loads(target.read_text("utf-8"))
+        except (FileNotFoundError, ValueError):
+            published = None
+        if published != status:
             write_json(target, status)
+
+
+def publish_reports(args):
+    try:
+        sync_reports(args.state_dir, args.report_dir)
+    except OSError as error:
+        print(f"Report transfer will retry on the next poll: {error}", flush=True)
 
 
 def run_job(args, job, job_dir):
@@ -98,7 +119,9 @@ def run_job(args, job, job_dir):
     write_json(requested, job)
     status = {"id": job["id"], "commit": commit, "started_at": started}
     write_json(state, {**status, "status": "running"})
+    publish_reports(args)
     source = job_dir / "source"
+    log_path = job_dir / "run.log"
     try:
         # Only run revisions present in the locally configured code branch.
         git(args.repo, "fetch", "--no-tags", "--", args.remote, args.code_ref)
@@ -114,7 +137,7 @@ def run_job(args, job, job_dir):
             ]
         else:
             command = [str(args.handler)]
-        with (job_dir / "run.log").open("ab") as log:
+        with log_path.open("ab") as log:
             result = subprocess.run(
                 [*command, str(source), str(requested), str(job_dir)],
                 cwd=source,
@@ -129,6 +152,8 @@ def run_job(args, job, job_dir):
         )
     except (OSError, subprocess.SubprocessError) as error:
         status.update(status="failed", error=str(error))
+        with log_path.open("a", encoding="utf-8") as log:
+            print(error, file=log)
         print(f"{job['id']} failed: {error}", flush=True)
     write_json(state, {**status, "finished_at": now()})
     return status["status"] == "passed"
@@ -152,13 +177,14 @@ def main():
         parser.error("--handler must point to a local script")
     state = args.state_dir.resolve()
     state.mkdir(parents=True, exist_ok=True)
+    args.state_dir = state
     lock = state / ".worker-running"
     try:
         lock.mkdir()
     except FileExistsError:
         return 0
     try:
-        sync_reports(state, args.report_dir)
+        publish_reports(args)
         for job in read_jobs(args.repo, args.remote, args.queue_branch):
             job_dir = state / job["id"]
             try:
@@ -166,7 +192,7 @@ def main():
             except FileExistsError:
                 continue
             succeeded = run_job(args, job, job_dir)
-            sync_reports(state, args.report_dir)
+            publish_reports(args)
             return 0 if succeeded else 1
         return 0
     finally:

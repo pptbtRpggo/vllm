@@ -11,6 +11,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$Existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+if ($Existing -and $Existing.State -eq "Running") {
+    throw "The existing worker is running. Update it after the current poll or job finishes."
+}
 $Repo = (Resolve-Path -LiteralPath $Repo).Path
 $StateDir = [IO.Path]::GetFullPath($StateDir)
 if (!$Handler) {
@@ -28,7 +32,11 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot "run_experiment_queue.py") -Dest
 $Arguments = @("-3", $Worker, "--repo", $Repo, "--state-dir", $StateDir,
     "--handler", $Handler, "--queue-branch", $QueueBranch, "--code-ref", $CodeRef)
 if ($ReportDir) {
-    $Arguments += @("--report-dir", (Resolve-Path -LiteralPath $ReportDir).Path)
+    $ReportDir = (Resolve-Path -LiteralPath $ReportDir).Path
+    if (!(Test-Path -LiteralPath $ReportDir -PathType Container)) {
+        throw "ReportDir must be an existing shared directory."
+    }
+    $Arguments += @("--report-dir", $ReportDir)
 }
 $ArgumentLine = ($Arguments | ForEach-Object { '"' + $_ + '"' }) -join " "
 $Action = New-ScheduledTaskAction -Execute $Python -Argument $ArgumentLine -WorkingDirectory $Repo
@@ -36,6 +44,6 @@ $Trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -Repetiti
 $Settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero)
 $Identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $Principal = New-ScheduledTaskPrincipal -UserId $Identity -LogonType Interactive -RunLevel Limited
-Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Principal $Principal | Out-Null
+Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Principal $Principal -Force | Out-Null
 Start-ScheduledTask -TaskName $TaskName
 Write-Output "Started '$TaskName' as $Identity. Local results: $StateDir"
