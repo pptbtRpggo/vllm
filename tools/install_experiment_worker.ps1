@@ -6,6 +6,7 @@ param(
     [string]$Handler,
     [string]$ReportDir,
     [string]$ReportGitRepo,
+    [switch]$SavePat,
     [string]$CodeRef = "refs/heads/ysy/hetero-pp-v023",
     [string]$QueueBranch = "ysy/experiment-queue",
     [string]$TaskName = "vLLM Experiment Worker"
@@ -13,6 +14,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 if ($ReportDir -and $ReportGitRepo) { throw "Choose ReportDir or ReportGitRepo." }
+if ($SavePat -and !$ReportGitRepo) { throw "SavePat requires ReportGitRepo." }
 $Existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
 if ($Existing -and $Existing.State -eq "Running") {
     throw "The existing worker is running. Update it after the current poll or job finishes."
@@ -27,6 +29,64 @@ $Python = (Get-Command py.exe -ErrorAction Stop).Source
 & $Python -3 -c "import sys; assert sys.version_info >= (3, 9)"
 if ($LASTEXITCODE -ne 0) { throw "Python 3.9+ is required." }
 Get-Command git.exe -ErrorAction Stop | Out-Null
+if ($SavePat) {
+    $ReportGitRepo = (Resolve-Path -LiteralPath $ReportGitRepo).Path
+    $Origin = & git -C $ReportGitRepo remote get-url origin
+    if ($LASTEXITCODE -ne 0) { throw "Could not read the results repository origin." }
+    $Url = [uri]$Origin
+    if ($Url.Scheme -ne "https" -or $Url.Host -ne "github.com" -or $Url.UserInfo.Contains(":")) {
+        throw "Use a GitHub HTTPS origin with no token in the URL."
+    }
+    $Account = $Url.UserInfo
+    if (!$Account) { $Account = $Url.AbsolutePath.TrimStart("/").Split("/")[0] }
+    & git credential-manager --version
+    if ($LASTEXITCODE -ne 0) { throw "Git Credential Manager is required to save a PAT." }
+    $CredentialSettings = @{
+        "credential.helper" = "manager"
+        "credential.provider" = "generic"
+        "credential.useHttpPath" = "true"
+        "credential.credentialStore" = "wincredman"
+        "credential.interactive" = "false"
+        "credential.allowWindowsAuth" = "false"
+    }
+    foreach ($Pair in $CredentialSettings.GetEnumerator()) {
+        & git -C $ReportGitRepo config --local --replace-all $Pair.Key $Pair.Value
+        if ($LASTEXITCODE -ne 0) { throw "Could not set $($Pair.Key)." }
+    }
+    $Secret = Read-Host "GitHub PAT for $Account" -AsSecureString
+    if ($Secret.Length -eq 0) { throw "A PAT is required." }
+    $Path = $Url.AbsolutePath.TrimStart("/")
+    try {
+        $Password = [pscredential]::new($Account, $Secret).GetNetworkCredential().Password
+        @("protocol=https", "host=github.com", "path=$Path", "username=$Account",
+            "password=$Password", "") -join [char]10 |
+            & git -C $ReportGitRepo -c credential.helper= -c credential.helper=manager credential approve
+        if ($LASTEXITCODE -ne 0) { throw "Could not save the PAT." }
+    }
+    finally {
+        Remove-Variable Password -ErrorAction SilentlyContinue
+        $Secret.Dispose()
+    }
+    $PreviousPrompt = $env:GIT_TERMINAL_PROMPT
+    try {
+        $env:GIT_TERMINAL_PROMPT = "0"
+        & git -C $ReportGitRepo push --dry-run
+        if ($LASTEXITCODE -ne 0) { throw "Could not verify push access with the saved PAT." }
+    }
+    finally {
+        $env:GIT_TERMINAL_PROMPT = $PreviousPrompt
+    }
+    $null = & git -C $ReportGitRepo config --get user.name
+    if ($LASTEXITCODE -ne 0) {
+        & git -C $ReportGitRepo config --local user.name "vLLM Experiment Worker"
+        if ($LASTEXITCODE -ne 0) { throw "Could not set the report author name." }
+    }
+    $null = & git -C $ReportGitRepo config --get user.email
+    if ($LASTEXITCODE -ne 0) {
+        & git -C $ReportGitRepo config --local user.email "experiment-worker@localhost"
+        if ($LASTEXITCODE -ne 0) { throw "Could not set the report author email." }
+    }
+}
 New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
 
 $Worker = Join-Path $StateDir "run_experiment_queue.py"
