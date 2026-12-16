@@ -9,13 +9,24 @@ try {
     $Config = Get-Content -LiteralPath (Join-Path $PSScriptRoot "task-launch.json") -Raw -Encoding UTF8 | ConvertFrom-Json
     Set-Location -LiteralPath $Config.repo
     $Arguments = @($Config.arguments)
-    # Git emits normal fetch progress on stderr.
+    if ($Host.Name -eq "ConsoleHost") {
+        $Host.UI.RawUI.WindowTitle = "vLLM Experiment Worker"
+    }
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $env:PYTHONIOENCODING = "utf-8"
     $ErrorActionPreference = "Continue"
-    & $Config.python @Arguments 2>&1 | Out-File -LiteralPath $Log -Append -Encoding UTF8
+    # Relay lines immediately and keep launch errors for troubleshooting.
+    & $Config.python @Arguments 2>&1 | ForEach-Object {
+        if ($_ -is [System.Management.Automation.ErrorRecord]) {
+            $_.ToString() | Out-File -LiteralPath $Log -Append -Encoding UTF8
+        }
+        Write-Host ([string]$_)
+    }
     $ExitCode = $LASTEXITCODE
 }
 catch {
     $_ | Out-String | Out-File -LiteralPath $Log -Append -Encoding UTF8
+    Write-Host ([string]$_)
 }
 finally {
     "Worker exit: $ExitCode" | Out-File -LiteralPath $Log -Append -Encoding UTF8

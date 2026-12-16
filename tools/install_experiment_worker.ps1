@@ -16,8 +16,13 @@ $ErrorActionPreference = "Stop"
 if ($ReportDir -and $ReportGitRepo) { throw "Choose ReportDir or ReportGitRepo." }
 if ($SavePat -and !$ReportGitRepo) { throw "SavePat requires ReportGitRepo." }
 $Existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+# Allow the old one-minute task to finish a poll. Never interrupt a running job.
+for ($Wait = 0; $Wait -lt 10 -and $Existing.State -eq "Running"; $Wait++) {
+    Start-Sleep -Seconds 1
+    $Existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction Stop
+}
 if ($Existing -and $Existing.State -eq "Running") {
-    throw "The existing worker is running. Update it after the current poll or job finishes."
+    throw "Worker still running. Stop its window with Ctrl+C when idle, then retry."
 }
 $Repo = (Resolve-Path -LiteralPath $Repo).Path
 $StateDir = [IO.Path]::GetFullPath($StateDir)
@@ -93,7 +98,7 @@ $Worker = Join-Path $StateDir "run_experiment_queue.py"
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "run_experiment_queue.py") -Destination $Worker
 $TaskLauncher = Join-Path $StateDir "run_experiment_task.ps1"
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "run_experiment_task.ps1") -Destination $TaskLauncher
-$Arguments = @("-3", $Worker, "--repo", $Repo, "--state-dir", $StateDir,
+$Arguments = @("-3", "-u", $Worker, "--watch", "--repo", $Repo, "--state-dir", $StateDir,
     "--handler", $Handler, "--queue-branch", $QueueBranch, "--code-ref", $CodeRef)
 if ($ReportDir) {
     $ReportDir = (Resolve-Path -LiteralPath $ReportDir).Path
@@ -110,10 +115,10 @@ $LaunchConfig | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $StateDir "
 $ArgumentLine = '-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File "' + $TaskLauncher + '"'
 $WindowsPowerShell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
 $Action = New-ScheduledTaskAction -Execute $WindowsPowerShell -Argument $ArgumentLine -WorkingDirectory $Repo
-$Trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1)
-$Settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero)
 $Identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$Trigger = New-ScheduledTaskTrigger -AtLogOn -User $Identity
+$Settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero)
 $Principal = New-ScheduledTaskPrincipal -UserId $Identity -LogonType Interactive -RunLevel Limited
 Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Principal $Principal -Force | Out-Null
 Start-ScheduledTask -TaskName $TaskName
-Write-Output "Started '$TaskName' as $Identity. Local results: $StateDir"
+Write-Output "Started '$TaskName' as $Identity. One window per login. Local results: $StateDir"

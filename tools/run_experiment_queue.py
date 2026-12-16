@@ -1,16 +1,35 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Poll Git for one experiment and invoke a locally installed experiment script."""
+"""Run queued experiments once or continuously with a local handler."""
 
 import argparse
 import json
+import logging
 import math
 import os
 import re
 import shutil
 import subprocess
+import sys
+import time
 from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
+
+logger = logging.getLogger("experiment-worker")
+
+
+def lock_worker(handle):
+    """Hold one OS lock for the process lifetime, including idle time."""
+    if os.name == "nt":
+        import msvcrt
+
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def git(repo, *args, capture=False):
@@ -27,7 +46,7 @@ def git(repo, *args, capture=False):
 
 
 def read_jobs(repo, remote, branch):
-    git(repo, "fetch", "--no-tags", "--", remote, f"refs/heads/{branch}")
+    git(repo, "fetch", "--quiet", "--no-tags", "--", remote, f"refs/heads/{branch}")
     raw = git(repo, "show", "FETCH_HEAD:experiment_queue.json", capture=True)
     jobs = json.loads(raw)
     if not isinstance(jobs, list):
@@ -65,7 +84,7 @@ def sync_reports(state, destination):
     if destination is None:
         return
     if not destination.is_dir():
-        print(f"Shared reports unavailable; retained locally in {state}", flush=True)
+        logger.warning("Shared reports unavailable. Retained locally in %s", state)
         return
     for path in sorted(state.glob("job-*/status.json")):
         status = json.loads(path.read_text("utf-8"))
@@ -123,12 +142,37 @@ def publish_reports(args):
         if any(not name.startswith("results/") for name in staged):
             raise OSError("Unexpected staged files in the report checkout")
         if staged:
-            git(repo, "commit", "-m", "Update experiment results")
+            git(repo, "commit", "--quiet", "-m", "Update experiment results")
         pending = git(repo, "rev-list", "--count", "@{upstream}..HEAD", capture=True)
         if int(pending):
-            git(repo, "push")
+            git(repo, "push", "--quiet")
+            logger.info("Results pushed.")
     except (OSError, subprocess.SubprocessError) as error:
-        print(f"Report transfer will retry on the next poll: {error}", flush=True)
+        logger.warning("Report transfer will retry on the next poll: %s", error)
+
+
+def stream_handler(command, source, log_path):
+    """Preserve raw output for the report and display each line immediately."""
+    with (
+        log_path.open("ab") as log,
+        subprocess.Popen(
+            command,
+            cwd=source,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+        ) as child,
+    ):
+        try:
+            for line in child.stdout:
+                log.write(line)
+                log.flush()
+                print(line.decode("utf-8", errors="replace").rstrip("\r\n"), flush=True)
+            return child.wait()
+        except BaseException:
+            if child.poll() is None:
+                child.terminate()
+            raise
 
 
 def run_job(args, job, job_dir):
@@ -139,14 +183,17 @@ def run_job(args, job, job_dir):
     write_json(requested, job)
     status = {"id": job["id"], "commit": commit, "started_at": started}
     write_json(state, {**status, "status": "running"})
+    logger.info("Starting %s", job["id"])
     publish_reports(args)
     source = job_dir / "source"
     log_path = job_dir / "run.log"
     try:
         # Only run revisions present in the locally configured code branch.
-        git(args.repo, "fetch", "--no-tags", "--", args.remote, args.code_ref)
+        git(
+            args.repo, "fetch", "--quiet", "--no-tags", "--", args.remote, args.code_ref
+        )
         git(args.repo, "merge-base", "--is-ancestor", commit, "FETCH_HEAD")
-        git(args.repo, "worktree", "add", "--detach", str(source), commit)
+        git(args.repo, "worktree", "add", "--quiet", "--detach", str(source), commit)
         if args.handler.suffix.lower() == ".ps1":
             command = [
                 "powershell.exe",
@@ -159,26 +206,66 @@ def run_job(args, job, job_dir):
             ]
         else:
             command = [str(args.handler)]
-        with log_path.open("ab") as log:
-            result = subprocess.run(
-                [*command, str(source), str(requested), str(job_dir)],
-                cwd=source,
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                check=False,
-            )
-        status.update(
-            status="passed" if result.returncode == 0 else "failed",
-            exit_code=result.returncode,
+        code = stream_handler(
+            [*command, str(source), str(requested), str(job_dir)], source, log_path
         )
+        status.update(
+            status="passed" if code == 0 else "failed",
+            exit_code=code,
+        )
+    except KeyboardInterrupt:
+        write_json(
+            state,
+            {
+                **status,
+                "status": "failed",
+                "exit_code": 130,
+                "finished_at": now(),
+                "error": "Interrupted by operator",
+            },
+        )
+        raise
     except (OSError, subprocess.SubprocessError) as error:
         status.update(status="failed", error=str(error))
         with log_path.open("a", encoding="utf-8") as log:
             print(error, file=log)
-        print(f"{job['id']} failed: {error}", flush=True)
+        logger.error("%s failed: %s", job["id"], error)
     write_json(state, {**status, "finished_at": now()})
+    logger.info("%s %s. Log: %s", job["id"], status["status"], log_path)
     return status["status"] == "passed"
+
+
+def poll_once(args):
+    publish_reports(args)
+    for job in read_jobs(args.repo, args.remote, args.queue_branch):
+        job_dir = args.state_dir / job["id"]
+        try:
+            job_dir.mkdir()
+        except FileExistsError:
+            continue
+        succeeded = run_job(args, job, job_dir)
+        publish_reports(args)
+        return 0 if succeeded else 1
+    return None
+
+
+def watch(args):
+    logger.info("Worker started. Ctrl+C to stop. Logs: %s", args.state_dir)
+    idle = False
+    while True:
+        try:
+            if poll_once(args) is not None:
+                idle = False
+                continue  # Pick up the next job even after a failed run.
+            if not idle:
+                logger.info("Waiting for jobs. Checking every %d s.", args.poll_seconds)
+                idle = True
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            logger.warning(
+                "Poll failed. Retrying in %d s. %s", args.poll_seconds, error
+            )
+            idle = False
+        time.sleep(args.poll_seconds)
 
 
 def main():
@@ -186,6 +273,10 @@ def main():
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--state-dir", type=Path, required=True)
     parser.add_argument("--handler", type=Path, required=True)
+    parser.add_argument(
+        "--watch", action="store_true", help="keep polling until stopped"
+    )
+    parser.add_argument("--poll-seconds", type=int, default=60)
     report = parser.add_mutually_exclusive_group()
     report.add_argument(
         "--report-dir", type=Path, help="existing shared result directory"
@@ -199,6 +290,8 @@ def main():
     parser.add_argument("--queue-branch", default="ysy/experiment-queue")
     parser.add_argument("--code-ref", default="refs/heads/ysy/hetero-pp-v023")
     args = parser.parse_args()
+    if args.poll_seconds < 1:
+        parser.error("--poll-seconds must be positive")
     args.repo = args.repo.resolve(strict=True)
     args.handler = args.handler.resolve(strict=True)
     if args.report_git_repo is not None:
@@ -213,25 +306,33 @@ def main():
     state = args.state_dir.resolve()
     state.mkdir(parents=True, exist_ok=True)
     args.state_dir = state
-    lock = state / ".worker-running"
-    try:
-        lock.mkdir()
-    except FileExistsError:
-        return 0
-    try:
-        publish_reports(args)
-        for job in read_jobs(args.repo, args.remote, args.queue_branch):
-            job_dir = state / job["id"]
-            try:
-                job_dir.mkdir()
-            except FileExistsError:
-                continue
-            succeeded = run_job(args, job, job_dir)
-            publish_reports(args)
-            return 0 if succeeded else 1
-        return 0
-    finally:
-        lock.rmdir()
+    with (state / "worker.lock").open("a+b") as lock:
+        try:
+            lock_worker(lock)
+        except (BlockingIOError, PermissionError):
+            print("Worker already running. See the existing window.")
+            return 0
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s  %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+            handlers=[
+                logging.StreamHandler(sys.stdout),
+                RotatingFileHandler(
+                    state / "worker.log",
+                    maxBytes=2_000_000,
+                    backupCount=2,
+                    encoding="utf-8",
+                ),
+            ],
+        )
+        if not args.watch:
+            return poll_once(args) or 0
+        try:
+            watch(args)
+        except KeyboardInterrupt:
+            logger.info("Worker stopped.")
+            return 0
 
 
 if __name__ == "__main__":
