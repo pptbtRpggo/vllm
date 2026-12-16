@@ -12,5 +12,12 @@
     "parameters": {
       "action": "smoke"
     }
+  },
+  {
+    "id": "job-smoke-003",
+    "commit": "f723f815c018c7ccab90d101c0c06c95dca3c8fb",
+    "parameters": {
+      "action": "smoke"
+    }
   }
 ]
