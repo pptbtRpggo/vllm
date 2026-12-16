@@ -15,6 +15,35 @@ import pytest
 from tools import run_experiment_queue as worker
 
 
+def test_publish_non_ascii_filename_and_keep_directory_guard(tmp_path):
+    repo = tmp_path / "reports"
+    origin = tmp_path / "origin.git"
+    state = tmp_path / "state"
+    state.mkdir()
+    args = Namespace(report_git_repo=repo, state_dir=state)
+    worker.git(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
+    worker.git(tmp_path, "clone", "-q", str(origin), str(repo))
+    worker.git(repo, "config", "user.name", "Test Worker")
+    worker.git(repo, "config", "user.email", "test@localhost")
+    worker.git(repo, "config", "core.quotePath", "true")
+    worker.git(repo, "commit", "-qm", "Initial", "--allow-empty")
+    worker.git(repo, "push", "-qu", "origin", "HEAD")
+
+    name = "results/实验记录/两卡 96.csv"
+    (repo / name).parent.mkdir(parents=True)
+    (repo / name).write_text("ttft_ms\n456\n", encoding="utf-8")
+    worker.publish_reports(args)
+    assert worker.git(origin, "show", f"HEAD:{name}", capture=True) == "ttft_ms\n456\n"
+
+    # A file staged outside results must still block the whole upload.
+    before = worker.git(origin, "rev-parse", "HEAD", capture=True)
+    (repo / "other.txt").write_text("local only")
+    worker.git(repo, "add", "--", "other.txt")
+    (repo / name).write_text("changed")
+    worker.publish_reports(args)
+    assert worker.git(origin, "rev-parse", "HEAD", capture=True) == before
+
+
 def test_watch_recovers_and_drains_queue(monkeypatch):
     calls = []
     outcomes = iter([ValueError("invalid queue"), 1, 0, None, KeyboardInterrupt()])

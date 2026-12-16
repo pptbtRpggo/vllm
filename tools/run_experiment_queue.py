@@ -138,7 +138,12 @@ def publish_reports(args):
         results.mkdir(exist_ok=True)
         sync_reports(args.state_dir, results)
         git(repo, "add", "--", "results")
-        staged = git(repo, "diff", "--cached", "--name-only", capture=True).splitlines()
+        # Use literal paths. Git otherwise quotes non-ASCII names such as
+        # results/实验数据.csv, which breaks the directory check below.
+        paths = git(
+            repo, "diff", "--cached", "--name-only", "--no-renames", "-z", capture=True
+        )
+        staged = paths.rstrip("\0").split("\0") if paths else []
         if any(not name.startswith("results/") for name in staged):
             raise OSError("Unexpected staged files in the report checkout")
         if staged:
