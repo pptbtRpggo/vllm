@@ -81,12 +81,15 @@ def now():
 
 def sync_reports(state, destination):
     """Copy final logs and status to a shared folder configured by the operator."""
+    managed = set()
     if destination is None:
-        return
+        return managed
     if not destination.is_dir():
         logger.warning("Shared reports unavailable. Retained locally in %s", state)
-        return
+        return managed
     for path in sorted(state.glob("job-*/status.json")):
+        if not re.fullmatch(r"job-[a-z0-9-]{1,62}", path.parent.name):
+            continue
         status = json.loads(path.read_text("utf-8"))
         metrics_file = path.with_name("ttft_ms.json")
         if status["status"] == "passed" and metrics_file.is_file():
@@ -114,6 +117,7 @@ def sync_reports(state, destination):
                 shutil.copyfile(log, temporary_log)
                 temporary_log.replace(target_log)
             status["log_file"] = target_log.name
+            managed.add(target_log.name)
         target = destination / f"{path.parent.name}.json"
         try:
             published = json.loads(target.read_text("utf-8"))
@@ -121,6 +125,8 @@ def sync_reports(state, destination):
             published = None
         if published != status:
             write_json(target, status)
+        managed.add(target.name)
+    return managed
 
 
 def publish_reports(args):
@@ -129,6 +135,16 @@ def publish_reports(args):
             sync_reports(args.state_dir, args.report_dir)
             return
         repo = args.report_git_repo
+        receipts = repo.parent == args.state_dir and re.fullmatch(
+            r"worker-receipts(?:-[0-9]+)?", repo.name
+        )
+        if receipts and (
+            git(repo, "symbolic-ref", "--short", "HEAD", capture=True).strip()
+            != repo.name
+            or git(repo, "rev-parse", "--abbrev-ref", "@{u}", capture=True).strip()
+            != "origin/worker-receipts"
+        ):
+            raise OSError("Unexpected receipt branch or upstream")
         # The results checkout belongs to one worker and uses its own branch.
         if git(
             repo, "status", "--porcelain", "--", ".", ":(exclude)results", capture=True
@@ -136,21 +152,46 @@ def publish_reports(args):
             raise OSError("Unexpected changes outside results in the report checkout")
         results = repo / "results"
         results.mkdir(exist_ok=True)
-        sync_reports(args.state_dir, results)
-        git(repo, "add", "--", "results")
+        managed = {f"results/{p}" for p in sync_reports(args.state_dir, results)}
+        if receipts:
+            # Only generated receipts belong here. Bound the Windows command length.
+            names = sorted(managed)
+            for start in range(0, len(names), 100):
+                git(repo, "add", "--", *names[start : start + 100])
+        else:
+            git(repo, "add", "--", "results")
         # Use literal paths. Git otherwise quotes non-ASCII names such as
         # results/实验数据.csv, which breaks the directory check below.
         paths = git(
             repo, "diff", "--cached", "--name-only", "--no-renames", "-z", capture=True
         )
         staged = paths.rstrip("\0").split("\0") if paths else []
-        if any(not name.startswith("results/") for name in staged):
+        if (receipts and set(staged) - managed) or any(
+            not name.startswith("results/") for name in staged
+        ):
             raise OSError("Unexpected staged files in the report checkout")
         if staged:
             git(repo, "commit", "--quiet", "-m", "Update experiment results")
         pending = git(repo, "rev-list", "--count", "@{upstream}..HEAD", capture=True)
         if int(pending):
-            git(repo, "push", "--quiet")
+            if receipts:
+                changed = git(
+                    repo,
+                    "log",
+                    "--format=",
+                    "--no-renames",
+                    "--name-only",
+                    "-z",
+                    "@{upstream}..HEAD",
+                    capture=True,
+                )
+                if any(p and p not in managed for p in changed.split("\0")):
+                    raise OSError("Manual commits in receipt checkout. Run r.cmd.")
+                git(
+                    repo, "push", "--quiet", "origin", "HEAD:refs/heads/worker-receipts"
+                )
+            else:
+                git(repo, "push", "--quiet")
             logger.info("Results pushed.")
     except (OSError, subprocess.SubprocessError) as error:
         logger.warning("Report transfer will retry on the next poll: %s", error)

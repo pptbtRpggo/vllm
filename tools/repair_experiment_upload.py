@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 MAIN = "refs/heads/main"
@@ -21,7 +22,9 @@ def results_checkout():
         args = json.loads(config.read_text("utf-8-sig"))["arguments"]
         if "--report-git-repo" in args:
             repo = Path(args[args.index("--report-git-repo") + 1])
-            if repo == config.parent / RECEIPTS:
+            if repo.parent == config.parent and re.fullmatch(
+                r"worker-receipts(?:-[0-9]+)?", repo.name
+            ):
                 # The original results checkout remains the manual upload source.
                 common = git(
                     repo, "rev-parse", "--path-format=absolute", "--git-common-dir"
@@ -101,37 +104,73 @@ def remote_head(repo, branch=MAIN):
     return ref.split("\t")[0]
 
 
+def receipt_worktree(repo, state, base):
+    """Reuse a clean checkout or preserve it and start at the published commit."""
+    common = git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    branches = set(git(repo, "branch", "--format=%(refname:short)").splitlines())
+    for n in range(1, len(branches) + len(list(state.glob("worker-receipts*"))) + 2):
+        name = RECEIPTS if n == 1 else f"{RECEIPTS}-{n}"
+        dest = state / name
+        if dest.exists():
+            if (
+                not dest.is_symlink()
+                and (dest / ".git").is_file()
+                and git(dest, "rev-parse", "--path-format=absolute", "--git-common-dir")
+                == common
+                and git(dest, "rev-parse", "--abbrev-ref", "HEAD") == name
+                and git(dest, "rev-parse", "HEAD") == base
+                and not git(dest, "status", "--porcelain", "--untracked-files=all")
+            ):
+                return dest
+            continue
+        if name not in branches:
+            git(repo, "worktree", "add", "-b", name, str(dest), base)
+            return dest
+    raise ValueError("CHECK-RECEIPT-WORKTREE")
+
+
 def separate_receipts(repo, state):
-    """Start a dedicated worker checkout from published data, never local main."""
+    """Check actual delivery from a clean worktree without replaying old files."""
     checked_origin(repo)
-    job = "job-smoke-005"
-    status = state / job / "status.json"
-    if not status.is_file():
-        raise ValueError("NO-SMOKE-RECEIPT")
-    data = json.loads(status.read_text("utf-8"))
-    if data.get("id") != job or data.get("status") not in ("passed", "failed"):
-        raise ValueError("CHECK-SMOKE-RECEIPT")
-    # No local experiment files, paths, or command output in the connectivity test.
-    receipt = {"id": job, "status": data["status"]}
-    base = remote_head(repo)
-    dest = state / RECEIPTS
     branch = f"refs/heads/{RECEIPTS}"
-    if not dest.exists():
-        git(repo, "worktree", "add", "-b", RECEIPTS, str(dest), base)
-    if (
-        git(dest, "symbolic-ref", "HEAD") != branch
-        or git(dest, "remote", "get-url", "origin")
-        != git(repo, "remote", "get-url", "origin")
-        or git(dest, "status", "--porcelain")
-    ):
-        raise ValueError("CHECK-RECEIPT-WORKTREE")
+    refs = git(repo, "ls-remote", "--heads", "origin", MAIN, branch, network=True)
+    heads = {ref: sha for sha, ref in (line.split() for line in refs.splitlines())}
+    source = branch if branch in heads else MAIN
+    base = heads[source]
+    git(
+        repo,
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "origin",
+        source,
+        network=True,
+    )
+    dest = receipt_worktree(repo, state, base)
     checked_origin(dest)
-    name = f"results/{job}.json"
-    if git(dest, "rev-parse", "HEAD") == base:
-        (dest / "results").mkdir(exist_ok=True)
-        (dest / name).write_text(json.dumps(receipt) + "\n", encoding="utf-8")
-        git(dest, "add", "--", name)
-        git(dest, "commit", "-qm", "Check worker receipt delivery", "--", name)
+    if git(dest, "remote", "get-url", "origin") != git(
+        repo, "remote", "get-url", "origin"
+    ):
+        raise ValueError("CHECK-RESULTS-ORIGIN")
+
+    # A no-op push cannot test POST. Never overwrite a real job receipt.
+    name = "results/worker-check.json"
+    receipt = {"checked_at": datetime.now(timezone.utc).isoformat()}
+    if source == MAIN:
+        job = "job-smoke-005"
+        status = state / job / "status.json"
+        if status.is_file() and not (dest / f"results/{job}.json").exists():
+            data = json.loads(status.read_text("utf-8"))
+            if data.get("id") == job and data.get("status") in ("passed", "failed"):
+                name = f"results/{job}.json"
+                receipt = {"id": job, "status": data["status"]}
+    target = dest / name
+    if target.is_symlink() or target.parent.is_symlink():
+        raise ValueError("CHECK-RECEIPT-WORKTREE")
+    target.parent.mkdir(exist_ok=True)
+    target.write_text(json.dumps(receipt) + "\n", encoding="utf-8")
+    git(dest, "add", "--", name)
+    git(dest, "commit", "-qm", "Check worker receipt delivery", "--", name)
     head = git(dest, "rev-parse", "HEAD")
     if (
         git(dest, "rev-list", "--parents", "-1", head) != f"{head} {base}"
@@ -139,9 +178,24 @@ def separate_receipts(repo, state):
         or json.loads(git(dest, "show", f"{head}:{name}")) != receipt
     ):
         raise ValueError("CHECK-RECEIPT-WORKTREE")
-    git(dest, "push", "--quiet", "-u", "origin", f"{branch}:{branch}", network=True)
+    try:
+        git(dest, "push", "--quiet", "origin", f"{head}:{branch}", network=True)
+    except RuntimeError as error:
+        # A dropped response can follow a successful write.
+        try:
+            accepted = remote_head(dest, branch) == head
+        except RuntimeError:
+            accepted = False
+        if not accepted:
+            raise error
+        git(dest, "fetch", "--no-tags", "origin", branch, network=True)
     if remote_head(dest, branch) != head:
         raise RuntimeError("CHECK-REMOTE-HEAD")
+    git(dest, "branch", "--set-upstream-to", f"origin/{RECEIPTS}")
+    marker = state / "receipt-folder.txt"
+    temporary = marker.with_suffix(".tmp")
+    temporary.write_text(dest.name + "\n", encoding="ascii")
+    temporary.replace(marker)
     return "VERIFIED-RECEIPTS " + head[:12]
 
 
@@ -197,8 +251,19 @@ def repair(repo):
 def main():
     try:
         if sys.argv[1:] == ["--receipts"]:
+            if __package__:
+                from .run_experiment_queue import lock_worker
+            else:
+                from run_experiment_queue import lock_worker
+
             state = Path(os.environ["LOCALAPPDATA"]) / "vllm-experiment-worker"
-            result = separate_receipts(results_checkout(), state)
+            state.mkdir(parents=True, exist_ok=True)
+            with (state / "worker.lock").open("a+b") as lock:
+                try:
+                    lock_worker(lock)
+                except (BlockingIOError, PermissionError) as error:
+                    raise ValueError("STOP-IDLE-WORKER-FIRST") from error
+                result = separate_receipts(results_checkout(), state)
         else:
             result = repair(results_checkout())
     except (RuntimeError, ValueError) as error:
