@@ -152,6 +152,8 @@ def run_job(args, job, job_dir):
                 "powershell.exe",
                 "-NoProfile",
                 "-NonInteractive",
+                "-ExecutionPolicy",
+                "RemoteSigned",
                 "-File",
                 str(args.handler),
             ]
