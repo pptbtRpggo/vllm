@@ -50,15 +50,24 @@ switch ($Job.parameters.action) {
         Write-Output "Experiment scripts available at $Commit"
         exit 0
     }
-    "inventory" {
+    { $_ -in @("inventory", "recent_experiments") } {
         $Ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
-        $Probe = 'hostname; lscpu | awk -F: ''/^CPU\(s\):|^Model name:/ {print}''; free -h; if command -v npu-smi >/dev/null 2>&1; then timeout 15s npu-smi info; else ls -l /dev/davinci[0-9]*; exit 2; fi'
+        $Recent = $Job.parameters.action -eq "recent_experiments"
+        $Options = @("-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+            "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2")
+        if ($Recent) {
+            # The installed probe runs on the host. Never fetch or execute a queued script.
+            $Activity = Get-Content -LiteralPath (Join-Path $PSScriptRoot "recent_experiments.sh") -Encoding ASCII
+        }
+        else {
+            $Probe = 'hostname; lscpu | awk -F: ''/^CPU\(s\):|^Model name:/ {print}''; free -h; if command -v npu-smi >/dev/null 2>&1; then timeout 15s npu-smi info; else ls -l /dev/davinci[0-9]*; exit 2; fi'
+        }
         $Failed = $false
-        $Targets = @(
-            @{ alias = "experiment-head"; address = "141.147.135.53" },
-            @{ alias = "experiment-peer"; address = "141.147.135.63" }
-        )
-        if ($Job.parameters.include_55 -eq $true) {
+        $Targets = @(@{ alias = "experiment-head"; address = "141.147.135.53" })
+        if (!$Recent) {
+            $Targets += @{ alias = "experiment-peer"; address = "141.147.135.63" }
+        }
+        if ($Recent -or $Job.parameters.include_55 -eq $true) {
             $Targets += @{ alias = "experiment-55"; address = "141.147.135.55" }
         }
         foreach ($Target in $Targets) {
@@ -69,9 +78,14 @@ switch ($Job.parameters.action) {
                 $Failed = $true
                 continue
             }
-            & $Ssh -n -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 $Login $Probe
+            if ($Recent) {
+                $Activity | & $Ssh @Options $Login "tr -d '\015' | timeout 15s sh -s"
+            }
+            else {
+                & $Ssh -n @Options $Login $Probe
+            }
             if ($LASTEXITCODE -ne 0) {
-                Write-Output "SSH inventory exited with code $LASTEXITCODE"
+                Write-Output "SSH check exited with code $LASTEXITCODE"
                 $Failed = $true
             }
         }
@@ -79,6 +93,6 @@ switch ($Job.parameters.action) {
         exit 0
     }
     default {
-        throw "This worker accepts smoke and inventory jobs."
+        throw "Unsupported experiment worker action."
     }
 }
