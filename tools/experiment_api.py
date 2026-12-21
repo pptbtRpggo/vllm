@@ -318,7 +318,7 @@ def send_job(api, folder):
     return job, rev
 
 
-def send_manual(api, path, marker, signature):
+def send_manual(api, path, marker, signature, backfill=False):
     if not regular(path) or fingerprint(path) != signature:
         raise ApiError("File changed before upload")
     digest = hashlib.sha256()
@@ -330,7 +330,12 @@ def send_manual(api, path, marker, signature):
     content = digest.hexdigest()
     name = f"data/{content}/{path.name}"
     rev, manifest = publish(
-        api, {name: path}, f"manifests/{marker.stem}-{content}.json", {name: content}
+        api,
+        {name: path},
+        f"manifests/{marker.stem}-{content}.json",
+        {name: content},
+        resumable=signature[0] > PART_SIZE
+        and (backfill or path.name.lower().endswith(".tar.gz")),
     )
     if manifest["files"][name]["sha256"] != content or fingerprint(path) != signature:
         raise ApiError("Local file changed. Will recheck.")
@@ -529,7 +534,9 @@ class Monitor:
                 self.upload_marker = (item[1], item[2])
                 self.sending = "outbox"
                 LOG.info("Uploading %s (%d bytes).", item[0].name, item[2][0])
-                self.upload = self.pool.submit(send_manual, self.api, *item)
+                self.upload = self.pool.submit(
+                    send_manual, self.api, *item, self.upload_only
+                )
                 break
         self.dirty |= self.upload is not None
 

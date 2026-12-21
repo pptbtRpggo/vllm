@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Exercise live backfill alongside a running experiment."""
 
+import binascii
 import json
+from urllib.parse import unquote
 
 import pytest
 
@@ -145,8 +147,24 @@ def test_verify_legacy_manifest_without_reposting(state, monkeypatch, size):
     assert json.loads(item[1].read_bytes())["commit"] == "rev-1"
 
 
+class ContentsRepo(Repo):
+    def data(self, path, method="GET", body=None):
+        if method != "PUT":
+            return super().data(path, method, body)
+        assert path.startswith("contents/")
+        assert body["branch"] == g.RESULTS and "sha" not in body
+        key = unquote(path[len("contents/") :])
+        assert key not in self.tree_map
+        payload = binascii.a2b_base64(body["content"])
+        sha = g.blob_id(payload)
+        self.blobs[sha] = payload
+        self.tree_map[key] = sha
+        self.writes += 1
+        return {"content": {"sha": sha}}
+
+
 def test_new_parts_restore_and_private_receipts(state, monkeypatch):
-    api = Repo()
+    api = ContentsRepo()
     data = b"z" * (g.PART_SIZE + 1)
     (state / "outbox" / "logs.tar.gz").write_bytes(data)
     seen: dict = {}
@@ -162,7 +180,7 @@ def test_new_parts_restore_and_private_receipts(state, monkeypatch):
 def test_exact_profile_size_round_trip(state, monkeypatch, tmp_path):
     from tools.restore_experiment_files import restore
 
-    api = Repo()
+    api = ContentsRepo()
     path = state / "outbox" / "local-profile-53.tar.gz"
     data = (bytes(range(251)) * 1000)[:250833]
     path.write_bytes(data)
@@ -170,7 +188,7 @@ def test_exact_profile_size_round_trip(state, monkeypatch, tmp_path):
     requests: list[int] = []
 
     def limited(endpoint, method="GET", body=None):
-        if method == "POST":
+        if method in ("POST", "PUT"):
             length = len(g.encode(body))
             requests.append(length)
             # Artificial request limit, not an assertion about the proxy.
@@ -184,13 +202,14 @@ def test_exact_profile_size_round_trip(state, monkeypatch, tmp_path):
     (item,) = w.manual_files(state, seen)
     with monkeypatch.context() as old:
         old.setattr(g, "PART_SIZE", 256 * 1024)
+        old.setattr(w, "PART_SIZE", 256 * 1024)
         with pytest.raises(g.ApiError, match="HTTP-403"):
             w.send_manual(api, *item)
     assert not item[1].exists() and not api.writes
     requests.clear()
     w.send_manual(api, *item)
     assert max(requests) <= 45000
-    assert api.writes == 1 and item[1].is_file()
+    assert api.writes == 9 and item[1].is_file()
     assert sum(".parts/" in name for name in api.tree_map) == 8
     checkout = tmp_path / "checkout"
     for key, sha in api.tree_map.items():
@@ -224,3 +243,52 @@ def test_rejected_request_diagnostics_hide_secrets(monkeypatch, caplog):
     assert exc.value.shared and exc.value.retry == 90
     assert "POST blobs, body=" in caplog.text and "HTTP-403" in caplog.text
     assert "private" not in caplog.text and "cHJpdmF0" not in caplog.text
+
+
+@pytest.mark.parametrize("stop_at", [3, 9])
+def test_resume_after_lost_put_reply_no_overwrite(state, monkeypatch, stop_at):
+    api = ContentsRepo()
+    path = state / "outbox" / "采集 53.tar.gz"
+    path.write_bytes(b"x" * 250833)
+    seen: dict = {}
+    list(w.manual_files(state, seen))
+    (item,) = w.manual_files(state, seen)
+    old = api.data
+
+    def drop(endpoint, method="GET", body=None):
+        if method == "POST":
+            pytest.fail("unexpected POST")
+        reply = old(endpoint, method, body)
+        if method == "PUT" and api.writes == stop_at:
+            raise g.ApiError("lost")
+        return reply
+
+    monkeypatch.setattr(api, "data", drop)
+    with pytest.raises(g.ApiError, match="lost"):
+        w.send_manual(api, *item, backfill=True)
+    assert not item[1].exists()
+    assert api.writes == stop_at
+    if stop_at == 3:
+        assert not any(k.startswith("manifests/") for k in api.tree_map)
+    w.send_manual(api, *item, backfill=True)
+    assert api.writes == 9 and item[1].exists()
+    assert list(api.tree_map)[-1].startswith("manifests/")
+
+
+def test_403_in_contents_no_marker_or_method_switch(state, monkeypatch):
+    api = ContentsRepo()
+    path = state / "outbox" / "logs.tar.gz"
+    path.write_bytes(b"x" * 250833)
+    seen: dict = {}
+    list(w.manual_files(state, seen))
+    (item,) = w.manual_files(state, seen)
+    count: list[str] = []
+
+    def denied(endpoint, method, body):
+        count.append(method)
+        raise g.ApiError("PUT GITHUB-403", 403, 90, shared=True)
+
+    monkeypatch.setattr(api, "data", denied)
+    with pytest.raises(g.ApiError, match="PUT GITHUB-403"):
+        w.send_manual(api, *item, backfill=True)
+    assert count == ["PUT"] and not item[1].exists()

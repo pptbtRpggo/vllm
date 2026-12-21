@@ -121,13 +121,16 @@ class GitHub:
                     elif exc.headers.get("X-GitHub-Request-Id"):
                         reason = f"GITHUB-{exc.code}"
                     delay = max(60, delay)
-                if method == "POST":
+                if method in ("POST", "PUT"):
                     # Never record the URL, headers, response body or file bytes.
-                    resource = path.rsplit("/", 1)[-1]
-                    if resource not in {"blobs", "trees", "commits"}:
+                    resource = (
+                        "contents" if method == "PUT" else path.rsplit("/", 1)[-1]
+                    )
+                    if resource not in {"blobs", "trees", "commits", "contents"}:
                         resource = "other"
                     LOG.warning(
-                        "POST %s, body=%d bytes, %s, retry_after=%d s",
+                        "%s %s, body=%d bytes, %s, retry_after=%d s",
+                        method,
                         resource,
                         len(req.data or b""),
                         reason,
@@ -194,6 +197,20 @@ class GitHub:
             body["sha"] = prior["sha"]
         self.data("contents/worker.json", "PUT", body)
 
+    def put_new(self, path, raw):
+        """Create only. An existing path must be verified, never overwritten."""
+        if not path.startswith(("data/", "manifests/")):
+            raise ApiError("Expected an outbox result")
+        payload = {
+            "branch": RESULTS,
+            "message": "Store experiment upload part or manifest",
+            "content": base64.b64encode(raw).decode("ascii"),
+        }
+        # Omitting sha makes concurrent writes conflict instead of overwriting.
+        obj = self.data("contents/" + parse.quote(path), "PUT", payload)
+        if obj["content"]["sha"] != blob_id(raw):
+            raise ApiError("Contents upload blob ID mismatch")
+
     def blob(self, raw):
         payload = {"encoding": "base64", "content": base64.b64encode(raw).decode()}
         sha = self.data("git/blobs", "POST", payload)["sha"]
@@ -247,8 +264,17 @@ def fingerprint(path):
     return info.st_size, info.st_mtime_ns, info.st_ino
 
 
-def publish(api, files, manifest_path, expected=None):
-    """Atomically add immutable results. On a lost reply, verify before retrying."""
+def publish(api, files, manifest_path, expected=None, *, resumable=False):
+    """Publish atomic job reports or resumable archives, then verify every byte."""
+    if resumable and (
+        len(files) != 1
+        or not manifest_path.startswith("manifests/")
+        or not expected
+        or not all(
+            name.startswith("data/" + expected.get(name, "") + "/") for name in files
+        )
+    ):
+        raise ApiError("Resumable publication requires one content-addressed file")
     api.check_private()
     base = api.head()
     root, remote = api.tree(base)
@@ -284,12 +310,15 @@ def publish(api, files, manifest_path, expected=None):
             if key not in remote:
                 if manifest_path in remote:
                     raise ApiError("Missing previously published part")
-                if total > 1 and (index % 16 == 0 or index == total - 1):
+                if total > 1 and (total <= 16 or index % 16 == 0 or index == total - 1):
                     LOG.info(
                         "Uploading part %d/%d (%d bytes).", index + 1, total, len(data)
                     )
                 try:
-                    api.blob(data)
+                    if resumable:
+                        api.put_new(key, data)
+                    else:
+                        api.blob(data)
                 except ApiError:
                     LOG.warning(
                         "Part %d/%d failed (%d bytes).", index + 1, total, len(data)
@@ -311,6 +340,10 @@ def publish(api, files, manifest_path, expected=None):
     if manifest_path in remote:
         if remote[manifest_path] != entries[manifest_path]:
             raise ApiError("Existing manifest differs. Kept both copies unchanged.")
+    elif resumable:
+        # Each completed part is durable. Publish the manifest last so a
+        # partial archive is never announced as a completed file.
+        api.put_new(manifest_path, raw)
     else:
         api.blob(raw)
         api.commit(base, root, entries)
