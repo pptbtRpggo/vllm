@@ -66,3 +66,42 @@ def test_switch(tmp_path, monkeypatch, failure):
         u.switch(tmp_path, original, updated)
         assert actions == ["stop", "start"]
         assert launch.read_bytes() == updated
+
+
+def test_retirement_never_stops_client_with_wrong_mount(tmp_path):
+    import os
+    import subprocess
+
+    group = tmp_path / RUN / "client/local-equal-8-eval"
+    group.mkdir(parents=True)
+    (group / "run.log").write_bytes(b"finished")
+    script = Path(u.__file__).with_name("retire_eval.sh")
+    for tool, source in {
+        "sha256sum": "cat >/dev/null",
+        "timeout": 'shift; exec "$@"',
+        "docker": """
+case "$1 $3" in
+ *".Id"*) echo "$CID";;
+ *"Mounts"*) echo "$DEST";;
+ stop*) test "$4" = "$CID" && echo "stopped";;
+ *) exit 91;;
+esac""",
+    }.items():
+        path = tmp_path / tool
+        path.write_text("#!/bin/sh\n" + source + "\n")
+        path.chmod(0o755)
+    for mount, expected in (("wrong", 5), (str(group.resolve().parent), 0)):
+        result = subprocess.run(
+            ["bash", str(script), RUN],
+            cwd=tmp_path,
+            env=dict(
+                os.environ,
+                PATH=f"{tmp_path}:{os.environ['PATH']}",
+                CID="a" * 64,
+                DEST=mount,
+            ),
+            capture_output=True,
+            timeout=5,
+        )
+        assert result.returncode == expected
+        assert (b"stopped" in result.stdout) == (expected == 0)
