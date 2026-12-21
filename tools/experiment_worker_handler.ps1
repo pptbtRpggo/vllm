@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Installed api-7 workers supply three positional paths. Other modes are named.
+[CmdletBinding(DefaultParameterSetName = "Job", PositionalBinding = $false)]
 param(
-    [Parameter(Mandatory = $true, ParameterSetName = "Job")][string]$Source,
-    [Parameter(Mandatory = $true, ParameterSetName = "Job")][string]$Request,
-    [Parameter(Mandatory = $true, ParameterSetName = "Job")][string]$ResultDir,
+    [Parameter(Mandatory = $true, ParameterSetName = "Job", Position = 0)][string]$Source,
+    [Parameter(Mandatory = $true, ParameterSetName = "Job", Position = 1)][string]$Request,
+    [Parameter(Mandatory = $true, ParameterSetName = "Job", Position = 2)][string]$ResultDir,
     [Parameter(ParameterSetName = "Job")][switch]$ModelPaths,
     [Parameter(Mandatory = $true, ParameterSetName = "Progress")][string]$ProgressRun,
     [Parameter(Mandatory = $true, ParameterSetName = "Retire")][string]$RetireClient,

@@ -4,6 +4,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
@@ -26,6 +27,33 @@ def query(host):
     return dict(
         JOB, id=f"job-query-{host}", parameters={"action": "live_status", "host": host}
     )
+
+
+def test_installed_query_argument_binding(tmp_path):
+    """Exercise the real -File positional binding, stopping before SSH."""
+    shell = shutil.which("powershell.exe") or shutil.which("pwsh") or ""
+    if not shell:
+        pytest.skip("PowerShell is not installed")
+    handler = Path(w.__file__).with_name("experiment_worker_handler.ps1")
+    request = tmp_path / "request.json"
+    request.write_text(json.dumps(query("invalid")), encoding="ascii")
+    (tmp_path / "live.json").write_text('{"run":"vlm-abcdef012345"}', encoding="ascii")
+    result = subprocess.run(
+        [
+            shell,
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(handler),
+            str(tmp_path),
+            str(request),
+            str(tmp_path),
+        ],
+        capture_output=True,
+        timeout=15,
+    )
+    assert result.returncode != 0
+    assert b"Unknown status host" in result.stderr, result.stderr
 
 
 def poll(m):

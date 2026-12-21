@@ -59,6 +59,16 @@ git pull --ff-only
 
 同一个常驻窗口同时允许 1 个实验、2 个只读查询和 1 个文件上传。队列轮询和心跳各自独立。已保存任务或已有远端回执的 ID 不会重跑。异常退出时，未完成任务记作 `interrupted` 并回传。需要再执行时使用新 ID。任务结果为 `passed`、`failed`、`interrupted` 或 `needs-review`。窗口显示 `Verified` 才表示文件已从远端读回并通过核验。断网保留本地数据，恢复后自动重试上传。
 
+## 运行中修复 api-7 的查询参数
+
+如果查询在 SSH 之前报 `AmbiguousParameterSet`，保留常驻窗口，用同一账号在跳板机新开终端，进入 `vllm-experiment-worker` 的 `ysy/experiment-queue` 分支，执行一次
+
+```powershell
+cmd /c "git pull --ff-only && tools\fixq.cmd"
+```
+
+常驻程序只轮询任务，单独执行 `git pull` 不会更新已安装的副本。这个命令核对安装目录和新旧脚本的 SHA256，用无效主机名在本机验证参数解析，随后备份并替换查询入口。出现 `QUERY FIX OK` 表示下次查询会加载修复版。它不会重启实验，也不会重跑已失败的查询。实机验证须使用新的查询 ID。
+
 ## 压测过程中查看进度
 
 等旧实验结束、窗口空闲后再更新。确认 `worker.json` 显示 `api-7` 后才下发新查询。旧版本无法识别 `live_status`。
