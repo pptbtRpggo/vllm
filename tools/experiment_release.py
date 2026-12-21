@@ -113,7 +113,7 @@ def install(state):
         app.worker.write_json(dest / "active.json", record)
         folder = state / ("api-managed-" + dest.name)
         dest.rename(folder)
-        print(folder.name)
+        return folder
 
 
 def location(home, record):
@@ -322,6 +322,11 @@ def supervise(api, home, state):
                 current = target
             manager.report(session, current, "running")
             (session / "go").touch()
+            if (home / "previous-launch.json").is_file():
+                try:
+                    app.save_verification(home / "started.json", current)
+                except OSError:
+                    print("Startup receipt unavailable. Check heartbeat.", flush=True)
             target = manager.monitor(api, home, session, proc, current)
 
 
@@ -340,7 +345,7 @@ def main():
         parser.error("Missing worker state directory")
     state = args.state_dir.resolve()
     if args.install:
-        install(state)
+        print(install(state).name)
         return
     with (state / "supervisor.lock").open("a+b") as lock:
         app.worker.lock_worker(lock)

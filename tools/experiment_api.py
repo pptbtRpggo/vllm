@@ -568,6 +568,35 @@ def safe_error(error):
     return str(error) if isinstance(error, ApiError) else type(error).__name__
 
 
+def local_handoff(monitor):
+    """Only a live local installer can request a clean legacy supervisor exit."""
+    state = monitor.state
+    request = state / "v2-request.json"
+    if monitor.release.get("protocol") or not request.is_file():
+        return False
+    try:
+        ticket = json.loads(request.read_bytes())
+        if (
+            not monitor.release.get("commit")
+            or not vlm.lower_hex(ticket["id"], 32)
+            or ticket["commit"] != monitor.release["commit"]
+            or ticket["launch"]
+            != hashlib.sha256((state / "task-launch.json").read_bytes()).hexdigest()
+            or not monitor.can_switch()
+        ):
+            return False
+        with (state / ("v2-" + ticket["id"] + ".lock")).open("r+b") as handle:
+            try:
+                worker.lock_worker(handle)
+            except (PermissionError, BlockingIOError):
+                if json.loads(request.read_bytes()) == ticket:
+                    save_verification(state / "v2-idle.json", ticket)
+                    return True
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return False
+
+
 class Monitor:
     """Own dispatch state on the tick thread. All network I/O runs in the pool."""
 
@@ -1126,6 +1155,9 @@ def main():
                         status = args.managed / "release.json"
                         with suppress(OSError, ValueError):
                             monitor.release = json.loads(status.read_bytes())
+                        if local_handoff(monitor):
+                            LOG.info("Idle. Returning to the local v2 installer.")
+                            return 0
                         if (args.managed / "switch").is_file() and monitor.can_switch():
                             LOG.info("All jobs and uploads complete. Handing over.")
                             return 42
