@@ -45,7 +45,7 @@ else:
         publish,
     )
 
-VERSION = "api-3"
+VERSION = "api-4"
 POLL = 15
 HEARTBEAT = 60
 LOG = worker.logger
@@ -290,6 +290,15 @@ def pending_jobs(state):
             yield folder
 
 
+def save_verification(path, receipt):
+    # The running api-3 worker uses a fixed .tmp name. Never share that file
+    # with a concurrent repair. Either writer must have verified its own bytes.
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        staging = Path(tmp) / "marker.json"
+        worker.write_json(staging, receipt)
+        staging.replace(path)
+
+
 def send_job(api, folder):
     job = folder.name
     files = {f"results/{job}.json": folder / "status.json"}
@@ -300,7 +309,7 @@ def send_job(api, folder):
     if not all(regular(path) for path in files.values()):
         raise ApiError("Expected regular report files")
     rev, manifest = publish(api, files, f"results/{job}.manifest.json")
-    worker.write_json(
+    save_verification(
         folder / "verified.json",
         {"commit": rev, "manifest": manifest, "verified_at": worker.now()},
     )
@@ -323,7 +332,7 @@ def send_manual(api, path, marker, signature):
     )
     if manifest["files"][name]["sha256"] != content or fingerprint(path) != signature:
         raise ApiError("Local file changed. Will recheck.")
-    worker.write_json(
+    save_verification(
         marker,
         {
             "signature": signature,
@@ -349,7 +358,15 @@ def manual_files(state, seen):
     # or deletion after upload.
     outbox = state / "outbox"
     check_outbox(outbox)
-    for path in sorted(outbox.iterdir()):
+
+    def priority(path):
+        if path.name.endswith(("-recommendation.json", "-failed.json")):
+            return 0, path.name
+        if path.suffix.lower() == ".json":
+            return 1, path.name
+        return (2 if path.suffix.lower() == ".log" else 3), path.name
+
+    for path in sorted(outbox.iterdir(), key=priority):
         if (
             path.name.startswith((".", "~"))
             or path.suffix.lower() in (".part", ".tmp", ".crdownload")
@@ -377,8 +394,11 @@ def safe_error(error):
 class Monitor:
     """One serialized local job, a separate upload lane, and a periodic heartbeat."""
 
-    def __init__(self, api, state, pool):
+    def __init__(self, api, state, pool, *, upload_only=False):
         self.api, self.state, self.pool = api, state, pool
+        self.upload_only = upload_only
+        self.deferred_markers = {}
+        self.upload_marker = None
         self.etag = ""
         self.jobs = []
         self.edge_tag = ""
@@ -479,10 +499,23 @@ class Monitor:
         if self.upload:
             return
         now = time.monotonic()
+        # The original worker can finish a file while this uploader backs off.
+        for key, (marker, signature) in list(self.deferred_markers.items()):
+            if not marker.is_file():
+                continue
+            if (
+                signature
+                and tuple(json.loads(marker.read_text("utf-8"))["signature"])
+                != signature
+            ):
+                continue
+            self.deferred.pop(key, None)
+            self.deferred_markers.pop(key)
         for folder in pending_jobs(self.state):
             if folder.name == self.current or now < self.deferred.get(folder.name, 0):
                 continue
             self.upload_key = folder.name
+            self.upload_marker = (folder / "verified.json", None)
             self.sending = folder.name
             self.upload = self.pool.submit(send_job, self.api, folder)
             break
@@ -491,7 +524,9 @@ class Monitor:
                 if now < self.deferred.get(item[1].stem, 0):
                     continue
                 self.upload_key = item[1].stem
+                self.upload_marker = (item[1], item[2])
                 self.sending = "outbox"
+                LOG.info("Uploading %s (%d bytes).", item[0].name, item[2][0])
                 self.upload = self.pool.submit(send_manual, self.api, *item)
                 break
         self.dirty |= self.upload is not None
@@ -540,14 +575,23 @@ class Monitor:
                     "source": self.sending,
                 }
                 self.deferred.pop(self.upload_key, None)
-                self.recovered("upload")
+                self.deferred_markers.pop(self.upload_key, None)
+                if not self.deferred:
+                    self.recovered("upload")
                 self.due["upload"] = 0
             except Exception as exc:
                 self.failed("upload", exc)
                 # A conflict on one immutable file must not block other reports.
                 self.deferred[self.upload_key] = self.due["upload"]
-                if not getattr(exc, "retry", 0):
-                    self.due["upload"] = time.monotonic() + POLL
+                self.deferred_markers[self.upload_key] = self.upload_marker
+                # Only the failed file waits. Respect server-wide limits and
+                # explicit Retry-After before submitting any other uploads.
+                if not (
+                    getattr(exc, "shared", False)
+                    or getattr(exc, "status", None) == 429
+                    or str(exc).endswith("API-RATE-LIMIT")
+                ):
+                    self.due["upload"] = time.monotonic() + 2
             self.upload = self.sending = None
             self.dirty = True
         for lane, action, interval in (
@@ -555,6 +599,8 @@ class Monitor:
             ("upload", self.send, POLL),
             ("status", self.heartbeat, HEARTBEAT),
         ):
+            if self.upload_only and lane != "upload":
+                continue
             now = time.monotonic()
             changed = (
                 lane == "status"
@@ -573,15 +619,75 @@ class Monitor:
                 self.failed(lane, exc)
 
 
+def drain_uploads(api, state):
+    """Backfill only completed files. Never claim jobs or change worker status."""
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        monitor = Monitor(api, state, pool, upload_only=True)
+        quiet = 0
+        while True:
+            monitor.tick()
+            if (
+                monitor.upload
+                or monitor.deferred
+                or monitor.errors
+                or (
+                    any(
+                        s["status"] == "running"
+                        for _, s in worker.local_statuses(state)
+                    )
+                    or any(pending_jobs(state))
+                    or any(manual_files(state, monitor.seen))
+                )
+            ):
+                quiet = 0
+            else:
+                # manual_files needs two observations. A new output may have
+                # arrived between the last upload and the terminal job receipt.
+                quiet += 1
+                if quiet >= 3:
+                    LOG.info("Backfill complete. All finished files verified.")
+                    return 0
+            time.sleep(2)
+
+
+def backfill(state):
+    check_outbox(state / "outbox")
+    with (state / "backfill.lock").open("a+b") as lock:
+        try:
+            worker.lock_worker(lock)
+        except (PermissionError, BlockingIOError):
+            print("Backfill already running.")
+            return 0
+        api = configure(state, False, "", False)
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s  %(message)s",
+            handlers=[
+                logging.StreamHandler(sys.stdout),
+                RotatingFileHandler(
+                    state / "backfill.log",
+                    maxBytes=2000000,
+                    backupCount=2,
+                    encoding="utf-8",
+                ),
+            ],
+        )
+        LOG.info("Upload only. Leave the experiment window running.")
+        return drain_uploads(api, state)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", type=Path, required=True)
     parser.add_argument("--setup", action="store_true")
+    parser.add_argument("--upload-only", action="store_true")
     parser.add_argument("--models-once", action="store_true")
     parser.add_argument("--renew", action="store_true")
     parser.add_argument("--proxy", default="")
     args = parser.parse_args()
     state = args.state_dir.resolve()
+    if args.upload_only:
+        return backfill(state)
     if args.models_once:
         return model_snapshot(state)
     state.mkdir(parents=True, exist_ok=True)

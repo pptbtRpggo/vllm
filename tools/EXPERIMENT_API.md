@@ -15,6 +15,21 @@ git pull --ff-only
 
 安装会更新原来的 `vLLM Experiment Worker` 登录任务并立即启动。只需在更新代码时再次安装。旧版 Git 入口仍保留，运行旧安装器会切回 Git 模式。
 
+## 实验运行中补传
+
+不要关闭现有窗口。用同一 Windows 账户在 worker 仓库另开终端，执行
+
+```powershell
+git pull --ff-only
+.\tools\u.cmd
+```
+
+补传只读取已完成的任务回执和 outbox 中写完的文件。它不启动实验、不改运行状态、不调用 SSH 和 Docker，也不重装常驻程序。它优先上传推荐分层和小文件。每份文件读回并校验后才写入本地确认记录。遇到单文件错误时，其他文件照常上传。服务端明确要求等待或限流时，会暂停整个上传队列。
+
+实验仍在运行时请保持两个窗口打开。所有任务结束且积压清空后，补传窗口显示 Backfill complete 后退出。补传日志在 %LOCALAPPDATA%\vllm-experiment-worker\backfill.log。关闭补传窗口后可再次执行同一命令。新版能读回旧版分块清单。旧版心跳在下次扫描之前可能仍显示上传错误。
+
+当前实验结束后，若需让原常驻程序也使用新版上传逻辑，可在空闲时按上节步骤更新。不要在有实验运行时重装。
+
 ## 查看状态与结果
 
 私有仓库需要提前准备好以下三个分支。该模式只使用这三个分支，不扫描旧仓库中积压的文件。
@@ -52,7 +67,7 @@ git pull --ff-only
 
 只读顶层文件。多个文件可先打包。大文件复制时先用 `.part` 扩展名，复制完成后再改回原名。符号链接、子目录、隐藏名称和临时后缀会跳过。每个文件按内容的 SHA-256 分开存储，修改后上传为新版本。
 
-单个文件超过 16 MiB 会按顺序分块。还原时使用 `worker-receipts` 的原始文件，检出时关闭自动换行转换。将下面的清单路径替换为实际路径，输出目录不要有同名文件。
+单个文件超过 256 KiB 会按顺序分块。还原时使用 `worker-receipts` 的原始文件，检出时关闭自动换行转换。将下面的清单路径替换为实际路径，输出目录不要有同名文件。
 
 ```powershell
 py -3 .\tools\restore_experiment_files.py C:\receipts\manifests\清单.json C:\restored
@@ -64,7 +79,7 @@ py -3 .\tools\restore_experiment_files.py C:\receipts\manifests\清单.json C:\r
 
 ## 自动执行 Qwen2-VL 的 EdgeShard 实验
 
-按开头步骤安装一次，心跳显示 `api-3` 和 `vlm_source` 后，跳板机会在登录状态下自动领取私有分支 `worker-queue` 的 `edgeshard_queue.json`。跳板机需要能免交互 SSH 到实验机。每轮无需再打开窗口。安装时会固定源码、数据和执行脚本。运行时只校验并使用本地安装包，更新实验代码需要重新安装。
+按开头步骤安装一次，心跳显示 `api-4` 和 `vlm_source` 后，跳板机会在登录状态下自动领取私有分支 `worker-queue` 的 `edgeshard_queue.json`。跳板机需要能免交互 SSH 到实验机。每轮无需再打开窗口。安装时会固定源码、数据和执行脚本。运行时只校验并使用本地安装包，更新实验代码需要重新安装。
 
 该文件是独立的 JSON 数组。每个任务使用一个两份队列中都没有用过的 ID，commit 必须等于心跳中的 vlm_source。只允许以下固定参数。
 

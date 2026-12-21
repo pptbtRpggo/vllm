@@ -124,7 +124,11 @@ def test_manual_upload_retries_lost_reply_without_another_commit(state):
     assert w.send_manual(api, *item) == ("实验 记录.bin", "rev-1")
     assert api.writes == 1 and not list(w.manual_files(state, {}))
     digest = hashlib.sha256(raw).hexdigest()
-    assert api.blobs[api.tree_map[f"data/{digest}/实验 记录.bin"]] == raw
+    name = f"data/{digest}/实验 记录.bin"
+    manifest = f"manifests/{item[1].stem}-{digest}.json"
+    entry = json.loads(api.blobs[api.tree_map[manifest]])["files"][name]
+    assert entry["size"] == len(raw) and entry["sha256"] == digest
+    assert b"".join(api.blobs[api.tree_map[k]] for k in entry["parts"]) == raw
     assert json.loads(item[1].read_text())["sha256"] == digest
     item[0].write_bytes(b"replacement")
     with pytest.raises(g.ApiError, match="changed"):

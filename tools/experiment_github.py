@@ -17,14 +17,17 @@ STATUS = "worker-status"
 RESULTS = "worker-receipts"
 # Keep ordinary experiment outputs directly readable in the repository.
 # Larger objects have an ordered manifest and a local restore tool.
-PART_SIZE = 16 * 1024 * 1024
+# Leave room for base64 and JSON. Older workers used 16 MiB parts.
+PART_SIZE = 256 * 1024
+LEGACY_PART_SIZE = 16 * 1024 * 1024
 
 
 class ApiError(Exception):
-    def __init__(self, message, status=0, retry=0):
+    def __init__(self, message, status=0, retry=0, *, shared=False):
         super().__init__(message)
         self.status = status
         self.retry = retry
+        self.shared = shared
 
 
 class NoRedirect(request.HTTPRedirectHandler):
@@ -101,6 +104,7 @@ class GitHub:
                     return None, etag
                 retry = exc.headers.get("Retry-After", "")
                 delay = int(retry) if retry.isdigit() else 0
+                shared = bool(retry) or exc.code in (401, 407, 429)
                 reason = f"HTTP-{exc.code}"
                 if exc.code == 407:
                     reason = "PROXY-407"
@@ -115,7 +119,11 @@ class GitHub:
                     elif exc.headers.get("X-GitHub-Request-Id"):
                         reason = f"GITHUB-{exc.code}"
                     delay = max(60, delay)
-                raise ApiError(f"{method} {reason}", exc.code, delay) from None
+                if reason == "API-RATE-LIMIT":
+                    shared = True
+                raise ApiError(
+                    f"{method} {reason}", exc.code, delay, shared=shared
+                ) from None
         except (OSError, ValueError, HTTPException) as exc:
             cause = getattr(exc, "reason", exc)
             if isinstance(cause, ssl.SSLCertVerificationError):
@@ -209,12 +217,12 @@ class GitHub:
         )
 
 
-def chunks(path):
+def chunks(path, block_size):
     with path.open("rb") as handle:
         if path.stat().st_size == 0:
             yield b""
         while True:
-            data = handle.read(PART_SIZE)
+            data = handle.read(block_size)
             if not data:
                 break
             yield data
@@ -238,14 +246,29 @@ def publish(api, files, manifest_path, expected=None):
         digest = hashlib.sha256()
         parts = []
         count = 0
-        for index, data in enumerate(chunks(path)):
+        # A concurrent uploader or an earlier version may already have
+        # committed the file. Reconstruct its exact layout for verification.
+        block_size = PART_SIZE
+        if manifest_path in remote:
+            first = f"{name}.parts/00000000"
+            if name in remote:
+                block_size = LEGACY_PART_SIZE
+            elif first in remote:
+                block_size = api.data("git/blobs/" + remote[first])["size"]
+                if not 0 < block_size <= LEGACY_PART_SIZE:
+                    raise ApiError("Unexpected remote part size")
+            else:
+                raise ApiError("Missing previously published file")
+        for index, data in enumerate(chunks(path, block_size)):
             digest.update(data)
             count += len(data)
-            key = name if size <= PART_SIZE else f"{name}.parts/{index:08d}"
+            key = name if size <= block_size else f"{name}.parts/{index:08d}"
             sha = blob_id(data)
             if key in remote and remote[key] != sha:
                 raise ApiError("Remote result already exists with different content")
             if key not in remote:
+                if manifest_path in remote:
+                    raise ApiError("Missing previously published part")
                 api.blob(data)
             entries[key] = sha
             parts.append(key)
