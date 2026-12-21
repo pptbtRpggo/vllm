@@ -117,7 +117,8 @@ $WindowsPowerShell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\
 $Action = New-ScheduledTaskAction -Execute $WindowsPowerShell -Argument $ArgumentLine -WorkingDirectory $Repo
 $Identity = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $Identity
-$Settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero)
+$Settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable `
+    -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 $Principal = New-ScheduledTaskPrincipal -UserId $Identity -LogonType Interactive -RunLevel Limited
 Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Principal $Principal -Force | Out-Null
 Start-ScheduledTask -TaskName $TaskName

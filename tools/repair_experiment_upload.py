@@ -73,7 +73,12 @@ def failure_code(stderr):
 
 
 def git(repo, *args, network=False):
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GCM_INTERACTIVE="never")
+    env = dict(
+        os.environ,
+        GIT_TERMINAL_PROMPT="0",
+        GCM_INTERACTIVE="never",
+        GCM_AUTODETECT_TIMEOUT="0",
+    )
     if network:
         env.update(GIT_TRACE_CURL="1", GIT_TRACE_CURL_NO_DATA="1", GIT_TRACE_REDACT="1")
     result = subprocess.run(

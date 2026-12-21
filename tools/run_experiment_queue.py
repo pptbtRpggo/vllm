@@ -17,6 +17,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 logger = logging.getLogger("experiment-worker")
+WORKER_VERSION = "2026.12.21.1"
 
 
 def lock_worker(handle):
@@ -32,22 +33,104 @@ def lock_worker(handle):
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-def git(repo, *args, capture=False):
-    env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
-    return subprocess.run(
-        ["git", "-C", str(repo), *args],
-        env=env,
-        check=True,
-        stdout=subprocess.PIPE if capture else None,
-        text=True,
-        encoding="utf-8",
-        timeout=180,
-    ).stdout
+def git_failure(stderr):
+    """Keep credentials, proxy addresses and command lines out of receipts."""
+    message = stderr.decode("utf-8", "replace").lower()
+    if re.search(
+        r"(?:connect tunnel failed, response |from proxy after connect: )403", message
+    ):
+        return "PROXY-403"
+    if "proxy authentication required" in message:
+        return "PROXY-407"
+    for code in ("407", "403", "401", "429", "500", "502", "503", "504"):
+        if re.search(rf"(?:http(?:/\S+)?|error:|response|code)\s+{code}\b", message):
+            return f"HTTP-{code}"
+    if "authentication failed" in message or "terminal prompts disabled" in message:
+        return "AUTH-FAILED"
+    if "could not resolve proxy" in message:
+        return "PROXY-DNS"
+    if "non-fast-forward" in message or "fetch first" in message:
+        return "REMOTE-CHANGED"
+    if "index.lock" in message:
+        return "INDEX-LOCKED"
+    if any(
+        phrase in message
+        for phrase in (
+            "could not resolve",
+            "failed to connect",
+            "timed out",
+            "connection reset",
+            "connection was aborted",
+            "unexpected disconnect",
+            "early eof",
+            "connection refused",
+            "couldn't connect",
+            "empty reply",
+            "curl 56",
+        )
+    ):
+        return "NETWORK-ERROR"
+    return "GIT-FAILED"
+
+
+def git(repo, *args, capture=False, timeout=180):
+    # Apply only to the worker's children. Keep Git's configured proxy and helper.
+    env = dict(
+        os.environ,
+        GIT_TERMINAL_PROMPT="0",
+        GCM_INTERACTIVE="never",
+        GCM_AUTODETECT_TIMEOUT="0",
+    )
+    action = args[0]
+    for attempt in range(2):
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(repo), *args],
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=60 if action == "push" else timeout,
+            )
+        except subprocess.TimeoutExpired:
+            reason = "TIMEOUT"
+        else:
+            if result.returncode == 0:
+                return result.stdout.decode("utf-8") if capture else None
+            reason = git_failure(result.stderr)
+        # Never retry a handler, a rejected push or a credentials failure here.
+        if (
+            attempt
+            or action != "fetch"
+            or reason
+            not in {"NETWORK-ERROR", "PROXY-DNS", "HTTP-502", "HTTP-503", "HTTP-504"}
+        ):
+            raise OSError(f"git {action}: {reason}")
+        logger.warning("Fetch %s. Retrying once in 3 s.", reason)
+        time.sleep(3)
+
+
+def fetch_ref(repo, remote, ref, slot):
+    # A simultaneous manual pull can overwrite FETCH_HEAD.
+    target = f"refs/experiment-worker/{slot}"
+    git(
+        repo,
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--",
+        remote,
+        f"{ref}:{target}",
+        timeout=60 if slot == "queue" else 180,
+    )
+    return git(
+        repo, "rev-parse", "--verify", f"{target}^{{commit}}", capture=True
+    ).strip()
 
 
 def read_jobs(repo, remote, branch):
-    git(repo, "fetch", "--quiet", "--no-tags", "--", remote, f"refs/heads/{branch}")
-    raw = git(repo, "show", "FETCH_HEAD:experiment_queue.json", capture=True)
+    revision = fetch_ref(repo, remote, f"refs/heads/{branch}", "queue")
+    raw = git(repo, "show", f"{revision}:experiment_queue.json", capture=True)
     jobs = json.loads(raw)
     if not isinstance(jobs, list):
         raise ValueError("experiment_queue.json must contain a list of jobs")
@@ -79,6 +162,38 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def local_statuses(state):
+    for path in sorted(state.glob("job-*/status.json")):
+        if not re.fullmatch(r"job-[a-z0-9-]{1,62}", path.parent.name):
+            continue
+        try:
+            status = json.loads(path.read_text("utf-8"))
+            if (
+                not isinstance(status, dict)
+                or status.get("id") != path.parent.name
+                or status.get("status")
+                not in ("running", "passed", "failed", "interrupted")
+            ):
+                raise ValueError
+        except (OSError, ValueError):
+            logger.warning("Unreadable status left intact for %s.", path.parent.name)
+            continue
+        yield path, status
+
+
+def recover_interrupted(state):
+    """Only under worker.lock. An interrupted handler may have had side effects."""
+    for path, status in local_statuses(state):
+        if status["status"] == "running":
+            status.update(
+                status="interrupted",
+                detected_at=now(),
+                error="Worker stopped before saving the outcome. Check manually.",
+            )
+            write_json(path, status)
+            logger.warning("%s interrupted. No automatic rerun.", path.parent.name)
+
+
 def sync_reports(state, destination):
     """Copy final logs and status to a shared folder configured by the operator."""
     managed = set()
@@ -87,10 +202,7 @@ def sync_reports(state, destination):
     if not destination.is_dir():
         logger.warning("Shared reports unavailable. Retained locally in %s", state)
         return managed
-    for path in sorted(state.glob("job-*/status.json")):
-        if not re.fullmatch(r"job-[a-z0-9-]{1,62}", path.parent.name):
-            continue
-        status = json.loads(path.read_text("utf-8"))
+    for path, status in local_statuses(state):
         metrics_file = path.with_name("ttft_ms.json")
         if status["status"] == "passed" and metrics_file.is_file():
             try:
@@ -130,6 +242,13 @@ def sync_reports(state, destination):
 
 
 def publish_reports(args):
+    # One failed upload must not hold up every subsequent job or prompt for a PAT.
+    if getattr(
+        args, "failed_report_repo", None
+    ) == args.report_git_repo and time.monotonic() < getattr(
+        args, "next_report_attempt", 0
+    ):
+        return
     try:
         if args.report_git_repo is None:
             sync_reports(args.state_dir, args.report_dir)
@@ -154,6 +273,15 @@ def publish_reports(args):
         results.mkdir(exist_ok=True)
         managed = {f"results/{p}" for p in sync_reports(args.state_dir, results)}
         if receipts:
+            # One receipt after the first successful poll of this process.
+            # Idle polling produces no further commits.
+            online = getattr(args, "online", None)
+            if online:
+                target = results / "worker-online.json"
+                managed.add("results/worker-online.json")
+                if not getattr(args, "online_written", False):
+                    write_json(target, online)
+                    args.online_written = True
             # Only generated receipts belong here. Bound the Windows command length.
             names = sorted(managed)
             for start in range(0, len(names), 100):
@@ -193,8 +321,18 @@ def publish_reports(args):
             else:
                 git(repo, "push", "--quiet")
             logger.info("Results pushed.")
-    except (OSError, subprocess.SubprocessError) as error:
-        logger.warning("Report transfer will retry on the next poll: %s", error)
+        if getattr(args, "report_failures", 0):
+            logger.info("Report transfer recovered.")
+        args.report_failures = 0
+        args.next_report_attempt = 0
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        args.failed_report_repo = args.report_git_repo
+        args.report_failures = min(4, getattr(args, "report_failures", 0) + 1)
+        delay = min(
+            300, getattr(args, "poll_seconds", 60) * 2 ** (args.report_failures - 1)
+        )
+        args.next_report_attempt = time.monotonic() + delay
+        logger.warning("Upload pending locally. Retry in %d s. %s", delay, error)
 
 
 def stream_handler(command, source, log_path):
@@ -221,13 +359,18 @@ def stream_handler(command, source, log_path):
             raise
 
 
-def run_job(args, job, job_dir):
+def run_job(args, job, job_dir, code_revision):
     commit = job["commit"]
     started = now()
     requested = job_dir / "request.json"
     state = job_dir / "status.json"
     write_json(requested, job)
-    status = {"id": job["id"], "commit": commit, "started_at": started}
+    status = {
+        "id": job["id"],
+        "commit": commit,
+        "started_at": started,
+        "worker_version": WORKER_VERSION,
+    }
     write_json(state, {**status, "status": "running"})
     logger.info("Starting %s", job["id"])
     publish_reports(args)
@@ -235,10 +378,7 @@ def run_job(args, job, job_dir):
     log_path = job_dir / "run.log"
     try:
         # Only run revisions present in the locally configured code branch.
-        git(
-            args.repo, "fetch", "--quiet", "--no-tags", "--", args.remote, args.code_ref
-        )
-        git(args.repo, "merge-base", "--is-ancestor", commit, "FETCH_HEAD")
+        git(args.repo, "merge-base", "--is-ancestor", commit, code_revision)
         git(args.repo, "worktree", "add", "--quiet", "--detach", str(source), commit)
         if args.handler.suffix.lower() == ".ps1":
             command = [
@@ -282,36 +422,73 @@ def run_job(args, job, job_dir):
 
 
 def poll_once(args):
-    publish_reports(args)
-    for job in read_jobs(args.repo, args.remote, args.queue_branch):
+    try:
+        jobs = read_jobs(args.repo, args.remote, args.queue_branch)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # A public queue outage must not suppress pending private receipts.
+        publish_reports(args)
+        raise
+    if not hasattr(args, "online"):
+        args.online = {"worker_version": WORKER_VERSION, "first_poll_at": now()}
+    for job in jobs:
         job_dir = args.state_dir / job["id"]
+        if job_dir.exists():
+            continue
+        # A fetch failure before the handler starts is safe to retry on the
+        # next poll. Never record it as a completed or failed experiment.
+        try:
+            revision = fetch_ref(args.repo, args.remote, args.code_ref, "code")
+        except OSError as error:
+            publish_reports(args)
+            raise OSError(f"{job['id']} code download pending. {error}") from error
         try:
             job_dir.mkdir()
         except FileExistsError:
             continue
-        succeeded = run_job(args, job, job_dir)
+        succeeded = run_job(args, job, job_dir, revision)
         publish_reports(args)
         return 0 if succeeded else 1
+    publish_reports(args)
     return None
 
 
 def watch(args):
-    logger.info("Worker started. Ctrl+C to stop. Logs: %s", args.state_dir)
+    logger.info(
+        "Worker %s started. Ctrl+C to stop. Logs: %s", WORKER_VERSION, args.state_dir
+    )
     idle = False
+    next_check = 0
+    failures = 0
     while True:
+        delay = args.poll_seconds
         try:
-            if poll_once(args) is not None:
+            outcome = poll_once(args)
+            if failures:
+                logger.info("Polling recovered after %d failed attempts.", failures)
+            failures = 0
+            if outcome is not None:
                 idle = False
                 continue  # Pick up the next job even after a failed run.
-            if not idle:
-                logger.info("Waiting for jobs. Checking every %d s.", args.poll_seconds)
+            if not idle or time.monotonic() >= next_check:
+                reports = (
+                    "pending" if getattr(args, "report_failures", 0) else "no backlog"
+                )
+                logger.info(
+                    "Queue OK. Reports: %s. Waiting for jobs. Checking every %d s.",
+                    reports,
+                    args.poll_seconds,
+                )
                 idle = True
+                next_check = time.monotonic() + 600
         except (OSError, subprocess.SubprocessError, ValueError) as error:
-            logger.warning(
-                "Poll failed. Retrying in %d s. %s", args.poll_seconds, error
+            failures += 1
+            delay = min(
+                max(args.poll_seconds, 300),
+                args.poll_seconds * 2 ** min(3, failures - 1),
             )
+            logger.warning("Poll failed. Retrying in %d s. %s", delay, error)
             idle = False
-        time.sleep(args.poll_seconds)
+        time.sleep(delay)
 
 
 def main():
@@ -372,6 +549,7 @@ def main():
                 ),
             ],
         )
+        recover_interrupted(state)
         if not args.watch:
             return poll_once(args) or 0
         try:
