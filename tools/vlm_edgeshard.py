@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import random
 import secrets
 import subprocess
 import tarfile
@@ -32,6 +33,36 @@ HASHES = {
 }
 PAIRS = {"local": [(8, 12), (16, 24)], "pair": [(8, 12), (64, 96)]}
 EQUAL = "14,14"
+SAMPLE_SHA = "a5144ae3562c1b0ff1351bb5c2c68002b392a69b49e375dbc5e77fd7b9e21bb8"
+
+
+def sample_150(source):
+    """Freeze one stratified sample without replacement in original row order."""
+    with tarfile.open(fileobj=io.BytesIO(source), mode="r:") as archive:
+        path = f"{ENTRY}/data/mixed_v2/eval_400.jsonl"
+        raw = archive.extractfile(path).read()
+    if hashlib.sha256(raw).hexdigest() != HASHES["eval_400.jsonl"]:
+        raise ValueError("Wrong 400-row source")
+    lines = raw.splitlines()
+    rows = [json.loads(line) for line in lines]
+    rng = random.Random(42)
+    chosen = []
+    for name, count in (
+        ("cnn_dailymail", 38),
+        ("gsm8k", 38),
+        ("pubmed", 37),
+        ("sharegpt_v3", 37),
+    ):
+        pool = [i for i, row in enumerate(rows) if row["source"] == name]
+        if len(pool) != 100:
+            raise ValueError("Unexpected source size")
+        chosen.extend(rng.sample(pool, count))
+    chosen.sort()
+    data = b"".join(lines[i] + b"\n" for i in chosen)
+    ids = [rows[i]["id"] for i in chosen]
+    if len(set(ids)) != 150 or hashlib.sha256(data).hexdigest() != SAMPLE_SHA:
+        raise ValueError("Fixed sample mismatch")
+    return data, ids
 
 
 def console_lines(text):
@@ -135,6 +166,9 @@ def package(step=None):
         ENTRY,
     )
     validate_data(files["source.tar"])
+    if "eval_400.jsonl" in HASHES:
+        files["eval_150.jsonl"], ids = sample_150(files["source.tar"])
+        files["sample_ids.json"] = json.dumps(ids).encode()
     result = io.BytesIO()
     with tarfile.open(fileobj=result, mode="w:gz", compresslevel=3) as archive:
         for name, raw in files.items():
@@ -158,6 +192,8 @@ def validate_job(job):
     keys = {"action", "topology", "stage"}
     if params.get("stage") == "resume":
         keys.update(("resume_from", "archives"))
+        if type(params.get("eval_count")) is int and params["eval_count"] == 150:
+            keys.add("eval_count")
         digests = params.get("archives")
         parent = params.get("resume_from")
         if (
@@ -279,6 +315,7 @@ class Experiment:
         self.checkpoint = None
         self.unverified = []
         self.service_logs = []
+        self.eval_count = 400
 
     def publish(self, key, data):
         path = self.out / (self.run + "-" + key)
@@ -297,6 +334,10 @@ class Experiment:
             timestamp=time.time(),
             plans=self.plans,
             npus=self.devices,
+            eval_count=self.eval_count,
+            eval_sha256=SAMPLE_SHA
+            if self.eval_count == 150
+            else HASHES["eval_400.jsonl"],
             **details,
         )
         if self.job_dir:
@@ -539,7 +580,7 @@ class Experiment:
         self.status(key + "-started")
         parts = []
         ok = True
-        for part, expected in (("warmup", 100), ("eval", 400)):
+        for part, expected in (("warmup", 100), ("eval", self.eval_count)):
             phase = key + "-" + part
             path = self.work / (phase + ".log")
             self.status(phase, expected=expected, logs=[path.name, *self.service_logs])
@@ -548,7 +589,7 @@ class Experiment:
                     "53",
                     mode,
                     "bench",
-                    f"{label} {width} {part}",
+                    f"{label} {width} {part}" + (" 150" if expected == 150 else ""),
                     timeout=7250,
                     log=path,
                 )
@@ -569,11 +610,22 @@ class Experiment:
         self.status(key + "-recorded", counts_verified=ok)
 
     def execute(self, topology="both", stage="full", bundle=None, resume=None):
+        self.eval_count = (resume or {}).get("eval_count", 400)
         modes = tuple(PAIRS) if topology == "both" else (topology,)
         self.status("started", topology=topology, stage=stage)
         try:
             print("Preparing pinned vLLM and SOW files")
             blob = package(self) if bundle is None else bundle
+            if self.eval_count == 150:
+                with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as pkg:
+                    sample = pkg.extractfile("eval_150.jsonl").read()
+                    if hashlib.sha256(sample).hexdigest() != SAMPLE_SHA:
+                        raise ValueError("Sample digest mismatch")
+                    self.status(
+                        "fixed-sample",
+                        seed=42,
+                        ids=json.load(pkg.extractfile("sample_ids.json")),
+                    )
             for host in ("53", "55") if "pair" in modes else ("53",):
                 self.status("deploy-" + host)
                 self.upload(host, blob)

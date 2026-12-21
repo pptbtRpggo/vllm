@@ -36,7 +36,7 @@ $p=Join-Path $env:LOCALAPPDATA 'vllm-experiment-worker\run_experiment_task.ps1'
 $argsLine='-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File '
 if (@($t.Actions).Count -ne 1 -or
     $t.Actions[0].Arguments -ne ($argsLine+[char]34+$p+[char]34) -or
-    (Split-Path $t.Actions[0].Execute -Leaf) -ne 'powershell.exe') {
+    (Split-Path ($t.Actions[0].Execute) -Leaf) -ne 'powershell.exe') {
     throw 'Unexpected launcher'
 }
 """
@@ -90,19 +90,25 @@ def prepare(state, original):
     return json.dumps(cfg).encode("ascii")
 
 
-def ready(state, run, job):
+def ready(state, run, job, *, retiring=False):
     folder = state / job
     if not (folder / "verified.json").is_file():
         return False
     status = json.loads((folder / "status.json").read_bytes())
     report = status.get("experiment", {})
+    allowed = {("passed", "finished"), ("needs-review", "needs-review")}
+    if (
+        retiring
+        and job == "job-vlm-edge-015"
+        and report.get("failed_step", "").endswith("-started")
+    ):
+        allowed.add(("failed", "failed"))
     if (
         status.get("id") != job
         or status.get("worker_version") != "api-6"
         or report.get("run") != run
         or report.get("job_id") != job
-        or (status.get("status"), report.get("phase"))
-        not in {("passed", "finished"), ("needs-review", "needs-review")}
+        or (status.get("status"), report.get("phase")) not in allowed
     ):
         raise SystemExit("No completed matching experiment. Kept current worker.")
     if any(s["status"] == "running" for _, s in api.worker.local_statuses(state)):
@@ -160,15 +166,17 @@ def switch(state, original, updated):
         raise
 
 
-def wait_and_switch(state, run, job, original, updated):
+def wait_and_switch(state, run, job, original, updated, *, retiring=False):
     while True:
         with ExitStack() as guard:
             drained = False
             try:
-                if ready(state, run, job):
+                if ready(state, run, job, retiring=retiring):
+                    if retiring:
+                        guard.enter_context(exclusive(state / "upgrade.lock"))
                     guard.enter_context(exclusive(state / "vlm.lock"))
                     guard.enter_context(exclusive(state / "backfill.lock"))
-                    drained = ready(state, run, job)
+                    drained = ready(state, run, job, retiring=retiring)
             except OSError:
                 pass
             if drained:

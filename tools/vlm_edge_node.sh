@@ -139,6 +139,7 @@ print("NPU_OPEN_OK")' 2>&1; then
     for ((i=0; i<180; i++)); do
       if docker exec "$client" test -f /tmp/evalscope-client/.evalscope-ready 2>/dev/null; then
         cp "$data/eval_400.jsonl" client/eval.jsonl
+        if [[ -f eval_150.jsonl ]]; then cp eval_150.jsonl client/eval_150.jsonl; fi
         tail -n 100 "$data/train_600.jsonl" >client/warmup.jsonl
         exit 0
       fi
@@ -153,11 +154,18 @@ print("NPU_OPEN_OK")' 2>&1; then
     part=$6
     [[ $part == warmup || $part == eval ]] || exit 2
     count=400
+    dataset="$part.jsonl"
+    if [[ -n ${7:-} ]]; then
+      [[ $part == eval && $7 == 150 ]] || exit 2
+      count=150
+      dataset=eval_150.jsonl
+      echo "a5144ae3562c1b0ff1351bb5c2c68002b392a69b49e375dbc5e77fd7b9e21bb8  client/$dataset" | sha256sum -c -
+    fi
     if [[ $part == warmup ]]; then count=100; fi
     dest="/results/$target-$part"
     timeout 7200s docker exec "$client" bash /tmp/benchmark_gsm8k.sh \
       --url "http://127.0.0.1:$api" --parallel "$5" --number "$count" --warmup-num 0 \
-      --dataset-path "/results/$part.jsonl" --max-tokens 1024 --output-dir "$dest"
+      --dataset-path "/results/$dataset" --max-tokens 1024 --output-dir "$dest"
     ;;
   stop|stopclient)
     if [[ $action == stopclient ]]; then name=$client; fi

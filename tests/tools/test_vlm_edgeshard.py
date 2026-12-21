@@ -380,3 +380,38 @@ def test_dropped_eval_keeps_both_logs(tmp_path, monkeypatch):
         next(run.out.glob("*failed.log")).read_bytes() == b"100 / 100 / 0\npartial eval"
     )
     assert not list(run.out.glob("*recorded.json"))
+
+
+def test_fixed150_guard(tmp_path, monkeypatch):
+    run = v.Experiment(tmp_path, "53", "55")
+    run.eval_count = 150
+    calls = []
+
+    def node(host, mode, action, args, **kw):
+        calls.append(args)
+        return b"100 / 100 / 0" if args.endswith("warmup") else b"150 / 150 / 0"
+
+    monkeypatch.setattr(run, "node", node)
+    monkeypatch.setattr(run, "archive", lambda *args: None)
+    run.bench("local", "equal", 8)
+    assert calls == ["equal 8 warmup", "equal 8 eval 150"]
+    assert run.unverified == []
+    assert (
+        json.loads(next(run.out.glob("*recorded.json")).read_bytes())["eval_sha256"]
+        == v.SAMPLE_SHA
+    )
+    job = dict(
+        commit=v.SOURCE,
+        parameters=dict(
+            action="vlm_edgeshard",
+            topology="both",
+            stage="resume",
+            eval_count=150,
+            resume_from="job-old",
+            archives={"local": "1" * 64, "pair": "2" * 64},
+        ),
+    )
+    assert v.validate_job(job)["eval_count"] == 150
+    job["parameters"]["eval_count"] = 151
+    with pytest.raises(ValueError):
+        v.validate_job(job)

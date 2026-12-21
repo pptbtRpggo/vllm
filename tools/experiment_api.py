@@ -354,7 +354,7 @@ def live_snapshot(state, name):
             "mtime": info.st_mtime,
             "tail": vlm.clean_tail(tail),
         }
-        if result.get("expected") in (100, 400) and filename.endswith(
+        if result.get("expected") in (100, 150, 400) and filename.endswith(
             ("-warmup.log", "-eval.log")
         ):
             result["progress"] = vlm.benchmark_progress(tail, result["expected"])
@@ -516,6 +516,16 @@ class Monitor:
         self.edge_jobs = []
         self.resume_tag = ""
         self.resume_jobs = []
+        self.local_jobs = []
+        preset = Path(__file__).with_name("once-150.json")
+        if not upload_only and preset.is_file():
+            (job,) = worker.parse_jobs(preset.read_bytes())
+            if (
+                job["id"] != "job-vlm-edge-016"
+                or vlm.validate_job(job).get("eval_count") != 150
+            ):
+                raise ValueError("Invalid local 150 preset")
+            self.local_jobs.append(job)
         saved = list(worker.local_statuses(state))
         self.done = {path.parent.name for path, _ in saved}
         self.seen = {}
@@ -571,7 +581,7 @@ class Monitor:
             self.resume_jobs = resume_jobs
             self.resume_tag = resume_tag
         ready = []
-        for job in self.jobs + self.resume_jobs + self.edge_jobs:
+        for job in self.local_jobs + self.jobs + self.resume_jobs + self.edge_jobs:
             query = job["parameters"]["action"] in ACTIONS
             if not (free_queries if query else free_experiment):
                 continue

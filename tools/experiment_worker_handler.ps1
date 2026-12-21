@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory = $true, ParameterSetName = "Job")][string]$ResultDir,
     [Parameter(ParameterSetName = "Job")][switch]$ModelPaths,
     [Parameter(Mandatory = $true, ParameterSetName = "Progress")][string]$ProgressRun,
+    [Parameter(Mandatory = $true, ParameterSetName = "Retire")][string]$RetireClient,
     [Parameter(Mandatory = $true, ParameterSetName = "Edge")][switch]$EdgeShard,
     [Parameter(ParameterSetName = "Edge")][string]$QueuedRequest
 )
@@ -36,6 +37,16 @@ function Find-ExperimentSshTarget($Ssh, $Alias, $Address) {
         }
     }
     return $null
+}
+
+if ($RetireClient) {
+    if ($RetireClient -cnotmatch '\Avlm-[a-f0-9]{12}\z') { throw "Invalid run ID" }
+    $Ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
+    $Login = Find-ExperimentSshTarget $Ssh "experiment-head" "141.147.135.53"
+    if (!$Login) { throw "Missing SSH login for 53" }
+    $Stop = Get-Content -LiteralPath (Join-Path $PSScriptRoot "retire_eval.sh") -Encoding ASCII
+    $Stop | & $Ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=12 $Login "tr -d '\015' | timeout 75s bash -s -- $RetireClient"
+    exit $LASTEXITCODE
 }
 
 if ($ProgressRun) {
