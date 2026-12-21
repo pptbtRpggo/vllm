@@ -10,15 +10,18 @@ import secrets
 import subprocess
 import sys
 import tarfile
-import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = "2baf56f7d71878f91cd414adf30ebed607cb4dcc"
+SOURCE = "4640839f3975e935d1e3b2eddf5de58252c0f65f"
 DATA = "812e5d91ee77afeed4bf81b9ce4483c09699821c"
-REPO = "https://github.com/MrPumpkinsss/sow-benchmark-dataset.git"
+ENTRY = "examples/online_serving/hetero_pp"
+TREES = [
+    b"9adf6a6137ce7f193af127cdb233ffea2d0258a8",
+    b"16d525ce8afa4d2909a0ca56cc4667976d14e02c",
+]
 HASHES = {
     "train_600.jsonl": (
         "ed0892a24dced589001e29201679dfd188c0f31468ed07d3f020d3a6dbcdc3da"
@@ -35,29 +38,31 @@ def git(directory, *args):
     return subprocess.check_output(["git", "-C", str(directory), *args], timeout=300)
 
 
-def dataset():
-    paths = [ROOT.parent / "sow-benchmark-dataset" / "mixed_v2", ROOT / "mixed_v2"]
-    if os.getenv("SOW_DIR"):
-        paths.insert(0, Path(os.environ["SOW_DIR"]))
-    for path in paths:
-        if all((path / name).is_file() for name in HASHES):
-            files = {name: (path / name).read_bytes() for name in HASHES}
-            break
-    else:
-        with tempfile.TemporaryDirectory() as directory:
-            git(directory, "init", "--bare", "--quiet")
-            git(directory, "fetch", "--no-tags", "--depth=1", REPO, DATA)
-            files = {n: git(directory, "show", DATA + ":mixed_v2/" + n) for n in HASHES}
-    for name, digest in HASHES.items():
-        files[name] = files[name].replace(b"\r\n", b"\n")
-        if hashlib.sha256(files[name]).hexdigest() != digest:
-            raise ValueError("Unexpected SOW version: " + name)
-    return files
+def validate_data(source):
+    with tarfile.open(fileobj=io.BytesIO(source), mode="r:") as archive:
+        for name, digest in HASHES.items():
+            member = archive.extractfile(f"{ENTRY}/data/mixed_v2/{name}")
+            if member is None or hashlib.sha256(member.read()).hexdigest() != digest:
+                raise ValueError("Unexpected SOW version: " + name)
 
 
-def package():
-    git(ROOT, "fetch", "--no-tags", "origin", "ysy/hetero-pp-v023")
-    files = dataset()
+def package(step=None):
+    if step:
+        step.status("source")
+    # A shallow checkout can lack the merge parent. Its trees must still match.
+    ref = SOURCE
+    if subprocess.run(
+        ["git", "-C", str(ROOT), "cat-file", "-e", SOURCE + "^{commit}"],
+        stderr=subprocess.DEVNULL,
+        timeout=30,
+    ).returncode:
+        ref = git(ROOT, "rev-parse", "HEAD").decode().strip()
+        trees = git(ROOT, "rev-parse", f"{ref}:vllm", f"{ref}:{ENTRY}").splitlines()
+        if trees != TREES:
+            raise ValueError("Unexpected vLLM version. Update the worker checkout.")
+    if step:
+        step.status("packing")
+    files = {}
     files["node.sh"] = (
         Path(__file__)
         .with_name("vlm_edge_node.sh")
@@ -70,11 +75,11 @@ def package():
         "core.autocrlf=false",
         "archive",
         "--format=tar",
-        SOURCE,
+        ref,
         "vllm",
-        "examples/online_serving/hetero_pp",
-        "tools",
+        ENTRY,
     )
+    validate_data(files["source.tar"])
     result = io.BytesIO()
     with tarfile.open(fileobj=result, mode="w:gz", compresslevel=3) as archive:
         for name, raw in files.items():
@@ -133,6 +138,7 @@ class Experiment:
         tmp.replace(path)
 
     def status(self, phase, **details):
+        self.phase = phase
         print(self.run, phase, details, flush=True)
         record = dict(
             run=self.run,
@@ -289,9 +295,9 @@ class Experiment:
         self.status("started")
         try:
             print("Preparing pinned vLLM and SOW files")
-            blob = package()
+            blob = package(self)
             for host in self.targets:
-                print("Deploying", host)
+                self.status("deploy-" + host)
                 self.upload(host, blob)
             self.status("uploaded", sha256=hashlib.sha256(blob).hexdigest())
             for mode in PAIRS:
@@ -316,6 +322,7 @@ class Experiment:
             self.status(
                 "failed",
                 error=type(exc).__name__,
+                failed_step=self.phase,
                 code=getattr(exc, "returncode", None),
             )
             for mode, hosts in self.devices.items():

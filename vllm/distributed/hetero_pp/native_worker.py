@@ -83,6 +83,7 @@ class _NativeLink:
 
 def _native_layer_range(model, num_layers):
     for candidate in (
+        getattr(getattr(model, "language_model", None), "model", None),
         getattr(model, "model", None),
         getattr(model, "transformer", None),
         model,

@@ -7,7 +7,8 @@ import pytest
 from vllm.distributed.pp_closed_loop import HostTiming, Limits, RequestSize, simulate
 
 
-def test_compiled_replay_tracks_each_request_under_sequence_and_token_limits():
+@pytest.mark.parametrize("variable", [False, True])
+def test_compiled_replay_tracks_each_request_under_sequence_and_token_limits(variable):
     from examples.online_serving.hetero_pp.ttft_shape_replay import (
         ShapeCost,
         fast_scorer,
@@ -19,6 +20,8 @@ def test_compiled_replay_tracks_each_request_under_sequence_and_token_limits():
     links = np.full((3, stages - 1, 2), 0.13)
     cost = ShapeCost(weights, fixed, links)
     work = [RequestSize(n, 3) for n in (9, 1, 3, 12, 1, 7, 2, 8)]
+    if variable:
+        work = [RequestSize(w.prompt, 1 + i % 5) for i, w in enumerate(work)]
     limits = Limits(6, 5, 3, stages, 3)
     host = HostTiming(admit_gap_ms=0.1, mixed_result_ms=4.7, dispatch_ms=0.23)
     parts = (1, 2, 3, 4, 5)

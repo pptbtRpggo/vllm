@@ -83,6 +83,7 @@ class ProfileWorkload:
     warmup_iteration_prompts: list[list[dict[str, list[int]]]] | None = None
     staggered: bool = False
     ttft_calibration: bool = False
+    dataset_sha256: str | None = None
 
     def warmup_batches(self) -> list[list[dict[str, list[int]]]]:
         """Return the warmup rounds, accepting a single reusable legacy batch."""
@@ -203,6 +204,72 @@ def build_profile_workload(
     )
 
 
+def chat_workload(path, tokenizer, *, context, budget, slots, width, cap, ttft):
+    """Keep measured questions in file order and use disjoint warmup rows."""
+    raw = Path(path).read_bytes()
+    rows = [json.loads(s) for s in raw.decode("utf-8-sig").splitlines() if s.strip()]
+    count = 100 if ttft else 64
+    if len(rows) < count + 32:
+        raise ValueError(f"need at least {count + 32} training questions")
+    if min(cap, budget, slots, context, width) < 1 or (not ttft and cap != 1):
+        raise ValueError("invalid profile budget or output cap")
+    prompts = []
+    for i, row in enumerate(rows[: count + 32]):
+        text = row.get("question")
+        if (
+            row.get("split", "train") != "train"
+            or not isinstance(text, str)
+            or not text.strip()
+        ):
+            raise ValueError(f"expected a training question at row {i + 1}")
+        ids = tokenizer.apply_chat_template(
+            [{"role": "user", "content": text}],
+            add_generation_prompt=True,
+            tokenize=True,
+            return_dict=False,
+        )
+        if not ids or len(ids) + cap > context:
+            raise ValueError(f"training row {i + 1} does not fit the context")
+        prompts.append({"prompt_token_ids": list(ids)})
+
+    def rounds(items, limit, chunked=False):
+        groups: list[list[dict[str, list[int]]]] = []
+        while items:
+            # Include a small staggered group for mixed batches, then the
+            # full concurrency. The engine chunks large prompt groups.
+            n = min(len(items), limit, slots)
+            if chunked and not groups:
+                n = min(n, 4)
+            if not chunked:
+                while n and sum(len(p["prompt_token_ids"]) for p in items[:n]) > budget:
+                    n -= 1
+            if n == 0:
+                raise ValueError("single prefill exceeds the profile token budget")
+            groups.append(items[:n])
+            items = items[n:]
+        return groups
+
+    measured = rounds(prompts[:count], width if ttft else 4, ttft)
+    warmup = rounds(prompts[count:], min(slots, 16), ttft)
+    print(
+        f"Profile training SHA256={hashlib.sha256(raw).hexdigest()} "
+        f"warmup=32 measured={count} cap={cap} natural_eos={ttft}",
+        flush=True,
+    )
+    return ProfileWorkload(
+        measured[0],
+        cap,
+        len(measured),
+        len(warmup),
+        ignore_eos=not ttft,
+        iteration_prompts=measured,
+        warmup_iteration_prompts=warmup,
+        staggered=ttft,
+        ttft_calibration=ttft,
+        dataset_sha256=hashlib.sha256(raw).hexdigest(),
+    )
+
+
 def prepare_trace_dir(
     dump_dir: str | Path | None = None,
     comm_timing="shared-clock",
@@ -291,12 +358,22 @@ def _run_staggered_round(
                     observations[row.request_id]["finished_ns"] = observed_ns
             returned_token |= bool(output.token_ids)
             if row.finished:
-                if (
-                    len(output.token_ids) != params.max_tokens
-                    or output.finish_reason != "length"
+                size = len(output.token_ids)
+                natural = not getattr(params, "ignore_eos", True)
+                if not (
+                    (size == params.max_tokens and output.finish_reason == "length")
+                    or (
+                        natural
+                        and 1 <= size <= params.max_tokens
+                        and output.finish_reason == "stop"
+                    )
                 ):
                     raise ValueError(
                         "calibration request did not generate the requested length"
+                    )
+                if observations is not None:
+                    observations[row.request_id].update(
+                        output_tokens=size, finish_reason=output.finish_reason
                     )
                 pending.remove(row.request_id)
         if returned_token and split < len(prompts):
@@ -1252,8 +1329,15 @@ def profile_pp_partition(
                 batches = [*workload.warmup_batches(), *measured]
                 if (workload.max_tokens != 1 and not workload.staggered) or any(
                     len(batch) > args.max_num_seqs
-                    or sum(len(p["prompt_token_ids"]) for p in batch)
-                    > args.max_num_batched_tokens
+                    or (
+                        not (
+                            workload.dataset_sha256
+                            and workload.ttft_calibration
+                            and args.enable_chunked_prefill
+                        )
+                        and sum(len(p["prompt_token_ids"]) for p in batch)
+                        > args.max_num_batched_tokens
+                    )
                     for batch in batches
                 ):
                     raise ValueError(
@@ -1539,6 +1623,7 @@ def add_cli_args(parser):
             "Offline default: infer bound mode."
         ),
     )
+    parser.add_argument("--profile-dataset", type=Path)
     parser.add_argument("--input-len", type=int, default=256)
     parser.add_argument(
         "--ttft-calibration",
@@ -1607,7 +1692,31 @@ def run_from_cli_args(args):
         from vllm.engine.arg_utils import EngineArgs
 
         engine_args = EngineArgs.from_cli_args(args)
+    workload = None
+    if getattr(args, "profile_dataset", None):
+        if args.skip_run or (args.staggered_calibration and not args.ttft_calibration):
+            raise ValueError("training rows require live latency or TTFT profiling")
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
+        if not tokenizer.chat_template:
+            from transformers import AutoProcessor
+
+            tokenizer.chat_template = AutoProcessor.from_pretrained(
+                args.model, local_files_only=True
+            ).chat_template
+        workload = chat_workload(
+            args.profile_dataset,
+            tokenizer,
+            context=args.max_model_len,
+            budget=args.max_num_batched_tokens,
+            slots=args.max_num_seqs,
+            width=args.calibration_width or 4,
+            cap=args.output_len,
+            ttft=args.ttft_calibration,
+        )
     return profile_pp_partition(
+        workload=workload,
         dump_dir=args.trace_dir,
         hetero_plan=args.hetero_plan,
         skip_run=args.skip_run,

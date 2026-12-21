@@ -35,7 +35,7 @@ enum Feature {
 };
 }  // namespace
 
-extern "C" int simulate_split(int n, const int* prompts, int output,
+extern "C" int simulate_split(int n, const int* prompts, const int* outputs,
                               int concurrency, int stages, const int* layers,
                               int budget, int slots, int chunk,
                               const double* host, const double* weights,
@@ -59,7 +59,7 @@ extern "C" int simulate_split(int n, const int* prompts, int output,
       for (int i : pipeline.front().sampled) {
         const double visible = now + host[3];
         if (++generated[i] == 1) ttft[i] = visible - sent[i];
-        if (generated[i] == output) {
+        if (generated[i] == outputs[i]) {
           --active;
           ++complete;
           if (issued < n) issue(visible);

@@ -3,11 +3,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Run only in a fresh, private run directory created by vlm_edgeshard.py.
 set -euo pipefail
+# Avoid locale-dependent parsing of shell variables next to Chinese punctuation.
+export LC_ALL=C
 action=$1 host=$2 mode=$3
 run=$(basename "$PWD")
 [[ $run =~ ^vlm-[a-f0-9]{12}$ && $host =~ ^(53|55)$ && $mode =~ ^(local|pair)$ ]]
 [[ $mode == pair || $host == 53 ]]
 entry=examples/online_serving/hetero_pp
+data="$PWD/$entry/data/mixed_v2"
 name="$run-$mode-$host"
 client="$run-eval"
 image=quay.io/ascend/vllm-ascend:v0.23.0-openeuler
@@ -44,7 +47,7 @@ case "$action" in
           --seed 7 --api-port "$api" --master-port 29687 --startup-timeout 900)
     if [[ $mode == pair ]]; then args+=(--peer 141.147.135.55); fi
     if [[ $action == profile ]]; then
-      args+=(--profile --profile-dataset "$PWD/train_600.jsonl")
+      args+=(--profile --profile-dataset "$data/train_600.jsonl")
     fi
     timeout -k 90s 6h bash "$entry/start_hetero_pp_docker.sh" "${args[@]}" 2>&1 | tee "$dir/launch.log"
     ;;
@@ -91,8 +94,8 @@ case "$action" in
   prepare)
     for ((i=0; i<180; i++)); do
       if docker exec "$client" test -f /tmp/evalscope-client/.evalscope-ready 2>/dev/null; then
-        cp eval_400.jsonl client/eval.jsonl
-        tail -n 100 train_600.jsonl >client/warmup.jsonl
+        cp "$data/eval_400.jsonl" client/eval.jsonl
+        tail -n 100 "$data/train_600.jsonl" >client/warmup.jsonl
         exit 0
       fi
       if ((i>6)) && ! docker inspect --format '{{.State.Running}}' "$client" 2>/dev/null | grep -x true >/dev/null; then exit 7; fi

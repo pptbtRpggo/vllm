@@ -942,3 +942,33 @@ def test_shell_and_profile_cannot_be_combined(environment, tmp_path):
         environment, "--profile", "--trace-root", str(tmp_path), "--shell", "--dry-run"
     )
     assert result.returncode != 0
+
+
+def test_pp2_training_mount(environment, tmp_path):
+    environment["TEST_LOCAL_IP"] = "141.147.135.53"
+    source = tmp_path / "train sample.jsonl"
+    source.touch()
+    result = subprocess.run(
+        [
+            "bash",
+            str(SCRIPT),
+            "--pp-size",
+            "2",
+            "--model",
+            environment["TEST_MODEL"],
+            "--devices",
+            "0,2",
+            "--profile",
+            "--profile-dataset",
+            str(source),
+            "--dry-run",
+        ],
+        env=environment,
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=True,
+    )
+    argv = shlex.split(result.stdout)
+    assert f"type=bind,src={source},dst=/work/pp_training.jsonl,readonly" in argv
+    assert argv[argv.index("--profile-dataset") + 1] == "/work/pp_training.jsonl"

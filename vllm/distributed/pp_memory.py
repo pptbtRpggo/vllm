@@ -50,6 +50,8 @@ def observe_worker_memory(worker: Any) -> dict[str, Any]:
     backend = getattr(torch, device.type)
     backend.synchronize(device)
     model = worker.model_runner.model
+    # Even vision blocks named "layers.N" stay on their observed rank.
+    decoder = getattr(model, "language_model", None)
     layers: dict[str, int] = {}
     endpoint = 0
     seen = set()
@@ -61,7 +63,7 @@ def observe_worker_memory(worker: Any) -> dict[str, Any]:
         seen.add(identity)
         size = storage.nbytes()
         match = re.search(r"(?:^|\.)layers\.(\d+)\.", name)
-        if match:
+        if match and (decoder is None or name.startswith("language_model.")):
             index = match.group(1)
             layers[index] = layers.get(index, 0) + size
         else:

@@ -387,7 +387,9 @@ if [[ -n "${PROFILE_CLOSED_LOOP:-}" ]]; then
   [[ -z "${PROFILE_TTFT_CONCURRENCY:-}" && "$PROFILE_CLOSED_LOOP" =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]] || { echo '闭环规划需要独立的 并发数:请求数' >&2; exit 2; }
   IFS=: read -r concurrency requests <<< "$PROFILE_CLOSED_LOOP"
   output_tokens=${PROFILE_OUTPUT_TOKENS:-1}
-  [[ "$output_tokens" =~ ^[1-9][0-9]*$ ]] && ((64 + output_tokens <= ${PROFILE_MAX_MODEL_LEN:-512})) || { echo '固定输出长度超出采集上下文' >&2; exit 2; }
+  if ! [[ "$output_tokens" =~ ^[1-9][0-9]*$ ]] || ((64 + output_tokens > ${PROFILE_MAX_MODEL_LEN:-512})); then
+    echo '固定输出长度超出采集上下文' >&2; exit 2
+  fi
   if ((concurrency < width)); then width=$concurrency; fi
   if ((requests < width)); then width=$requests; fi
   ((width >= 1)) || { echo '闭环采集需要 token budget 至少为 64' >&2; exit 2; }
@@ -415,7 +417,12 @@ TRACE=$(mktemp -d "$TRACE_ROOT/edgeshard_$(date +%Y%m%d_%H%M%S)_XXXXXX")
 echo "本轮结果：$TRACE"
 echo "日志：$TRACE.log"
 echo "计算计时：${PROFILE_COMPUTE_TIMING}（各 stage 一致）"
-echo "1/3 采集各 stage 和链路耗时，每请求固定输出 $output_tokens 个 token"
+if [[ -n "${PROFILE_DATASET:-}" ]]; then
+  calibration+=(--profile-dataset "$PROFILE_DATASET")
+  echo "1/3 采集训练集，输出上限 $output_tokens token"
+else
+  echo "1/3 采集各 stage 和链路耗时，每请求固定输出 $output_tokens 个 token"
+fi
 # 日志放在 trace 目录外，保证 collector 启动前目录为空。
 "$PY" -m vllm.entrypoints.cli.main pp-profile "$MODEL" \
   --hetero-plan "$PLAN" --trace-dir "$TRACE" --collect-only \

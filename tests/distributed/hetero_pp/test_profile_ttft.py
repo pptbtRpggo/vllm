@@ -40,8 +40,9 @@ def test_calibration_covers_neighboring_wide_batches_and_separates_warmup():
     assert {len(p) for p in ids(measured)} == {16, 32, 48, 64}
 
 
-@pytest.mark.parametrize("output_tokens", [1, 3])
+@pytest.mark.parametrize("output_tokens", [1, 3, 4])
 def test_live_capture_to_tail_plan_and_offline_replan(tmp_path, output_tokens):
+    natural = output_tokens == 4
     engine = FixtureEngine()
     llm = engine.llm_engine
     llm.vllm_config.scheduler_config.policy = "fcfs"
@@ -123,7 +124,8 @@ def test_live_capture_to_tail_plan_and_offline_replan(tmp_path, output_tokens):
             r = active[k]
             r.num_computed_tokens += q
             r.output.append(7)
-            done = len(r.output) == output_tokens
+            target = 1 + (r.prompt[0] % output_tokens) if natural else output_tokens
+            done = len(r.output) == target
             result.append(
                 NS(
                     request_id=r.external,
@@ -131,7 +133,9 @@ def test_live_capture_to_tail_plan_and_offline_replan(tmp_path, output_tokens):
                     outputs=[
                         NS(
                             token_ids=r.output[:],
-                            finish_reason="length" if done else None,
+                            finish_reason=("stop" if natural else "length")
+                            if done
+                            else None,
                         )
                     ],
                 )
@@ -143,8 +147,23 @@ def test_live_capture_to_tail_plan_and_offline_replan(tmp_path, output_tokens):
 
     llm.step = step
     trace = tmp_path / "trace"
+    work = None
+    if natural:
+        from vllm.distributed.pp_profile import chat_workload
+
+        train = tmp_path / "train.jsonl"
+        train.write_text(
+            "".join(json.dumps({"question": str(i)}) + "\n" for i in range(132))
+        )
+        tokenizer = NS(
+            apply_chat_template=lambda rows, **kw: [int(rows[0]["content"]), 3]
+        )
+        work = chat_workload(
+            train, tokenizer, context=64, budget=32, slots=2, width=2, cap=4, ttft=True
+        )
     profile_pp_partition(
         dump_dir=trace,
+        workload=work,
         hetero_plan=topology(),
         engine_args=engine_args(),
         llm_factory=lambda: engine,
@@ -175,6 +194,12 @@ def test_live_capture_to_tail_plan_and_offline_replan(tmp_path, output_tokens):
     )
     assert len(report["optimum"]["request_ttft_ms"]) == 18
     assert report["measured_optimal"] is False
+    if natural:
+        assert report["output_tokens"] is None
+        assert report["target_output_lengths"] == [1 + i % 4 for i in range(18)]
+        assert work is not None
+        assert report["dataset_sha256"] == work.dataset_sha256
+        assert report["output_cap"] == 4
     assert all(
         r["samples_with_same_shape"] > 0
         and r["stage_error_predicted_minus_measured_ms"]

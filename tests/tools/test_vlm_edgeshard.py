@@ -25,7 +25,7 @@ def test_valid_plan_and_cards():
 
 
 def test_dispatch(tmp_path, monkeypatch):
-    monkeypatch.setattr(v, "package", lambda: b"test")
+    monkeypatch.setattr(v, "package", lambda step: b"test")
     run = v.Experiment(tmp_path, "53", "55")
     phases = []
     benchmarks = []
@@ -90,3 +90,32 @@ def test_profile_entry(tmp_path, host, mode, devices):
     cmd[2] = "serve"
     call = subprocess.check_output(cmd, cwd=work, env=env, text=True, timeout=10)
     assert "--profile" not in call
+
+
+def test_bundled_data_integrity_without_network(monkeypatch):
+    import hashlib
+    import io
+    import tarfile
+
+    data = b'{"question":"hello"}\n'
+    buf = io.BytesIO()
+    with tarfile.open(mode="w", fileobj=buf) as files:
+        member = tarfile.TarInfo(f"{v.ENTRY}/data/mixed_v2/train_600.jsonl")
+        member.size = len(data)
+        files.addfile(member, io.BytesIO(data))
+    monkeypatch.setattr(
+        v, "HASHES", {"train_600.jsonl": hashlib.sha256(data).hexdigest()}
+    )
+
+    def only_archive(root, *args):
+        assert args[2] == "archive"
+        return buf.getvalue()
+
+    monkeypatch.setattr(v, "git", only_archive)
+    monkeypatch.setattr(
+        v.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([], 0)
+    )
+    assert v.package()
+    monkeypatch.setattr(v, "HASHES", {"train_600.jsonl": "bad"})
+    with pytest.raises(ValueError, match="Unexpected SOW version"):
+        v.package()

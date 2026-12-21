@@ -116,6 +116,7 @@ def build_fixed_block_memory_profile(
     if model.hf_config.architectures not in (
         ["LlamaForCausalLM"],
         ["Qwen2ForCausalLM"],
+        ["Qwen2VLForConditionalGeneration"],
     ):
         raise ValueError("automatic envelope requires supported dense architecture")
     if len(observations) != pp_size:
