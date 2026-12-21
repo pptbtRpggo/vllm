@@ -23,6 +23,7 @@ if __package__:
     from . import vlm_edgeshard as vlm
     from .experiment_github import (
         CODE,
+        PART_SIZE,
         QUEUE,
         RESULTS,
         ApiError,
@@ -36,6 +37,7 @@ else:
     import vlm_edgeshard as vlm
     from experiment_github import (
         CODE,
+        PART_SIZE,
         QUEUE,
         RESULTS,
         ApiError,
@@ -45,7 +47,7 @@ else:
         publish,
     )
 
-VERSION = "api-4"
+VERSION = "api-5"
 POLL = 15
 HEARTBEAT = 60
 LOG = worker.logger
@@ -672,7 +674,11 @@ def backfill(state):
                 ),
             ],
         )
-        LOG.info("Upload only. Leave the experiment window running.")
+        LOG.info(
+            "Upload only. %s, part size %d KiB. Leave the experiment window running.",
+            VERSION,
+            PART_SIZE // 1024,
+        )
         return drain_uploads(api, state)
 
 

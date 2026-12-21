@@ -5,6 +5,7 @@
 import base64
 import hashlib
 import json
+import logging
 import re
 import ssl
 import time
@@ -17,9 +18,10 @@ STATUS = "worker-status"
 RESULTS = "worker-receipts"
 # Keep ordinary experiment outputs directly readable in the repository.
 # Larger objects have an ordered manifest and a local restore tool.
-# Leave room for base64 and JSON. Older workers used 16 MiB parts.
-PART_SIZE = 256 * 1024
+# Bound the encoded request body as well as the unencoded file part.
+PART_SIZE = 32 * 1024
 LEGACY_PART_SIZE = 16 * 1024 * 1024
+LOG = logging.getLogger("experiment-worker")
 
 
 class ApiError(Exception):
@@ -119,6 +121,18 @@ class GitHub:
                     elif exc.headers.get("X-GitHub-Request-Id"):
                         reason = f"GITHUB-{exc.code}"
                     delay = max(60, delay)
+                if method == "POST":
+                    # Never record the URL, headers, response body or file bytes.
+                    resource = path.rsplit("/", 1)[-1]
+                    if resource not in {"blobs", "trees", "commits"}:
+                        resource = "other"
+                    LOG.warning(
+                        "POST %s, body=%d bytes, %s, retry_after=%d s",
+                        resource,
+                        len(req.data or b""),
+                        reason,
+                        int(retry) if retry.isdigit() else 0,
+                    )
                 if reason == "API-RATE-LIMIT":
                     shared = True
                 raise ApiError(
@@ -259,6 +273,7 @@ def publish(api, files, manifest_path, expected=None):
                     raise ApiError("Unexpected remote part size")
             else:
                 raise ApiError("Missing previously published file")
+        total = max(1, (size + block_size - 1) // block_size)
         for index, data in enumerate(chunks(path, block_size)):
             digest.update(data)
             count += len(data)
@@ -269,7 +284,17 @@ def publish(api, files, manifest_path, expected=None):
             if key not in remote:
                 if manifest_path in remote:
                     raise ApiError("Missing previously published part")
-                api.blob(data)
+                if total > 1 and (index % 16 == 0 or index == total - 1):
+                    LOG.info(
+                        "Uploading part %d/%d (%d bytes).", index + 1, total, len(data)
+                    )
+                try:
+                    api.blob(data)
+                except ApiError:
+                    LOG.warning(
+                        "Part %d/%d failed (%d bytes).", index + 1, total, len(data)
+                    )
+                    raise
             entries[key] = sha
             parts.append(key)
         if count != size or fingerprint(path) != initial[name]:

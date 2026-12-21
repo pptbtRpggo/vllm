@@ -157,3 +157,70 @@ def test_new_parts_restore_and_private_receipts(state, monkeypatch):
     assert item[1].with_suffix(".tmp").read_bytes() == b"other process"
     assert sum(".parts/" in k for k in api.tree_map) == 2
     assert not list(w.manual_files(state, {}))
+
+
+def test_exact_profile_size_round_trip(state, monkeypatch, tmp_path):
+    from tools.restore_experiment_files import restore
+
+    api = Repo()
+    path = state / "outbox" / "local-profile-53.tar.gz"
+    data = (bytes(range(251)) * 1000)[:250833]
+    path.write_bytes(data)
+    original = api.data
+    requests: list[int] = []
+
+    def limited(endpoint, method="GET", body=None):
+        if method == "POST":
+            length = len(g.encode(body))
+            requests.append(length)
+            # Artificial request limit, not an assertion about the proxy.
+            if length > 45000:
+                raise g.ApiError("POST HTTP-403", 403, 60)
+        return original(endpoint, method, body)
+
+    monkeypatch.setattr(api, "data", limited)
+    seen: dict = {}
+    list(w.manual_files(state, seen))
+    (item,) = w.manual_files(state, seen)
+    with monkeypatch.context() as old:
+        old.setattr(g, "PART_SIZE", 256 * 1024)
+        with pytest.raises(g.ApiError, match="HTTP-403"):
+            w.send_manual(api, *item)
+    assert not item[1].exists() and not api.writes
+    requests.clear()
+    w.send_manual(api, *item)
+    assert max(requests) <= 45000
+    assert api.writes == 1 and item[1].is_file()
+    assert sum(".parts/" in name for name in api.tree_map) == 8
+    checkout = tmp_path / "checkout"
+    for key, sha in api.tree_map.items():
+        dest = checkout / key
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(api.blobs[sha])
+    (manifest,) = (checkout / "manifests").iterdir()
+    restore(manifest, tmp_path / "restored")
+    assert (tmp_path / "restored" / path.name).read_bytes() == data
+    assert not list(w.manual_files(state, {}))
+
+
+def test_rejected_request_diagnostics_hide_secrets(monkeypatch, caplog):
+    from http.client import HTTPMessage
+    from io import BytesIO
+    from urllib.error import HTTPError
+
+    class Denied:
+        def open(self, req, timeout):
+            headers = HTTPMessage()
+            headers["Retry-After"] = "90"
+            raise HTTPError(
+                "private-url", 403, "denied", headers, BytesIO(b"private-message")
+            )
+
+    monkeypatch.setattr(g.request, "build_opener", lambda *_: Denied())
+    api = g.GitHub("private-token")
+    api.repo = "private-repo"
+    with pytest.raises(g.ApiError) as exc:
+        api.blob(b"private-test")
+    assert exc.value.shared and exc.value.retry == 90
+    assert "POST blobs, body=" in caplog.text and "HTTP-403" in caplog.text
+    assert "private" not in caplog.text and "cHJpdmF0" not in caplog.text
