@@ -110,8 +110,8 @@ New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
 
 $WorkerDir = $StateDir
 if ($AutoUpdate) {
-    # Prepare a new installation first. The local supervisor is not replaced
-    # by a release, and the scheduled task keeps its existing login identity.
+    # The task keeps its launch path. Each idle generation loads the matching
+    # manager from its own verified directory without replacing that path.
     $Folder = & $Python -3 -u (Join-Path $PSScriptRoot "experiment_release.py") --install --state-dir $StateDir
     if ($LASTEXITCODE -ne 0 -or $Folder -cnotmatch '^api-managed-[a-z0-9_-]+$') {
         throw "Auto-update setup failed. Existing task was not replaced."

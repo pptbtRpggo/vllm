@@ -169,6 +169,10 @@ def package(step=None):
     if "eval_400.jsonl" in HASHES:
         files["eval_150.jsonl"], ids = sample_150(files["source.tar"])
         files["sample_ids.json"] = json.dumps(ids).encode()
+    return pack_files(files)
+
+
+def pack_files(files):
     result = io.BytesIO()
     with tarfile.open(fileobj=result, mode="w:gz", compresslevel=3) as archive:
         for name, raw in files.items():
@@ -251,6 +255,17 @@ def validate_job(job):
     """Only allow installed experiments and pinned, local profile receipts."""
     params = job["parameters"]
     keys = {"action", "topology", "stage"}
+    if "source_sha256" in params:
+        if (
+            not job["id"].startswith("job-plan-")
+            or params.get("stage") not in ("profile", "matrix")
+            or not lower_hex(job["commit"], 40)
+            or not lower_hex(params["source_sha256"])
+        ):
+            raise ValueError("Invalid project source pin")
+        keys.add("source_sha256")
+    elif job["commit"] != SOURCE:
+        raise ValueError("Expected the installed source or an explicit source digest")
     if params.get("stage") == "matrix":
         validate_matrix(params)
         keys.update(("runs", "eval_count"))
@@ -274,8 +289,7 @@ def validate_job(job):
         ):
             raise ValueError("Expected a previous job and two profile SHA-256 values")
     if (
-        job["commit"] != SOURCE
-        or set(params) != keys
+        set(params) != keys
         or params["action"] != "vlm_edgeshard"
         or params["topology"] not in ("local", "pair", "both")
         or params["stage"] not in ("check", "profile", "full", "resume", "matrix")
@@ -325,6 +339,140 @@ def installed(directory):
     ):
         raise ValueError("Installed EdgeShard bundle has changed")
     return data
+
+
+def source_entries(raw):
+    """Read regular files from the two project directories without extraction."""
+    entries = {}
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as archive:
+        for info in archive:
+            if info.isdir():
+                continue
+            name = info.name
+            if not info.isfile() or name in entries or not project_file(name):
+                raise ValueError("Unsafe or duplicate project member")
+            mode = "100755" if info.mode & 0o111 else "100644"
+            entries[name] = (mode, archive.extractfile(info).read())
+    return entries
+
+
+def project_file(name):
+    return (
+        name.startswith(("vllm/", ENTRY + "/"))
+        and not set(name).intersection("\\\x00\r\n:")
+        and not {"", ".", "..", ".git"}.intersection(name.split("/"))
+    )
+
+
+def source_digest(entries):
+    """Hash canonical paths, executable bits and bytes, ignoring tar metadata."""
+    rows = [
+        (name, mode, hashlib.sha256(data).hexdigest())
+        for name, (mode, data) in sorted(entries.items())
+    ]
+    return hashlib.sha256(json.dumps(rows, separators=(",", ":")).encode()).hexdigest()
+
+
+def canonical_source(entries):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:") as out:
+        for name, (mode, data) in sorted(entries.items()):
+            if not project_file(name) or mode not in ("100644", "100755"):
+                raise ValueError("Invalid project tree")
+            info = tarfile.TarInfo(name)
+            info.mode = int(mode[-3:], 8)
+            info.size = len(data)
+            out.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def source_for_plan(api, original, commit, digest, check_cancel):
+    """Reuse unchanged files and fetch only public project blobs at the pin."""
+    if __package__:
+        from . import experiment_github as gh
+    else:
+        import experiment_github as gh
+
+    if not lower_hex(commit, 40) or not lower_hex(digest):
+        raise ValueError("Invalid project version")
+
+    def read(path):
+        for attempt in range(3):
+            check_cancel()
+            try:
+                return api.call(path)[0]
+            except gh.ApiError as exc:
+                if attempt == 2 or exc.status not in (0, 502, 503, 504):
+                    raise
+                time.sleep(2**attempt)
+
+    root = f"repos/{gh.CODE}"
+    api.check_private()
+    for base, tip in ((SOURCE, commit), (commit, "ysy%2Fhetero-pp-v023")):
+        comparison = read(f"{root}/compare/{base}...{tip}?per_page=1")
+        if comparison["behind_by"] or comparison["status"] not in (
+            "ahead",
+            "identical",
+        ):
+            raise ValueError("Source outside the vLLM experiment branch")
+    tree = read(f"{root}/git/trees/{commit}?recursive=1")
+    if tree["truncated"]:
+        raise ValueError("Incomplete GitHub source tree")
+    base_files = source_entries(original)
+    by_blob = {gh.blob_id(data): data for _, data in base_files.values()}
+    files = {}
+    total = 0
+    for item in tree["tree"]:
+        path = item["path"]
+        if item["type"] == "tree" or not path.startswith(("vllm/", ENTRY + "/")):
+            continue
+        oid = item["sha"]
+        if (
+            not project_file(path)
+            or path in files
+            or item["type"] != "blob"
+            or item["mode"] not in ("100644", "100755")
+            or not lower_hex(oid, 40)
+            or not 0 <= item["size"] <= 16 * 1024 * 1024
+        ):
+            raise ValueError("Invalid source tree entry")
+        total += item["size"]
+        if total > 128 * 1024 * 1024:
+            raise ValueError("Unexpected source size")
+        if oid not in by_blob:
+            obj = read(f"{root}/git/blobs/{oid}")
+            if obj["sha"] != oid:
+                raise ValueError("Wrong GitHub blob")
+            by_blob[oid] = gh.decode_blob(obj)
+        if len(by_blob[oid]) != item["size"]:
+            raise ValueError("Source file size mismatch")
+        files[path] = item["mode"], by_blob[oid]
+    if source_digest(files) != digest:
+        raise ValueError("Source hash mismatch; deployment blocked")
+    result = canonical_source(files)
+    validate_data(result)
+    return result
+
+
+def updated_bundle(directory, api, job, check_cancel):
+    """Build a job-private source archive without modifying the installed copy."""
+    params = validate_job(job)
+    with tarfile.open(fileobj=io.BytesIO(installed(directory)), mode="r:gz") as pkg:
+        files = {
+            name: pkg.extractfile(name).read()
+            for name in ("source.tar", "eval_150.jsonl", "sample_ids.json")
+        }
+    files["source.tar"] = source_for_plan(
+        api, files["source.tar"], job["commit"], params["source_sha256"], check_cancel
+    )
+    sample, ids = sample_150(files["source.tar"])
+    if sample != files["eval_150.jsonl"] or ids != json.loads(files["sample_ids.json"]):
+        raise ValueError("Frozen evaluation sample changed")
+    files["node.sh"] = (
+        (directory / "vlm_edge_node.sh").read_bytes().replace(b"\r\n", b"\n")
+    )
+    check_cancel()
+    return pack_files(files)
 
 
 def plan_bundle(directory):
@@ -409,6 +557,8 @@ def idle_cards(info):
 class Experiment:
     def __init__(self, state, head, peer, *, job_dir=None):
         self.job_dir = job_dir
+        self.source = SOURCE
+        self.source_sha256 = None
         self.targets = {"53": head, "55": peer}
         self.run = "vlm-" + secrets.token_hex(6)
         self.out = state / "outbox"
@@ -433,7 +583,7 @@ class Experiment:
         print(self.run, phase, details, flush=True)
         record = dict(
             run=self.run,
-            source=SOURCE,
+            source=self.source,
             data=DATA,
             phase=phase,
             timestamp=time.time(),
@@ -445,6 +595,8 @@ class Experiment:
             else HASHES["eval_400.jsonl"],
             **details,
         )
+        if self.source_sha256:
+            record["source_sha256"] = self.source_sha256
         if self.job_dir:
             record["job_id"] = self.job_dir.name
             tmp = self.job_dir / "experiment.tmp"
@@ -853,7 +1005,22 @@ class Experiment:
             runs=params["runs"],
         )
 
-    def execute(self, topology="both", stage="full", bundle=None, resume=None):
+    def execute(
+        self, topology="both", stage="full", bundle=None, resume=None, source_job=None
+    ):
+        if source_job:
+            params = validate_job(source_job)
+            self.source = source_job["commit"]
+            self.source_sha256 = params["source_sha256"]
+            if (
+                self.job_dir is None
+                or self.job_dir.name != source_job["id"]
+                or params["stage"] != stage
+                or params["topology"] != topology
+                or (stage == "matrix" and params != resume)
+                or bundle is not None
+            ):
+                raise ValueError("Source request does not match execution")
         self.eval_count = (resume or {}).get("eval_count", 400)
         modes = tuple(PAIRS) if topology == "both" else (topology,)
         self.status("started", topology=topology, stage=stage)
@@ -864,7 +1031,22 @@ class Experiment:
                 if topology != resume["topology"]:
                     raise ValueError("Conflicting experiment topologies")
             print("Preparing pinned vLLM and SOW files")
-            blob = package(self) if bundle is None else bundle
+            if source_job:
+                if __package__:
+                    from .experiment_api import configure
+                else:
+                    from experiment_api import configure
+
+                self.status("source-verifying")
+                api = configure(self.job_dir.parent, False, "")
+                blob = updated_bundle(
+                    Path(__file__).parent, api, source_job, self.check_cancel
+                )
+                self.status(
+                    "source-verified", bundle_sha256=hashlib.sha256(blob).hexdigest()
+                )
+            else:
+                blob = package(self) if bundle is None else bundle
             if self.eval_count == 150:
                 with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as pkg:
                     sample = pkg.extractfile("eval_150.jsonl").read()
@@ -958,11 +1140,13 @@ def main():
         options = dict(
             topology=params["topology"],
             stage=params["stage"],
-            bundle=(plan_bundle if params["stage"] == "matrix" else installed)(
-                Path(__file__).parent
-            ),
             resume=params if params["stage"] in ("resume", "matrix") else None,
         )
+        if "source_sha256" in params:
+            options["source_job"] = job
+        else:
+            load = plan_bundle if params["stage"] == "matrix" else installed
+            options["bundle"] = load(Path(__file__).parent)
     state.mkdir(parents=True, exist_ok=True)
     # Manual and queued experiments share the same OS lock.
     with (state / "vlm.lock").open("a+b") as lock:

@@ -25,11 +25,32 @@ cmd /c "git pull --ff-only && tools\a.cmd -AutoUpdate"
 
 以后由发布者指定版本，跳板机每 5 分钟通过现有 GitHub API 检查。普通推送不会触发部署。查看私有仓库 `worker-status` 分支下 `worker.json` 的 `release.commit` 确认运行版本。`waiting-for-idle` 表示已下载、等待空闲，`rolled-back` 表示新版本启动检查未通过、旧版本已恢复，`check-failed` 表示检查或下载失败、稍后重试。
 
-1. 发布者先将测试通过的 worker 代码推到 `pptbtRpggo/vllm` 的 `ysy/experiment-queue`。在该提交的仓库根目录执行 `.venv/bin/python tools/experiment_release.py --manifest`，把输出的 JSON 原样写到私有结果仓库 `worker-queue` 分支根目录的 `worker_release.json`。该文件只含提交号和固定文件清单的 SHA256。发布权限应仅授予受信任的维护者。
+1. 发布者先将测试通过的 worker 代码推到 `pptbtRpggo/vllm` 的 `ysy/experiment-queue`。按下表选择命令，把生成的 JSON 原样写到私有结果仓库 `worker-queue` 分支对应文件。该文件只含提交号和固定文件清单的 SHA256。仅向受信任的维护者授予发布和任务写入权限。
 2. 更新器检查提交来自上述分支且包含当前版本，再按提交号下载清单中的 worker 文件并校验内容。实验期间只准备候选版本。当前任务、只读查询及上传全部完成并核验后，旧进程主动退出。切换前再次确认发布记录，取消发布会继续使用旧版。
 3. 新进程先验证 PowerShell 参数、实验包和数据版本，通过后才允许领取任务。启动检查失败会退回原版本，失败版本不重复尝试。修复后发布新提交。已经开始执行的任务失败按原规则记入回执，不自动回滚或重跑。
 
-更新范围限于 worker 运行文件和新实验计划使用的节点启动脚本。续跑仍使用安装时冻结的实验包。常驻更新器本身、安装器、模型、数据及已打包的 vLLM 源码不会随发布替换。要关闭自动更新，等空闲后关闭窗口，执行 `.\tools\a.cmd` 恢复普通 API 安装。
+| 心跳中的更新协议 | 发布命令 | 私有分支中的文件 |
+| --- | --- | --- |
+| 有 `release.commit`，无 `release.protocol` | `.venv/bin/python tools/experiment_release.py --legacy-manifest` | `worker_release.json` |
+| `release.protocol = 2` | `.venv/bin/python tools/experiment_release.py --manifest` | `worker_release_v2.json` |
+
+两种协议均能通过 worker 更新获得按任务选择 vLLM 源码的能力。协议 2 将 `experiment_release.py` 纳入发布校验。任务启动路径固定，每一代从已验证的版本目录加载对应的更新管理逻辑。通过 `release.updater_commit` 可核对使用的版本。启动失败会恢复原版本，安装器和 Windows 登录任务不会被远程替换。
+
+旧安装只读取八个文件，无法替换其固定的启动程序。如需升级更新器本身，等实验、查询和回传结束，使用上面的 `-AutoUpdate` 命令安装一次协议 2。**单独更新实验源码无需这次重装**。要关闭自动更新，等空闲后关闭窗口，执行 `.\tools\a.cmd` 恢复普通 API 安装。
+
+## 为新实验指定 vLLM 源码
+
+在开发机确认心跳 `source_updates = 1`。要测试的提交应已推送到 `ysy/hetero-pp-v023` 且包含原冻结版本。在包含该提交的开发仓库根目录使用完整提交号。以下命令仅在提交计划时使用，跳板机不需要再手动拉代码。
+
+```bash
+git fetch origin ysy/hetero-pp-v023
+rev=$(git rev-parse FETCH_HEAD)
+.venv/bin/python tools/experimentctl.py --repo "$repo" --apply submit job-plan-new-001 plan.json --source "$rev"
+```
+
+仅新建的 `matrix` 和 `profile` 任务支持 `--source`。省略参数沿用冻结版。控制器绑定提交号及源码摘要，跳板机通过 GitHub API 复用未变文件，只读取新增或修改的内容。校验覆盖 `vllm/` 和 `examples/online_serving/hetero_pp/` 的路径、执行权限与文件内容。数据校验失败直接停止。未提交的修改、模型权重、镜像和镜像内编译的扩展不会随包更新。
+
+任务使用固定样本，在独立目录内重新打包为 `source.tar` 和外层 `bundle.tgz`，通过 SSH 传输，校验、解压后启动服务。双机收到同一份包。现有部署和已排队的提交号保持不变。核对心跳 `live.source`、`live.source_sha256` 以及 `source-verified` 和 `uploaded` 回执。需要回到原版本时给新任务省略 `--source` 即可。
 
 ## 从开发机下发实验计划
 

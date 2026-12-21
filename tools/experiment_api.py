@@ -89,10 +89,12 @@ def parse_tasks(raw):
         raise ValueError("Expected jobs and cancel")
     jobs = worker.parse_jobs(json.dumps(spec["jobs"]))
     for job in jobs:
-        if not job["id"].startswith("job-plan-") or job["commit"] != vlm.SOURCE:
+        if not job["id"].startswith("job-plan-"):
             raise ValueError("Plan IDs must use a separate namespace")
         params = job["parameters"]
         if params.get("action") in ACTIONS:
+            if job["commit"] != vlm.SOURCE:
+                raise ValueError("Queries cannot select a different source")
             validate_query(params)
         elif vlm.validate_job(job)["stage"] not in ("matrix", "profile"):
             raise ValueError("Expected a matrix or profile")
@@ -157,7 +159,7 @@ def load_queue(api, etag="", *, edge=False, resume=False, continuation=False):
         if edge or resume or continuation:
             try:
                 vlm.validate_job(job)
-                if params["stage"] == "matrix":
+                if "source_sha256" in params or params["stage"] == "matrix":
                     raise ValueError("Use the project task queue")
                 if (params["stage"] == "resume") != (resume or continuation) or (
                     ("completed" in params) != continuation
@@ -266,7 +268,8 @@ def run_job(folder, job, experiment=None):
                     report = json.loads(receipt.read_text("utf-8"))
                     if (
                         report.get("job_id") != job["id"]
-                        or report.get("source") != vlm.SOURCE
+                        or report.get("source") != job["commit"]
+                        or report.get("source_sha256") != params.get("source_sha256")
                     ):
                         raise ValueError("Wrong experiment receipt")
                     status["experiment"] = report
@@ -357,9 +360,17 @@ def live_snapshot(state, name):
     try:
         receipt = json.loads((state / name / "experiment.json").read_bytes())
         run = receipt["run"]
+        if receipt.get("source_sha256") is not None or receipt["source"] != vlm.SOURCE:
+            job = json.loads((state / name / "request.json").read_bytes())
+            expected = vlm.validate_job(job)["source_sha256"]
+            if (
+                name != job["id"]
+                or job["commit"] != receipt["source"]
+                or expected != receipt.get("source_sha256")
+            ):
+                return None
         if (
             receipt["job_id"] != name
-            or receipt["source"] != vlm.SOURCE
             or not isinstance(run, str)
             or not run.startswith("vlm-")
             or not vlm.lower_hex(run[4:], 12)
@@ -376,6 +387,8 @@ def live_snapshot(state, name):
         return None
     result = {
         "job_id": name,
+        "source": receipt["source"],
+        "source_sha256": receipt.get("source_sha256"),
         "run": run,
         "phase": receipt["phase"],
         "phase_started_at": receipt["timestamp"],
@@ -825,7 +838,8 @@ class Monitor:
             "worker_version": VERSION,
             "fixed_sample_resume": True,
             "project_tasks": 1,
-            "worker_build": "pp-plans-2",
+            "worker_build": "pp-source-3",
+            "source_updates": 1,
             "plans_waiting": [
                 j["id"]
                 for j in self.plan_jobs

@@ -40,8 +40,28 @@ def read_status(repo):
     return json.loads(app.decode_blob(response))
 
 
-def job(name, params):
-    item = {"id": name, "commit": app.vlm.SOURCE, "parameters": params}
+def job(name, params, source=None):
+    if "source_sha256" in params:
+        raise ValueError("Use --source to calculate the digest of a committed tree")
+    if source is not None:
+        if not app.vlm.lower_hex(source, 40):
+            raise ValueError("Expected the full vLLM commit SHA")
+        directory = Path.cwd()
+        app.vlm.git(directory, "merge-base", "--is-ancestor", app.vlm.SOURCE, source)
+        data = app.vlm.git(
+            directory,
+            "-c",
+            "core.autocrlf=false",
+            "archive",
+            "--format=tar",
+            source,
+            "vllm",
+            app.vlm.ENTRY,
+        )
+        app.vlm.validate_data(data)
+        digest = app.vlm.source_digest(app.vlm.source_entries(data))
+        params = dict(params, source_sha256=digest)
+    item = {"id": name, "commit": source or app.vlm.SOURCE, "parameters": params}
     app.parse_tasks(json.dumps({"jobs": [item], "cancel": []}))
     return item
 
@@ -51,6 +71,16 @@ def change(repo, *, item=None, cancel=None):
     status = read_status(repo)
     if status.get("project_tasks") != 1:
         raise ValueError("Waiting for a compatible worker heartbeat")
+    if item and "source_sha256" in item["parameters"]:
+        if status.get("source_updates") != 1:
+            raise ValueError("Wait for the versioned source worker before submitting")
+        sha = item["commit"]
+        if not app.vlm.lower_hex(sha, 40):
+            raise ValueError("Invalid project source")
+        branch = "ysy%2Fhetero-pp-v023"
+        compare = api(app.CODE, f"/compare/{sha}...{branch}?per_page=1")
+        if compare["behind_by"] or compare["status"] not in ("ahead", "identical"):
+            raise ValueError("Publish the project revision to ysy/hetero-pp-v023 first")
     path = "/contents/" + app.TASKS
     prior = api(repo, f"{path}?ref={app.QUEUE}", missing=True)
     spec = json.loads(app.decode_blob(prior)) if prior else {"jobs": [], "cancel": []}
@@ -96,6 +126,7 @@ def main():
     commands.add_parser("status")
     submit = commands.add_parser("submit")
     submit.add_argument("id")
+    submit.add_argument("--source", help="Pin a full ysy/hetero-pp-v023 commit")
     submit.add_argument("plan", help="JSON file or - for a generated plan from stdin")
     query = commands.add_parser("query")
     query.add_argument("id")
@@ -121,7 +152,7 @@ def main():
             params = json.loads(
                 sys.stdin.read() if args.plan == "-" else Path(args.plan).read_bytes()
             )
-        request = {"item": job(args.id, params)}
+        request = {"item": job(args.id, params, getattr(args, "source", None))}
     if args.apply:
         print(change(args.repo, **request))
     else:

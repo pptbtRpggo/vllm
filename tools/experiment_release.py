@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Opt-in Windows worker releases. This local supervisor never updates itself."""
+"""Load the verified update manager for each generation after an idle handoff."""
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import shutil
 import subprocess
@@ -18,9 +19,9 @@ else:
     import experiment_api as app
 
 BRANCH = "ysy/experiment-queue"
-RELEASE = "worker_release.json"
+RELEASE = "worker_release_v2.json"
 CHECK_SECONDS = 300
-FILES = (
+LEGACY_FILES = (
     "experiment_api.py",
     "experiment_github.py",
     "run_experiment_queue.py",
@@ -30,24 +31,28 @@ FILES = (
     "experiment_status.sh",
     "recent_experiments.sh",
 )
+MANAGER = "experiment_release.py"
+FILES = (*LEGACY_FILES, MANAGER)
+PROTOCOL = 2
 ROOT = Path(__file__).resolve().parent
 BUNDLE = f"vlm-{app.vlm.SOURCE}"
 PINS = {"source": app.vlm.SOURCE, "data": app.vlm.DATA, "sample": app.vlm.SAMPLE_SHA}
 
 
-def digest(files):
+def digest(files, names=FILES):
     hashes = {
         name: hashlib.sha256(files[name].replace(b"\r\n", b"\n")).hexdigest()
-        for name in FILES
+        for name in names
     }
     return hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
 
 
-def manifest():
+def manifest(*, legacy=False):
     """Compute the release identifier from Git objects, not working-tree edits."""
     rev = app.vlm.git(ROOT, "rev-parse", "HEAD").decode().strip()
-    files = {n: app.vlm.git(ROOT, "show", f"{rev}:tools/{n}") for n in FILES}
-    return {"commit": rev, "sha256": digest(files)}
+    names = LEGACY_FILES if legacy else FILES
+    files = {n: app.vlm.git(ROOT, "show", f"{rev}:tools/{n}") for n in names}
+    return {"commit": rev, "sha256": digest(files, names)}
 
 
 def validate(record):
@@ -98,7 +103,7 @@ def install(state):
     record = manifest()
     with tempfile.TemporaryDirectory(dir=state) as temp:
         dest = Path(temp)
-        for name in (*FILES, "experiment_release.py"):
+        for name in FILES:
             shutil.copyfile(ROOT / name, dest / name)
         copy_bundle(state / "api-worker", dest)
         verify(dest, record)
@@ -145,7 +150,12 @@ def stage(api, home, current, candidate):
 
 
 def report(session, current, status, target=None):
-    payload = {"commit": current["commit"], "state": status}
+    payload = {
+        "commit": current["commit"],
+        "updater_commit": current["commit"],
+        "protocol": PROTOCOL,
+        "state": status,
+    }
     if target:
         payload["target"] = target["commit"]
     try:
@@ -261,14 +271,45 @@ def monitor(api, home, session, proc, current):
     return None
 
 
+def load_manager(home, record):
+    """Only select a verified sibling updater, never a queue-specified path."""
+    directory = location(home, record)
+    verify(directory, record)
+    path = directory / MANAGER
+    if path.read_bytes() == (ROOT / MANAGER).read_bytes():
+        return sys.modules[__name__]
+    name = "pp_manager_" + record["commit"]
+    if __package__:
+        name = __package__ + "." + name
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Cannot load the approved update manager")
+    manager = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(manager)
+    if (
+        manager.PROTOCOL != PROTOCOL
+        or manager.PINS != PINS
+        or manager.BRANCH != BRANCH
+        or manager.RELEASE != RELEASE
+        or manager.FILES != FILES
+        or not all(
+            callable(getattr(manager, n)) for n in ("start", "monitor", "report")
+        )
+    ):
+        raise ValueError("Incompatible update manager")
+    return manager
+
+
 def supervise(api, home, state):
+    """Keep the launch path and recovery protocol stable across generations."""
     current = validate(json.loads((home / "active.json").read_bytes()))
     target = current
     while target:
         with tempfile.TemporaryDirectory(dir=home) as temp:
             session = Path(temp)
             try:
-                proc = start(home, state, session, target)
+                manager = load_manager(home, target)
+                proc = manager.start(home, state, session, target)
             except Exception as exc:
                 if target == current:
                     raise
@@ -279,19 +320,21 @@ def supervise(api, home, state):
             if target != current:
                 app.save_verification(home / "active.json", target)
                 current = target
-            report(session, current, "running")
+            manager.report(session, current, "running")
             (session / "go").touch()
-            target = monitor(api, home, session, proc, current)
+            target = manager.monitor(api, home, session, proc, current)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", type=Path)
-    parser.add_argument("--manifest", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--manifest", action="store_true")
+    modes.add_argument("--legacy-manifest", action="store_true")
     parser.add_argument("--install", action="store_true")
     args = parser.parse_args()
-    if args.manifest:
-        print(json.dumps(manifest()))
+    if args.manifest or args.legacy_manifest:
+        print(json.dumps(manifest(legacy=args.legacy_manifest)))
         return
     if not args.state_dir:
         parser.error("Missing worker state directory")

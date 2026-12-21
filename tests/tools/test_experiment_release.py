@@ -69,7 +69,8 @@ def test_allowlist_and_local_bundle(base):
     folder = release.location(home, candidate)
     assert api.requests == list(release.FILES)
     assert api.preflights == 2
-    assert not (folder / "experiment_release.py").exists()
+    assert (folder / release.MANAGER).read_bytes() == api.files[release.MANAGER]
+    assert (home / release.MANAGER).read_bytes() == api.files[release.MANAGER]
     assert app.vlm.installed(folder) == b"local test bundle"
     assert json.loads((home / "active.json").read_bytes()) == current
     (folder / "experiment_api.py").write_bytes(b"changed")
@@ -109,6 +110,55 @@ def test_private_approval_cannot_specify_commands():
     api.private = False
     with pytest.raises(app.ApiError):
         release.approved(api)
+
+
+def test_versioned_manager_owns_next_update_after_idle(base, state, monkeypatch):
+    home, current = base
+    api = Releases()
+    before = (home / release.MANAGER).read_bytes()
+    api.files[release.MANAGER] += b"""
+def monitor(api, home, session, proc, current):
+    assert (session / "go").exists()
+    (home / "new-manager-seen").write_text(current["commit"])
+    return None
+"""
+    api.record["sha256"] = release.digest(api.files)
+    release.stage(api, home, current, api.record)
+    manager = release.load_manager(home, api.record)
+    assert not (home / "new-manager-seen").exists()
+    monkeypatch.setattr(release, "start", lambda *_: object())
+    monkeypatch.setattr(manager, "start", lambda *_: object())
+    original = release.load_manager
+    monkeypatch.setattr(
+        release,
+        "load_manager",
+        lambda path, r: manager if r == api.record else original(path, r),
+    )
+    monkeypatch.setattr(release, "monitor", lambda *_: api.record)
+    release.supervise(api, home, state)
+    assert (home / "new-manager-seen").read_text() == api.record["commit"]
+    assert (home / release.MANAGER).read_bytes() == before
+    assert json.loads((home / "active.json").read_bytes()) == api.record
+
+
+def test_manager_incompatible_or_changed_is_not_activated(base, state, monkeypatch):
+    home, current = base
+    api = Releases()
+    api.files[release.MANAGER] += b"\nPROTOCOL = 99\n"
+    api.record["sha256"] = release.digest(api.files)
+    release.stage(api, home, current, api.record)
+    attempts = []
+    monkeypatch.setattr(release, "start", lambda *args: attempts.append(args[-1]))
+    monkeypatch.setattr(
+        release, "monitor", lambda *_: api.record if len(attempts) == 1 else None
+    )
+    release.supervise(api, home, state)
+    assert attempts == [current, current]
+    assert json.loads((home / "active.json").read_bytes()) == current
+    folder = release.location(home, api.record)
+    (folder / release.MANAGER).write_bytes(b"raise AssertionError('not loaded')")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        release.load_manager(home, api.record)
 
 
 def test_idle_requires_verified_results_and_released_locks(state):
