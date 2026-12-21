@@ -186,6 +186,15 @@ def lower_hex(value, length=64):
     )
 
 
+def valid_parent(name):
+    return (
+        isinstance(name, str)
+        and name.startswith("job-")
+        and 5 <= len(name) <= 66
+        and not set(name).difference("abcdefghijklmnopqrstuvwxyz0123456789-")
+    )
+
+
 def validate_job(job):
     """Only allow installed experiments and pinned, local profile receipts."""
     params = job["parameters"]
@@ -194,14 +203,14 @@ def validate_job(job):
         keys.update(("resume_from", "archives"))
         if type(params.get("eval_count")) is int and params["eval_count"] == 150:
             keys.add("eval_count")
+            if "completed" in params:
+                keys.add("completed")
+                validate_completed(params["completed"])
         digests = params.get("archives")
         parent = params.get("resume_from")
         if (
             params.get("topology") != "both"
-            or not isinstance(parent, str)
-            or not parent.startswith("job-")
-            or not 5 <= len(parent) <= 66
-            or set(parent).difference("abcdefghijklmnopqrstuvwxyz0123456789-")
+            or not valid_parent(parent)
             or not isinstance(digests, dict)
             or digests.keys() != PAIRS.keys()
             or not all(lower_hex(d) for d in digests.values())
@@ -216,6 +225,28 @@ def validate_job(job):
     ):
         raise ValueError("Invalid installed EdgeShard job")
     return params
+
+
+def validate_completed(completed, plans=None):
+    """Only allow explicit prior jobs and checksums for known measurement groups."""
+    allowed = {
+        f"{mode}-{label}-{width}"
+        for mode in PAIRS
+        for label, _, widths in cases(mode, plans[mode] if plans else None)
+        for width in widths
+    }
+    if not isinstance(completed, dict) or not completed:
+        raise ValueError("Missing completed groups")
+    for parent, groups in completed.items():
+        if (
+            not valid_parent(parent)
+            or not isinstance(groups, dict)
+            or not groups
+            or not groups.keys() <= allowed
+            or not all(lower_hex(d) for d in groups.values())
+        ):
+            raise ValueError("Invalid or duplicate completed group")
+        allowed.difference_update(groups)
 
 
 def prepare(directory):
@@ -428,6 +459,9 @@ class Experiment:
             self.status("client-preparing", logs=logs)
         else:
             self.status(key + "-starting", layers=split, logs=logs)
+            # Wait before starting either host. Otherwise the ready probe may
+            # time out while the head waits for the old TCP sockets to close.
+            self.node("53", mode, "wait-ports", timeout=160)
         try:
             for host in hosts:
                 args = (
@@ -575,6 +609,67 @@ class Experiment:
             }
         self.status("profiles-reused", parent=parent, archives=params["archives"])
 
+    def _verify_receipt(self, expected, phase, **fields):
+        path = self.out / f"{expected['run']}-{phase}.json"
+        record = json.loads(path.read_bytes())
+        required = dict(expected, phase=phase, **fields)
+        if any(record.get(k) != val for k, val in required.items()):
+            raise ValueError(f"Incompatible receipt: {expected['job_id']} {phase}")
+
+    def verified_groups(self, params):
+        """Skip only measured groups from a matching fixed-sample experiment."""
+        completed = params["completed"]
+        validate_completed(completed, self.plans)
+        reused = {}
+        for parent, groups in completed.items():
+            previous = self.out.parent / parent / "experiment.json"
+            report = json.loads(previous.read_bytes())
+            run = report["run"]
+            if (
+                self.eval_count != 150
+                or not run.startswith("vlm-")
+                or not lower_hex(run[4:], 12)
+                or report["phase"] not in ("failed", "needs-review", "finished")
+                or report["job_id"] != parent
+            ):
+                raise ValueError("Incompatible previous experiment")
+            expected = dict(
+                job_id=parent,
+                run=run,
+                source=SOURCE,
+                data=DATA,
+                plans=self.plans,
+                npus=self.devices,
+                eval_count=150,
+                eval_sha256=SAMPLE_SHA,
+            )
+
+            self._verify_receipt(
+                expected,
+                "profiles-reused",
+                parent=params["resume_from"],
+                archives=params["archives"],
+            )
+            for group, digest in groups.items():
+                for stage, n in (("warmup", 100), ("eval", 150)):
+                    self._verify_receipt(
+                        expected,
+                        f"{group}-{stage}-done",
+                        counts_verified=True,
+                        progress=dict(
+                            source="summary", completed=n, success=n, failed=0
+                        ),
+                    )
+                self._verify_receipt(
+                    expected, group + "-recorded", counts_verified=True
+                )
+                archive = self.out / f"{run}-{group}-53.tar.gz"
+                if hashlib.sha256(archive.read_bytes()).hexdigest() != digest:
+                    raise ValueError(f"Archive mismatch: {parent} {group}")
+                reused[group] = dict(job_id=parent, run=run, sha256=digest)
+        self.status("groups-reused", groups=reused)
+        return reused
+
     def bench(self, mode, label, width):
         key = f"{mode}-{label}-{width}"
         self.status(key + "-started")
@@ -639,9 +734,17 @@ class Experiment:
             if stage == "profile":
                 self.status("profile-complete")
                 return
+            reused = (
+                self.verified_groups(resume) if resume and "completed" in resume else {}
+            )
             with self.running("local", "client"):
                 for mode, plan in self.plans.items():
                     for label, split, widths in cases(mode, plan):
+                        widths = [
+                            c for c in widths if f"{mode}-{label}-{c}" not in reused
+                        ]
+                        if not widths:
+                            continue
                         with self.running(mode, "serve", split):
                             for width in widths:
                                 self.bench(mode, label, width)
@@ -654,6 +757,7 @@ class Experiment:
             self.status(
                 "needs-review" if self.unverified else "finished",
                 unverified=self.unverified,
+                reused=reused,
             )
         except BaseException as exc:
             self.status(

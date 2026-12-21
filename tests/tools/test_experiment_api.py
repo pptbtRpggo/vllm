@@ -36,6 +36,7 @@ class Repo(g.GitHub):
         self.jobs = [JOB]
         self.edge_jobs = []
         self.resume_jobs = []
+        self.continue_jobs = []
         self.blobs = {}
         self.tree_map = {}
         self.beats = []
@@ -46,6 +47,12 @@ class Repo(g.GitHub):
 
     def contents(self, branch, path, etag=""):
         if branch == g.QUEUE:
+            if path == "edgeshard_continue_queue.json":
+                if not self.continue_jobs:
+                    raise g.ApiError("missing", 404)
+                return (
+                    None if etag else response(g.encode(self.continue_jobs))
+                ), "continue"
             if path == "edgeshard_resume_queue.json":
                 if not self.resume_jobs:
                     raise g.ApiError("missing", 404)
@@ -466,6 +473,40 @@ def test_only_updated_worker_claims_resumes():
     del params["archives"]["local"]
     with pytest.raises(g.ApiError, match="preset"):
         w.load_queue(api, resume=True)
+
+
+def test_fixed_sample_continuation_is_separate_from_legacy_queue(state):
+    api = edge_repo("resume")
+    job = api.edge_jobs.pop()
+    params = job["parameters"]
+    params.update(
+        resume_from="job-profile",
+        archives={"local": "a" * 64, "pair": "b" * 64},
+        eval_count=150,
+        completed={"job-old": {"local-equal-8": "c" * 64}},
+    )
+    api.continue_jobs = [job]
+    m = w.Monitor(api, state, Immediate())
+    assert m.snapshot()["fixed_sample_resume"] is True
+    assert m.ready_jobs(0, False) == []
+    assert m.ready_jobs(0, True) == [job]
+    (state / job["id"]).mkdir()
+    assert m.ready_jobs(0, True) == []
+    api.resume_jobs = [job]
+    with pytest.raises(g.ApiError, match="preset"):
+        w.load_queue(api, resume=True)
+    for bad in [
+        {},
+        {"../job-old": {}},
+        {"job-old": {"local-edge-8": "c" * 64}},
+        {"job-old": {"pair-equal-64": "bad"}},
+    ]:
+        params["completed"] = bad
+        with pytest.raises(g.ApiError, match="preset"):
+            w.load_queue(api, continuation=True)
+    params.pop("completed")
+    with pytest.raises(g.ApiError, match="preset"):
+        w.load_queue(api, continuation=True)
 
 
 def test_edge_waits_for_manual_run_and_deduplicates(state, monkeypatch):

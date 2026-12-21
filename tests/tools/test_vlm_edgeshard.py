@@ -415,3 +415,128 @@ def test_fixed150_guard(tmp_path, monkeypatch):
     job["parameters"]["eval_count"] = 151
     with pytest.raises(ValueError):
         v.validate_job(job)
+
+
+def test_fixed_sample_resume_only_missing_groups(tmp_path, monkeypatch):
+    monkeypatch.setattr(v, "SAMPLE_SHA", hashlib.sha256(b"test").hexdigest())
+    parent = tmp_path / "job-previous"
+    parent.mkdir()
+    previous = v.Experiment(tmp_path, "53", "55", job_dir=parent)
+    run = v.Experiment(tmp_path, "53", "55")
+    params: dict = dict(
+        resume_from="job-profile",
+        archives={"local": "a" * 64, "pair": "b" * 64},
+        eval_count=150,
+        completed={parent.name: {}},
+    )
+    for exp in (previous, run):
+        exp.plans = {"local": "27,1", "pair": "27,1"}
+        exp.devices = {"local": {"53": "3,5"}, "pair": {"53": "3", "55": "3"}}
+    previous.eval_count = 150
+    previous.status(
+        "profiles-reused", parent="job-profile", archives=params["archives"]
+    )
+    for c in (8, 12, 16, 24):
+        name = f"local-equal-{c}"
+        for part, n in (("warmup", 100), ("eval", 150)):
+            previous.status(
+                f"{name}-{part}-done",
+                counts_verified=True,
+                progress=dict(source="summary", completed=n, success=n, failed=0),
+            )
+        previous.status(name + "-recorded", counts_verified=True)
+        previous.publish(name + "-53.tar.gz", name.encode())
+        params["completed"][parent.name][name] = hashlib.sha256(
+            name.encode()
+        ).hexdigest()
+    previous.status("failed", failed_step="local-serve-27-1-starting")
+    bundle = io.BytesIO()
+    with tarfile.open(fileobj=bundle, mode="w:gz") as ar:
+        for name, data in (("eval_150.jsonl", b"test"), ("sample_ids.json", b"[]")):
+            item = tarfile.TarInfo(name)
+            item.size = len(data)
+            ar.addfile(item, io.BytesIO(data))
+    launched = []
+    measured = []
+
+    @contextmanager
+    def launch(mode, action, split=v.EQUAL):
+        if action == "serve":
+            launched.append((mode, split))
+        yield
+
+    monkeypatch.setattr(run, "upload", lambda *_: None)
+    monkeypatch.setattr(run, "resume_profiles", lambda *_: None)
+    monkeypatch.setattr(run, "running", launch)
+    monkeypatch.setattr(run, "bench", lambda *args: measured.append(args))
+    monkeypatch.setattr(run, "archive", lambda *_: None)
+    run.execute(stage="resume", bundle=bundle.getvalue(), resume=params)
+    assert launched == [("local", "27,1"), ("pair", "14,14"), ("pair", "27,1")]
+    assert measured == [
+        ("local", "edge", 12),
+        ("local", "edge", 24),
+        ("pair", "equal", 8),
+        ("pair", "equal", 12),
+        ("pair", "equal", 64),
+        ("pair", "equal", 96),
+        ("pair", "edge", 12),
+        ("pair", "edge", 96),
+    ]
+    assert (
+        len(json.loads((run.out / f"{run.run}-finished.json").read_bytes())["reused"])
+        == 4
+    )
+    run.devices["pair"]["55"] = "4"
+    with pytest.raises(ValueError, match="receipt"):
+        run.verified_groups(params)
+    run.devices["pair"]["55"] = "3"
+    previous.publish("local-equal-8-53.tar.gz", b"changed")
+    with pytest.raises(ValueError, match="Archive mismatch"):
+        run.verified_groups(params)
+    previous.status("local-equal-8-eval-done", counts_verified=False)
+    previous.status("failed", failed_step="local-serve-27-1-starting")
+    with pytest.raises(ValueError, match="receipt"):
+        run.verified_groups(params)
+
+
+@pytest.mark.parametrize("mode", ["local", "pair"])
+def test_port_drain_distinguishes_wait_from_permanent_conflict(tmp_path, mode):
+    work = tmp_path / "vlm-0123456789ab"
+    work.mkdir()
+    ss = work / "ss"
+    ss.write_text(
+        '#!/bin/sh\necho "$@" >>calls\n'
+        "if [ ! -f seen ] || [ -f busy ]; then\n"
+        '  touch seen; echo "TIME-WAIT 0 0 127.0.0.1:18087 other"\nfi\n'
+    )
+    sleep = work / "sleep"
+    sleep.write_text("#!/bin/sh\nexit 0\n")
+    for path in (ss, sleep):
+        path.chmod(0o755)
+    node = Path(v.__file__).with_name("vlm_edge_node.sh")
+    cmd = ["bash", str(node), "wait-ports", "53", mode]
+    env = dict(os.environ, PATH=f"{work}:{os.environ['PATH']}")
+    subprocess.run(cmd, cwd=work, env=env, timeout=10, check=True)
+    calls = (work / "calls").read_text().splitlines()
+    assert len(calls) == 2
+    assert all("-tan" in call and ":18087" in call for call in calls)
+    assert (":29687" in calls[0]) == (mode == "pair")
+    (work / "busy").touch()
+    rc = subprocess.run(cmd, cwd=work, env=env, timeout=10).returncode
+    assert rc == 5
+
+
+def test_port_failure_does_not_launch_or_stop_any_service(tmp_path, monkeypatch):
+    run = v.Experiment(tmp_path, "53", "55")
+
+    def reject(host, mode, action, timeout):
+        assert (host, mode, action) == ("53", "pair", "wait-ports")
+        raise subprocess.CalledProcessError(5, action)
+
+    monkeypatch.setattr(run, "node", reject)
+    monkeypatch.setattr(v.subprocess, "Popen", lambda *a, **kw: pytest.fail("started"))
+    with (
+        pytest.raises(subprocess.CalledProcessError),
+        run.running("pair", "serve", "27,1"),
+    ):
+        pytest.fail("unexpected service")

@@ -161,6 +161,14 @@ py -3 .\tools\restore_experiment_files.py C:\receipts\manifests\清单.json C:\r
 
 若旧任务在等待双机 worker 退出时失败，两份采样均已完成但没有开始压测，可以将新任务放在同一私有分支的 `edgeshard_resume_queue.json`。旧版不会领取。保留原任务目录和 outbox。使用新的任务 ID，参数为 `action=vlm_edgeshard`、`topology=both`、`stage=resume`、`resume_from`（原任务 ID）和 `archives`（`local` 与 `pair` 分别为原单机采样包和双机 53 诊断包的 SHA-256）。校验失败或原卡不可用时停止，不会自动重采或换卡。
 
+## 固定 150 条样本的断点续跑
+
+新版心跳带有 `fixed_sample_resume: true`。仅新版会读取私有 `worker-queue` 分支中的 `edgeshard_continue_queue.json`。升级前先等旧窗口空闲，按 Ctrl+C 关闭，再按上方「可选的自动更新」安装一次。保留原来的本地任务目录和 outbox。
+
+新任务沿用原 `resume` 参数和两份 profile 的 SHA-256，增加 `eval_count=150` 和 `completed`。后者按旧任务 ID、组名、实测归档的 SHA-256 逐级填写，如 `{"job-previous":{"local-equal-8":"对应的64位小写摘要"}}`。列全已验证组，不能重复。只接受相同数据、卡号、分层、采样包及固定样本，且预热 100 条、正式 150 条全部成功并已归档的组。核对失败会中止。核对成功后查看 `groups-reused.json`，整套分层都已测完时连服务也会跳过。
+
+切换服务前主端会等待旧连接释放，包括 TIME_WAIT。单机检查 API 端口 18087，双机还检查主端口 29687。最多等待 120 秒，超时保留诊断，不终止占用端口的进程。
+
 ## 可选的手工入口
 
 保留原有 API 常驻窗口。在跳板机的 worker 仓库另开 PowerShell 运行以下命令。

@@ -18,6 +18,24 @@ model=/ssd1/models/Qwen2-VL-7B-Instruct
 if [[ $host == 55 ]]; then model=/home/models/Qwen2-VL-7B-Instruct; fi
 api=18087
 case "$action" in
+  wait-ports)
+    # The launcher probes with bind() without SO_REUSEADDR. A listener-only
+    # check misses TIME_WAIT left behind by the previous service.
+    [[ $host == 53 ]] || exit 2
+    filter="sport = :$api"
+    if [[ $mode == pair ]]; then filter+=" or sport = :29687"; fi
+    for ((i=0; i<=40; i++)); do
+      sockets=$(ss -H -tan "$filter")
+      [[ -n "$sockets" ]] || exit 0
+      if ((i == 0 || i == 40)); then
+        echo "Waiting for head TCP ports ($filter), attempt $i/40" >&2
+        awk '{print $1, $4}' <<<"$sockets" | sort | uniq -c >&2
+      fi
+      if ((i < 40)); then sleep 3; fi
+    done
+    echo "Experiment port still in use after 120s. Nothing started." >&2
+    exit 5
+    ;;
   check)
     ip -o -4 addr show | grep -F " 141.147.135.$host/" >/dev/null
     [[ -r "$model/config.json" ]] && grep -q Qwen2VLForConditionalGeneration "$model/config.json" || exit 3

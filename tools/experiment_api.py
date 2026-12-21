@@ -81,15 +81,17 @@ def protect(value, decrypt=False):
         ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(dst.data))
 
 
-def load_queue(api, etag="", *, edge=False, resume=False):
+def load_queue(api, etag="", *, edge=False, resume=False, continuation=False):
     # Keep older workers polling their original queue during rollout.
     path = "edgeshard_queue.json" if edge else "experiment_queue.json"
     if resume:
         path = "edgeshard_resume_queue.json"
+    if continuation:
+        path = "edgeshard_continue_queue.json"
     try:
         obj, new_tag = api.contents(QUEUE, path, etag)
     except ApiError as exc:
-        if not (edge or resume) or exc.status != 404:
+        if not (edge or resume or continuation) or exc.status != 404:
             raise
         return [], ""
     if obj is None:
@@ -99,10 +101,12 @@ def load_queue(api, etag="", *, edge=False, resume=False):
     for job in jobs:
         params = job["parameters"]
         action = params.get("action")
-        if edge or resume:
+        if edge or resume or continuation:
             try:
                 vlm.validate_job(job)
-                if (params["stage"] == "resume") != resume:
+                if (params["stage"] == "resume") != (resume or continuation) or (
+                    ("completed" in params) != continuation
+                ):
                     raise ValueError("Wrong EdgeShard queue")
             except ValueError as exc:
                 raise ApiError(
@@ -517,6 +521,8 @@ class Monitor:
         self.edge_jobs = []
         self.resume_tag = ""
         self.resume_jobs = []
+        self.continue_tag = ""
+        self.continue_jobs = []
         self.local_jobs = []
         self.release: dict = {}
         preset = Path(__file__).with_name("once-150.json")
@@ -582,8 +588,19 @@ class Monitor:
         if resume_jobs is not None:
             self.resume_jobs = resume_jobs
             self.resume_tag = resume_tag
+        if free_experiment:
+            jobs, tag = load_queue(self.api, self.continue_tag, continuation=True)
+            if jobs is not None:
+                self.continue_jobs = jobs
+                self.continue_tag = tag
         ready = []
-        for job in self.local_jobs + self.jobs + self.resume_jobs + self.edge_jobs:
+        for job in (
+            self.local_jobs
+            + self.jobs
+            + self.continue_jobs
+            + self.resume_jobs
+            + self.edge_jobs
+        ):
             query = job["parameters"]["action"] in ACTIONS
             if not (free_queries if query else free_experiment):
                 continue
@@ -723,6 +740,7 @@ class Monitor:
         phase = "running" if active else "uploading" if self.sending else "idle"
         payload = {
             "worker_version": VERSION,
+            "fixed_sample_resume": True,
             "vlm_source": vlm.SOURCE,
             "state": phase,
             "updated_at": worker.now(),
