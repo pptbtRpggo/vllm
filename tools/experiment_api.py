@@ -11,6 +11,7 @@ import logging
 import os
 import stat
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from logging.handlers import RotatingFileHandler
@@ -42,7 +43,7 @@ else:
         publish,
     )
 
-VERSION = "api-1"
+VERSION = "api-2"
 POLL = 15
 HEARTBEAT = 60
 LOG = worker.logger
@@ -176,6 +177,8 @@ def run_job(folder, job):
                 str(folder / "request.json"),
                 str(folder),
             ]
+            if job["parameters"]["action"] == "recent_experiments":
+                cmd.append("-ModelPaths")
             code = worker.stream_handler(cmd, folder, log)
         status.update(status="passed" if code == 0 else "failed", exit_code=code)
     except Exception as exc:
@@ -191,6 +194,30 @@ def regular(path):
     return stat.S_ISREG(info.st_mode) and not (
         getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
     )
+
+
+def model_snapshot(state):
+    """Run the installed read-only probe once, independent of the poller."""
+    outbox = state / "outbox"
+    if not (state / "api-settings.json").is_file() or not outbox.is_dir():
+        raise ApiError("Install the private API worker first")
+    check_outbox(outbox)
+    with tempfile.TemporaryDirectory(prefix="models-", dir=state) as tmp:
+        folder = Path(tmp)
+        job = {"id": folder.name, "parameters": {"action": "recent_experiments"}}
+        worker.write_json(folder / "request.json", job)
+        worker.write_json(folder / "status.json", {"id": folder.name})
+        status = run_job(folder, job)
+        log = folder / "run.log"
+        if not log.is_file() or not log.stat().st_size:
+            raise ApiError("No model report. Check PowerShell and OpenSSH.")
+        report = outbox / (folder.name + ".log")
+        log.rename(report)
+        print("Report queued for private upload:", report)
+        if status["status"] != "passed":
+            print("Incomplete report. Check each host's result.")
+            return 1
+        return 0
 
 
 def pending_jobs(state):
@@ -249,16 +276,20 @@ def send_manual(api, path, marker, signature):
     return path.name, rev
 
 
-def manual_files(state, seen):
-    # The local operator alone selects data. No queued path, recursion, links,
-    # automatic walk of old repositories, or deletion after upload.
-    outbox = state / "outbox"
+def check_outbox(outbox):
     if (
         getattr(outbox.lstat(), "st_file_attributes", 0)
         & stat.FILE_ATTRIBUTE_REPARSE_POINT
         or outbox.is_symlink()
     ):
         raise ApiError("Outbox must be a local directory")
+
+
+def manual_files(state, seen):
+    # No queued path, recursion, links, automatic walk of old repositories,
+    # or deletion after upload.
+    outbox = state / "outbox"
+    check_outbox(outbox)
     for path in sorted(outbox.iterdir()):
         if (
             path.name.startswith((".", "~"))
@@ -473,10 +504,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", type=Path, required=True)
     parser.add_argument("--setup", action="store_true")
+    parser.add_argument("--models-once", action="store_true")
     parser.add_argument("--renew", action="store_true")
     parser.add_argument("--proxy", default="")
     args = parser.parse_args()
     state = args.state_dir.resolve()
+    if args.models_once:
+        return model_snapshot(state)
     state.mkdir(parents=True, exist_ok=True)
     with (state / "worker.lock").open("a+b") as lock:
         try:

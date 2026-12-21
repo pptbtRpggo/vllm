@@ -3,7 +3,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$Source,
     [Parameter(Mandatory = $true)][string]$Request,
-    [Parameter(Mandatory = $true)][string]$ResultDir
+    [Parameter(Mandatory = $true)][string]$ResultDir,
+    [switch]$ModelPaths
 )
 
 $ErrorActionPreference = "Stop"
@@ -58,13 +59,15 @@ switch ($Job.parameters.action) {
         if ($Recent) {
             # The installed probe runs on the host. Never fetch or execute a queued script.
             $Activity = Get-Content -LiteralPath (Join-Path $PSScriptRoot "recent_experiments.sh") -Encoding ASCII
+            $RemoteProbe = "tr -d '\015' | timeout 20s sh -s"
+            if ($ModelPaths) { $RemoteProbe += " -- --models" }
         }
         else {
             $Probe = 'hostname; lscpu | awk -F: ''/^CPU\(s\):|^Model name:/ {print}''; free -h; if command -v npu-smi >/dev/null 2>&1; then timeout 15s npu-smi info; else ls -l /dev/davinci[0-9]*; exit 2; fi'
         }
         $Failed = $false
         $Targets = @(@{ alias = "experiment-head"; address = "141.147.135.53" })
-        if (!$Recent) {
+        if (!$Recent -or $ModelPaths) {
             $Targets += @{ alias = "experiment-peer"; address = "141.147.135.63" }
         }
         if ($Recent -or $Job.parameters.include_55 -eq $true) {
@@ -79,7 +82,7 @@ switch ($Job.parameters.action) {
                 continue
             }
             if ($Recent) {
-                $Activity | & $Ssh @Options $Login "tr -d '\015' | timeout 15s sh -s"
+                $Activity | & $Ssh @Options $Login $RemoteProbe
             }
             else {
                 & $Ssh -n @Options $Login $Probe
