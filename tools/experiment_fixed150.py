@@ -5,6 +5,7 @@
 import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -22,7 +23,7 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
-def preset(state, run):
+def preset(state, run, *, stopped=False):
     folder = state / OLD
     job = read(folder / "request.json")
     params = api.vlm.validate_job(job)
@@ -31,7 +32,7 @@ def preset(state, run):
     if (
         job["id"] != OLD
         or status["id"] != OLD
-        or status["status"] != "running"
+        or status["status"] != ("failed" if stopped else "running")
         or status["worker_version"] != "api-6"
         or (state / NEW).exists()
         or params.get("resume_from") != "job-vlm-edge-014"
@@ -73,8 +74,71 @@ def wait_first(box, run):
         raise SystemExit("Missing first archive. Nothing stopped.")
 
 
+def recover(state):
+    """Run a foreground worker only after the old benchmark has exited."""
+    if (state / NEW).exists():
+        raise SystemExit("016 already claimed. No second launch.")
+    launch = state / "task-launch.json"
+    original = launch.read_bytes()
+    record = read(state / OLD / "experiment.json")
+    run = record["run"]
+    if not run.startswith("vlm-") or not api.vlm.lower_hex(run[4:], 12):
+        raise SystemExit("Invalid retired run")
+    if not upgrade.ready(state, run, OLD, retiring=True):
+        raise SystemExit("A job is still active. Nothing stopped.")
+    job = preset(state, run, stopped=True)
+    config = read(launch)
+    if Path(config["repo"]) == state / "api-worker":
+        updated = upgrade.prepare(state, original)
+    else:
+        existing = Path(config["repo"])
+        if existing.parent != state or not existing.name.startswith("api-7-"):
+            raise SystemExit("Unknown installation")
+        updated = upgrade.prepare(
+            state, (existing / "previous-launch.json").read_bytes()
+        )
+    dest = Path(json.loads(updated)["repo"])
+    api.worker.write_json(dest / "once-150.json", [job])
+    with upgrade.exclusive(state / "vlm.lock"):
+        if launch.read_bytes() != original or not upgrade.ready(
+            state, run, OLD, retiring=True
+        ):
+            raise SystemExit("Worker changed. No action.")
+        if upgrade.worker_running(state):
+            print("Waiting for the idle worker to exit. Ctrl+C in OLD window only.")
+            try:
+                upgrade.task("stop")
+            except subprocess.SubprocessError:
+                print("Close old idle worker window. Keep this one open.")
+            while upgrade.worker_running(state):
+                if (state / NEW).exists():
+                    raise SystemExit("016 already running.")
+                time.sleep(1)
+        with upgrade.exclusive(state / "worker.lock"):
+            if (state / NEW).exists() or launch.read_bytes() != original:
+                raise SystemExit("Already switched.")
+            upgrade.replace(launch, updated)
+    print("Starting api-7 with 016, 150 samples. Keep this window open.")
+    raise SystemExit(
+        subprocess.call(
+            [
+                sys.executable,
+                "-u",
+                str(dest / "experiment_api.py"),
+                "--state-dir",
+                str(state),
+            ],
+            cwd=dest,
+        )
+    )
+
+
 def main():
     state = Path(os.environ["LOCALAPPDATA"]) / "vllm-experiment-worker"
+    if sys.argv[1:] == ["--recover"]:
+        with upgrade.exclusive(state / "fixed150-recovery.lock"):
+            recover(state)
+        return
     box = state / "outbox"
     with upgrade.exclusive(state / "fixed150.lock"):
         run, job = upgrade.progress.active_run(box)
