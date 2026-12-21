@@ -24,7 +24,7 @@ git pull --ff-only
 .\tools\u.cmd
 ```
 
-新版补传窗口第一行包含 `api-5, part size 32 KiB`。旧版补传进程需要单独退出后再启动新版，保留原实验窗口。遇到 403 时，查看补传日志中失败的是文件分块、目录树还是提交。
+新版补传窗口第一行包含 `api-6, part size 32 KiB`。旧版补传进程需要单独退出后再启动新版，保留原实验窗口。遇到 403 时，查看补传日志中失败的是文件分块、目录树还是提交。
 
 补传只读取已完成的任务回执和 outbox 中写完的文件。它不启动实验、不改运行状态、不调用 SSH 和 Docker，也不重装常驻程序。它优先上传推荐分层和小文件。每份文件读回并校验后才写入本地确认记录。遇到单文件错误时，其他文件照常上传。服务端明确要求等待或限流时，会暂停整个上传队列。
 
@@ -81,7 +81,7 @@ py -3 .\tools\restore_experiment_files.py C:\receipts\manifests\清单.json C:\r
 
 ## 自动执行 Qwen2-VL 的 EdgeShard 实验
 
-按开头步骤安装一次，心跳显示 `api-5` 和 `vlm_source` 后，跳板机会在登录状态下自动领取私有分支 `worker-queue` 的 `edgeshard_queue.json`。跳板机需要能免交互 SSH 到实验机。每轮无需再打开窗口。安装时会固定源码、数据和执行脚本。运行时只校验并使用本地安装包，更新实验代码需要重新安装。
+按开头步骤安装一次，心跳显示 `api-6` 和 `vlm_source` 后，跳板机会在登录状态下自动领取私有分支 `worker-queue` 的 `edgeshard_queue.json`。跳板机需要能免交互 SSH 到实验机。每轮无需再打开窗口。安装时会固定源码、数据和执行脚本。运行时只校验并使用本地安装包，更新实验代码需要重新安装。
 
 该文件是独立的 JSON 数组。每个任务使用一个两份队列中都没有用过的 ID，commit 必须等于心跳中的 vlm_source。只允许以下固定参数。
 
@@ -92,6 +92,10 @@ py -3 .\tools\restore_experiment_files.py C:\receipts\manifests\清单.json C:\r
 | stage | check（只校验安装包）、profile（只采样并推荐分层）、full（采样后再跑均分和推荐分层的压测） |
 
 每次只运行一个实验。先用 npu-smi 选择空闲卡，再逐卡用服务镜像验证设备初始化和张量计算。可用卡不足会保存检查日志并退出。手工入口和自动任务共用本地锁。
+
+双机采样时，53 正常结束并读出推荐分层后，控制器主动关闭本轮 55 的后台 worker。采样期间每分钟检查一次两端的日志，内容变化时回传末尾 4 KiB，结束后再回传完整文件。
+
+若旧任务在等待双机 worker 退出时失败，两份采样均已完成但没有开始压测，可以将新任务放在同一私有分支的 `edgeshard_resume_queue.json`。旧版不会领取。保留原任务目录和 outbox。使用新的任务 ID，参数为 `action=vlm_edgeshard`、`topology=both`、`stage=resume`、`resume_from`（原任务 ID）和 `archives`（`local` 与 `pair` 分别为原单机采样包和双机 53 诊断包的 SHA-256）。校验失败或原卡不可用时停止，不会自动重采或换卡。
 
 ## 可选的手工入口
 

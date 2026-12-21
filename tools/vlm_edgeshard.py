@@ -89,15 +89,39 @@ def package(step=None):
     return result.getvalue()
 
 
+def lower_hex(value, length=64):
+    return (
+        isinstance(value, str)
+        and len(value) == length
+        and not set(value).difference("0123456789abcdef")
+    )
+
+
 def validate_job(job):
-    """Only the installed experiment with these two explicit choices is allowed."""
+    """Only allow installed experiments and pinned, local profile receipts."""
     params = job["parameters"]
+    keys = {"action", "topology", "stage"}
+    if params.get("stage") == "resume":
+        keys.update(("resume_from", "archives"))
+        digests = params.get("archives")
+        parent = params.get("resume_from")
+        if (
+            params.get("topology") != "both"
+            or not isinstance(parent, str)
+            or not parent.startswith("job-")
+            or not 5 <= len(parent) <= 66
+            or set(parent).difference("abcdefghijklmnopqrstuvwxyz0123456789-")
+            or not isinstance(digests, dict)
+            or digests.keys() != PAIRS.keys()
+            or not all(lower_hex(d) for d in digests.values())
+        ):
+            raise ValueError("Expected a previous job and two profile SHA-256 values")
     if (
         job["commit"] != SOURCE
-        or set(params) != {"action", "topology", "stage"}
+        or set(params) != keys
         or params["action"] != "vlm_edgeshard"
         or params["topology"] not in ("local", "pair", "both")
-        or params["stage"] not in ("check", "profile", "full")
+        or params["stage"] not in ("check", "profile", "full", "resume")
     ):
         raise ValueError("Invalid installed EdgeShard job")
     return params
@@ -135,6 +159,41 @@ def layers(raw):
     return ",".join(map(str, counts))
 
 
+def read_profile(path, mode, digest):
+    """Read a verified head archive without extracting files or running old code."""
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError(f"Profile archive mismatch for {mode}")
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
+
+        def read(name):
+            (item,) = (m for m in archive if m.isfile() and m.name.endswith("/" + name))
+            return json.load(archive.extractfile(item))
+
+        receipt = read("profile_exit.json")
+        manifest = read("profile_manifest.json")
+        plan = read("recommended_hetero_plan.json")
+    hosts = ["53", "55" if mode == "pair" else "53"]
+    workload = manifest["workload"]
+    if (
+        receipt["role"] != "head"
+        or receipt["returncode"] != 0
+        or receipt["profile_and_planning_completed"] is not True
+        or manifest["complete"] is not True
+        or manifest["transport"] != "native_hccl"
+        or workload["dataset_sha256"] != HASHES["train_600.jsonl"]
+        or workload["max_tokens"] != 1
+        or [s["node_ip"] for s in plan["stages"]]
+        != [f"141.147.135.{host}" for host in hosts]
+        or [s["npu_core_fraction"] for s in plan["stages"]] != ["1/7", "1/14"]
+    ):
+        raise ValueError(f"Incomplete or incompatible {mode} profile")
+    digests = [r["checkpoint_sha256"] for r in manifest["startup_reports"]]
+    if len(digests) != 2 or len(set(digests)) != 1 or not lower_hex(digests[0]):
+        raise ValueError("Inconsistent checkpoint in profile")
+    return layers(json.dumps(plan)), digests[0]
+
+
 def cases(mode, plan):
     pairs = PAIRS[mode]
     yield "equal", EQUAL, sorted({c for pair in pairs for c in pair})
@@ -162,6 +221,7 @@ class Experiment:
         self.work.mkdir()
         self.devices = {}
         self.plans = {}
+        self.checkpoint = None
         self.unverified = []
 
     def publish(self, key, data):
@@ -250,6 +310,8 @@ class Experiment:
                 args = (
                     "" if action == "client" else self.devices[mode][host] + " " + split
                 )
+                if action == "serve" and self.checkpoint:
+                    args += " " + self.checkpoint
                 cmd = f"cd {self.run} && bash node.sh {action} {host} {mode} {args}"
                 log = self.work / f"{key}-{host}.log"
                 with log.open("wb") as output:
@@ -261,15 +323,33 @@ class Experiment:
                     )
                     procs[host] = (proc, log)
             if action == "profile":
+                # Only the head writes the plan. The headless MP peer can wait
+                # forever for another RPC until we stop our own container.
+                head = procs["53"][0]
                 deadline = time.monotonic() + 3900
-                while any(proc.poll() is None for proc, _ in procs.values()):
-                    if any(p.poll() not in (None, 0) for p, _ in procs.values()):
-                        break
+                next_update = 0
+                last = {}
+                while head.poll() is None:
+                    if "55" in procs and procs["55"][0].poll() not in (None, 0):
+                        raise RuntimeError(key + " peer failed")
+                    if time.monotonic() >= next_update:
+                        for host, (_, log) in procs.items():
+                            try:
+                                with log.open("rb") as reader:
+                                    reader.seek(max(0, log.stat().st_size - 4096))
+                                    tail = reader.read(4096)
+                            except OSError:
+                                continue
+                            if tail and last.get(host) != tail:
+                                self.publish(log.stem + "-tail.log", tail)
+                                last[host] = tail
+                        next_update = time.monotonic() + 60
                     if time.monotonic() > deadline:
                         raise TimeoutError(key)
                     time.sleep(3)
-                if any(p.poll() != 0 for p, _ in procs.values()):
-                    raise RuntimeError(key + " failed")
+                for host, (proc, _) in procs.items():
+                    if proc.poll() not in (None, 0):
+                        raise RuntimeError(key + " failed on " + host)
             else:
                 self.node(
                     "53",
@@ -281,7 +361,7 @@ class Experiment:
                     raise RuntimeError(key + " exited early")
             yield
         finally:
-            for host, (proc, log) in procs.items():
+            for host, (proc, log) in reversed(procs.items()):
                 try:
                     self.node(host, mode, stop)
                 except (OSError, subprocess.SubprocessError):
@@ -297,11 +377,19 @@ class Experiment:
             if not clean:
                 raise RuntimeError("Cleanup not confirmed for " + key)
 
-    def select_devices(self, host, mode):
+    def select_devices(self, host, mode, required=None):
         count = 2 if mode == "local" else 1
         info = self.node(host, mode, "check")
         selected = []
-        for card in idle_cards(info):
+        available = idle_cards(info)
+        cards = available if required is None else required.split(",")
+        if required is not None and (
+            len(cards) != count
+            or len(set(cards)) != count
+            or not set(cards).issubset(available)
+        ):
+            raise RuntimeError(f"Profile devices unavailable on {host}: {required}")
+        for card in cards:
             key = f"{mode}-probe-{host}-{card}.log"
             try:
                 raw = self.node(host, mode, "probe", card, timeout=150)
@@ -330,6 +418,36 @@ class Experiment:
         for host in hosts:
             self.archive(host, mode + "-profile", f"results/{mode}/profile-14-14")
 
+    def resume_profiles(self, params):
+        """Recover both plans before allocating a service or launching EvalScope."""
+        parent = params["resume_from"]
+        report = json.loads((self.out.parent / parent / "experiment.json").read_bytes())
+        run = report["run"]
+        if (
+            not run.startswith("vlm-")
+            or not lower_hex(run[4:], 12)
+            or report["job_id"] != parent
+            or report["source"] != SOURCE
+            or report["data"] != DATA
+            or report["phase"] != "failed"
+            or report["failed_step"] != "pair-profiling"
+        ):
+            raise ValueError("Expected a failed paired profile before benchmarking")
+        for mode, kind in (("local", "profile"), ("pair", "diagnostics")):
+            archive = self.out / f"{run}-{mode}-{kind}-53.tar.gz"
+            plan, checkpoint = read_profile(archive, mode, params["archives"][mode])
+            if self.checkpoint and checkpoint != self.checkpoint:
+                raise ValueError("Local and paired profiles used different weights")
+            self.checkpoint = checkpoint
+            self.plans[mode] = plan
+        for mode in PAIRS:
+            hosts = ("53", "55") if mode == "pair" else ("53",)
+            self.devices[mode] = {
+                host: self.select_devices(host, mode, report["npus"][mode][host])
+                for host in hosts
+            }
+        self.status("profiles-reused", parent=parent, archives=params["archives"])
+
     def bench(self, mode, label, width):
         key = f"{mode}-{label}-{width}"
         self.status(key + "-started")
@@ -349,7 +467,7 @@ class Experiment:
             self.unverified.append(key)
         self.status(key + "-recorded", counts_verified=ok)
 
-    def execute(self, topology="both", stage="full", bundle=None):
+    def execute(self, topology="both", stage="full", bundle=None, resume=None):
         modes = tuple(PAIRS) if topology == "both" else (topology,)
         self.status("started", topology=topology, stage=stage)
         try:
@@ -359,8 +477,12 @@ class Experiment:
                 self.status("deploy-" + host)
                 self.upload(host, blob)
             self.status("uploaded", sha256=hashlib.sha256(blob).hexdigest())
-            for mode in modes:
-                self.profile(mode)
+            if stage == "resume":
+                self.status("verifying-profiles")
+                self.resume_profiles(resume)
+            else:
+                for mode in modes:
+                    self.profile(mode)
             if stage == "profile":
                 self.status("profile-complete")
                 return
@@ -418,6 +540,7 @@ def main():
             topology=params["topology"],
             stage=params["stage"],
             bundle=installed(Path(__file__).parent),
+            resume=params if params["stage"] == "resume" else None,
         )
     state.mkdir(parents=True, exist_ok=True)
     # Manual and queued experiments share the same OS lock.

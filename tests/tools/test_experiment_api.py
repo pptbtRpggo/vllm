@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Exercise the Windows worker's protocol without credentials or a network."""
 
-import base64
+import binascii
 import hashlib
 import json
 from concurrent.futures import Future
@@ -25,7 +25,7 @@ def response(data):
         "size": len(data),
         "sha": g.blob_id(data),
         "encoding": "base64",
-        "content": base64.encodebytes(data).decode(),
+        "content": binascii.b2a_base64(data).decode(),
         "type": "file",
     }
 
@@ -35,6 +35,7 @@ class Repo(g.GitHub):
         self.repo = "test/vllm-experiment-results"
         self.jobs = [JOB]
         self.edge_jobs = []
+        self.resume_jobs = []
         self.blobs = {}
         self.tree_map = {}
         self.beats = []
@@ -45,6 +46,12 @@ class Repo(g.GitHub):
 
     def contents(self, branch, path, etag=""):
         if branch == g.QUEUE:
+            if path == "edgeshard_resume_queue.json":
+                if not self.resume_jobs:
+                    raise g.ApiError("missing", 404)
+                return (
+                    None if etag else response(g.encode(self.resume_jobs))
+                ), "resume"
             if path == "edgeshard_queue.json":
                 if not self.edge_jobs:
                     raise g.ApiError("missing", 404)
@@ -80,7 +87,7 @@ class Repo(g.GitHub):
             assert path.startswith("git/blobs/")
             return response(self.blobs[path.split("/")[-1]])
         if path == "git/blobs":
-            raw = base64.b64decode(body["content"])
+            raw = binascii.a2b_base64(body["content"])
             self.blobs[g.blob_id(raw)] = raw
             return {"sha": g.blob_id(raw)}
         if path == "git/trees":
@@ -294,7 +301,7 @@ def test_status_uses_previous_sha(monkeypatch):
     [(path, method, body)] = requests
     assert path == "contents/worker.json" and method == "PUT"
     assert body["sha"] == "old" and body["branch"] == "worker-status"
-    assert json.loads(base64.b64decode(body["content"])) == {"state": "idle"}
+    assert json.loads(binascii.a2b_base64(body["content"])) == {"state": "idle"}
 
 
 def github_headers():
@@ -440,6 +447,25 @@ def test_edge_revision_and_queue():
     api.edge_jobs[0]["commit"] = "b" * 40
     with pytest.raises(g.ApiError, match="preset"):
         w.load_queue(api, edge=True)
+
+
+def test_only_updated_worker_claims_resumes():
+    api = edge_repo("resume")
+    params = api.edge_jobs[0]["parameters"]
+    params.update(
+        resume_from="job-original", archives={"local": "a" * 64, "pair": "b" * 64}
+    )
+    with pytest.raises(g.ApiError, match="preset"):
+        w.load_queue(api, edge=True)
+    api.resume_jobs, api.edge_jobs = api.edge_jobs, []
+    assert w.load_queue(api, resume=True)[0] == api.resume_jobs
+    params["resume_from"] = "../job-other"
+    with pytest.raises(g.ApiError, match="preset"):
+        w.load_queue(api, resume=True)
+    params["resume_from"] = "job-original"
+    del params["archives"]["local"]
+    with pytest.raises(g.ApiError, match="preset"):
+        w.load_queue(api, resume=True)
 
 
 def test_edge_waits_for_manual_run_and_deduplicates(state, monkeypatch):

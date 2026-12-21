@@ -47,7 +47,7 @@ else:
         publish,
     )
 
-VERSION = "api-5"
+VERSION = "api-6"
 POLL = 15
 HEARTBEAT = 60
 LOG = worker.logger
@@ -76,13 +76,15 @@ def protect(value, decrypt=False):
         ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(dst.data))
 
 
-def load_queue(api, etag="", *, edge=False):
+def load_queue(api, etag="", *, edge=False, resume=False):
     # Keep older workers polling their original queue during rollout.
     path = "edgeshard_queue.json" if edge else "experiment_queue.json"
+    if resume:
+        path = "edgeshard_resume_queue.json"
     try:
         obj, new_tag = api.contents(QUEUE, path, etag)
     except ApiError as exc:
-        if not edge or exc.status != 404:
+        if not (edge or resume) or exc.status != 404:
             raise
         return [], ""
     if obj is None:
@@ -92,9 +94,11 @@ def load_queue(api, etag="", *, edge=False):
     for job in jobs:
         params = job["parameters"]
         action = params.get("action")
-        if edge:
+        if edge or resume:
             try:
                 vlm.validate_job(job)
+                if (params["stage"] == "resume") != resume:
+                    raise ValueError("Wrong EdgeShard queue")
             except ValueError as exc:
                 raise ApiError(
                     "Invalid job. Use the installed EdgeShard preset"
@@ -410,6 +414,8 @@ class Monitor:
         self.jobs = []
         self.edge_tag = ""
         self.edge_jobs = []
+        self.resume_tag = ""
+        self.resume_jobs = []
         saved = list(worker.local_statuses(state))
         self.done = {path.parent.name for path, _ in saved}
         self.seen = {}
@@ -456,12 +462,16 @@ class Monitor:
         if edge_jobs is not None:
             self.edge_jobs = edge_jobs
             self.edge_tag = edge_tag
+        resume_jobs, resume_tag = load_queue(self.api, self.resume_tag, resume=True)
+        if resume_jobs is not None:
+            self.resume_jobs = resume_jobs
+            self.resume_tag = resume_tag
         if not self.last_poll:
             LOG.info("Queue online. Version %s.", VERSION)
         self.last_poll = worker.now()
         if self.running:
             return
-        for job in self.jobs + self.edge_jobs:
+        for job in self.jobs + self.resume_jobs + self.edge_jobs:
             name = job["id"]
             folder = self.state / name
             if name in self.done or folder.exists():

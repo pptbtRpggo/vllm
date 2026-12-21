@@ -86,6 +86,10 @@ print("NPU_OPEN_OK")' 2>&1; then
           --block-size 128 --num-gpu-blocks-override 3072
           --seed 7 --api-port "$api" --master-port 29687 --startup-timeout 900)
     if [[ $mode == pair ]]; then args+=(--peer 141.147.135.55); fi
+    if [[ -n "${6:-}" ]]; then
+      [[ $action == serve && $6 =~ ^[a-f0-9]{64}$ ]] || exit 2
+      args+=(--expected-checkpoint-sha256 "$6")
+    fi
     if [[ $action == profile ]]; then
       args+=(--profile --profile-dataset "$data/train_600.jsonl")
     fi
