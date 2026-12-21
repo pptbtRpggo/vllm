@@ -1,0 +1,50 @@
+# Windows 实验任务与数据回传
+
+## 在跳板机启用
+
+适用于一台 Windows 跳板机、一个登录账户和一个常驻窗口。需要 Python 3.9 或更高版本及 Windows 的 `py` 启动器。等待旧窗口空闲后按 Ctrl+C，在 `vllm-experiment-worker` 目录执行
+
+```powershell
+git pull --ff-only
+.\tools\a.cmd
+```
+
+如果访问 GitHub 需要指定代理，在第二条命令后加 `-ApiProxy http://代理主机:端口`。运行时只使用 HTTPS API，Git 的代理设置不会自动传给 Python。未显式设置时使用已保存的代理或 Python 默认代理。
+
+首次在本机隐藏输入 GitHub PAT。令牌所属账号须拥有私有仓库 `vllm-experiment-results`，该仓库需要 Contents 读写权限。不要把令牌放进命令、仓库或日志。通过队列读取、回执分支读取和首次心跳写入检查后，程序使用当前 Windows 用户的 DPAPI 加密保存令牌。换令牌时用 `.\tools\a.cmd -Renew`。
+
+安装会更新原来的 `vLLM Experiment Worker` 登录任务并立即启动。只需在更新代码时再次安装。旧版 Git 入口仍保留，运行旧安装器会切回 Git 模式。
+
+## 查看状态与结果
+
+私有仓库需要提前准备好以下三个分支。该模式只使用这三个分支，不扫描旧仓库中积压的文件。
+
+| 分支 | 文件 | 含义 |
+| --- | --- | --- |
+| `worker-queue` | `experiment_queue.json` | 每 15 秒检查一次，通过 ETag 跳过未变化的内容 |
+| `worker-status` | `worker.json` | 正常时约每 60 秒更新心跳，附 UTC 时间、当前任务、上个任务、待回传任务及错误 |
+| `worker-receipts` | `results/`、`data/`、`manifests/` | 任务回执、完整日志、可选 TTFT 文件、手动数据与校验清单 |
+
+队列是 JSON 数组。每项包含唯一的 `id`（例如 `job-smoke-010`）、`commit`（代码分支上的 40 位提交号）和 `parameters` 对象。仅支持已安装的 `smoke`、`inventory` 和 `recent_experiments` 三种 `action`。只有 `inventory` 允许额外的布尔参数 `include_55`。程序不执行队列里的任意命令，也不从远端加载执行脚本。
+
+本机单实例串行领任务。已保存任务或已有远端回执的 ID 不会重跑。异常退出时，未完成任务记作 `interrupted` 并回传。需要再执行时使用新 ID。任务结果为 `passed`、`failed` 或 `interrupted`。窗口显示 `Verified` 才表示文件已从远端读回并通过核验。断网保留本地数据，恢复后自动重试上传。
+
+## 手动回传实验数据
+
+把已经写完的文件移到下列目录。目录内的普通文件会自动上传到私有仓库，上传后保留原件。不要放入密钥或无关文件。
+
+```text
+%LOCALAPPDATA%\vllm-experiment-worker\outbox
+```
+
+只读顶层文件。多个文件可先打包。大文件复制时先用 `.part` 扩展名，复制完成后再改回原名。符号链接、子目录、隐藏名称和临时后缀会跳过。每个文件按内容的 SHA-256 分开存储，修改后上传为新版本。
+
+单个文件超过 16 MiB 会按顺序分块。还原时使用 `worker-receipts` 的原始文件，检出时关闭自动换行转换。将下面的清单路径替换为实际路径，输出目录不要有同名文件。
+
+```powershell
+py -3 .\tools\restore_experiment_files.py C:\receipts\manifests\清单.json C:\restored
+```
+
+脚本按清单还原每个文件并核对字节数和 SHA-256。任务回执也可以使用 `results\任务ID.manifest.json` 核验。
+
+常驻日志位于 `%LOCALAPPDATA%\vllm-experiment-worker\worker.log`。启动失败看同目录的 `scheduler-error.log`。若出现 `PROXY-CONNECT-403`，说明代理拒绝建立连接。`GITHUB-403` 表示返回了含 GitHub 请求编号的拒绝响应。`HTTP-403` 的来源尚不能确定。

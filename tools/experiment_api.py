@@ -1,0 +1,524 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Fixed-action Windows experiment worker, using only HTTPS for GitHub."""
+
+import argparse
+import ctypes
+import getpass
+import hashlib
+import json
+import logging
+import os
+import stat
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from urllib.parse import quote
+
+if __package__:
+    from . import run_experiment_queue as worker
+    from .experiment_github import (
+        CODE,
+        QUEUE,
+        RESULTS,
+        ApiError,
+        GitHub,
+        decode_blob,
+        fingerprint,
+        publish,
+    )
+else:
+    import run_experiment_queue as worker
+    from experiment_github import (
+        CODE,
+        QUEUE,
+        RESULTS,
+        ApiError,
+        GitHub,
+        decode_blob,
+        fingerprint,
+        publish,
+    )
+
+VERSION = "api-1"
+POLL = 15
+HEARTBEAT = 60
+LOG = worker.logger
+ACTIONS = {"smoke", "inventory", "recent_experiments"}
+
+
+def protect(value, decrypt=False):
+    """Current Windows user DPAPI, no plaintext credentials in task arguments."""
+    if os.name != "nt":
+        raise ApiError("Install this worker on Windows")
+    from ctypes import wintypes
+
+    class Blob(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("data", ctypes.c_void_p)]
+
+    buf = ctypes.create_string_buffer(value)
+    src, dst = Blob(len(value), ctypes.addressof(buf)), Blob()
+    dll = ctypes.WinDLL("crypt32", use_last_error=True)
+    fn = dll.CryptUnprotectData if decrypt else dll.CryptProtectData
+    if not fn(ctypes.byref(src), None, None, None, None, 1, ctypes.byref(dst)):
+        raise ApiError("Windows credential storage failed. Check the Windows account.")
+    try:
+        return ctypes.string_at(dst.data, dst.size)
+    finally:
+        ctypes.memset(dst.data, 0, dst.size)
+        ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(dst.data))
+
+
+def load_queue(api, etag=""):
+    obj, new_tag = api.contents(QUEUE, "experiment_queue.json", etag)
+    if obj is None:
+        return None, etag
+    api.check_private()
+    jobs = worker.parse_jobs(decode_blob(obj))
+    for job in jobs:
+        params = job["parameters"]
+        action = params.get("action")
+        allowed = {"action", "include_55"} if action == "inventory" else {"action"}
+        if (
+            not isinstance(action, str)
+            or action not in ACTIONS
+            or set(params) - allowed
+            or type(params.get("include_55", False)) is not bool
+        ):
+            raise ApiError("Invalid job. Only installed actions are supported")
+    return jobs, new_tag
+
+
+def configure(state, setup, proxy, renew=False):
+    path = state / "api-settings.json"
+    cfg = json.loads(path.read_text("utf-8")) if path.exists() else {}
+    if not cfg and not setup:
+        raise ApiError("Run tools\\a.cmd first")
+    if not cfg or renew:
+        if not sys.stdin.isatty():
+            raise ApiError("Use a local terminal for setup")
+        token = getpass.getpass(
+            "GitHub PAT for the private results repo (hidden): "
+        ).strip()
+    else:
+        token = protect(bytes.fromhex(cfg["protected"]), decrypt=True).decode()
+    proxy = proxy or cfg.get("proxy", "")
+    api = GitHub(token, proxy)
+    if setup:
+        api.connect()
+        if cfg and api.repo != cfg["repo"]:
+            raise ApiError("Results account changed")
+        load_queue(api)
+        api.head()
+        api.heartbeat(
+            {
+                "worker_version": VERSION,
+                "state": "installing",
+                "updated_at": worker.now(),
+            }
+        )
+        worker.write_json(
+            path,
+            {
+                "repo": api.repo,
+                "proxy": proxy,
+                "protected": protect(token.encode()).hex(),
+            },
+        )
+        print("API CHECK OK. Results repository is private.")
+    else:
+        api.repo = cfg["repo"]
+    return api
+
+
+def preflight(api, job):
+    # Never execute downloaded code. Only check the pinned public revision.
+    sha = job["commit"]
+    branch = quote("ysy/hetero-pp-v023", safe="")
+    result = api.call(f"repos/{CODE}/compare/{sha}...{branch}?per_page=1")[0]
+    if result["status"] not in ("ahead", "identical") or result["behind_by"] != 0:
+        raise ApiError("Revision is outside the approved code branch")
+    if job["parameters"]["action"] == "smoke":
+        for script in ("start_hetero_pp_docker.sh", "benchmark_gsm8k.sh"):
+            obj = api.call(
+                f"repos/{CODE}/contents/examples/online_serving/"
+                f"hetero_pp/{script}?ref={sha}"
+            )[0]
+            if obj.get("type") != "file" or not decode_blob(obj):
+                raise ApiError("Script availability check failed")
+
+
+def run_job(folder, job):
+    state = folder / "status.json"
+    log = folder / "run.log"
+    status = json.loads(state.read_text("utf-8"))
+    try:
+        if job["parameters"]["action"] == "smoke":
+            log.write_text(
+                f"Experiment scripts verified via API at {job['commit']}\n",
+                encoding="utf-8",
+            )
+            code = 0
+        else:
+            # This is a fixed local script, never a path or command from GitHub.
+            handler = Path(__file__).with_name("experiment_worker_handler.ps1")
+            cmd = [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "RemoteSigned",
+                "-File",
+                str(handler),
+                str(folder),
+                str(folder / "request.json"),
+                str(folder),
+            ]
+            code = worker.stream_handler(cmd, folder, log)
+        status.update(status="passed" if code == 0 else "failed", exit_code=code)
+    except Exception as exc:
+        status.update(status="failed", error=type(exc).__name__)
+    status["finished_at"] = worker.now()
+    worker.write_json(state, status)
+    LOG.info("%s %s. Receipt pending.", job["id"], status["status"])
+    return status
+
+
+def regular(path):
+    info = path.lstat()
+    return stat.S_ISREG(info.st_mode) and not (
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def pending_jobs(state):
+    for status_file, status in worker.local_statuses(state):
+        folder = status_file.parent
+        if (
+            status.get("worker_version", "").startswith("api-")
+            and status["status"] != "running"
+            and not (folder / "verified.json").exists()
+        ):
+            yield folder
+
+
+def send_job(api, folder):
+    job = folder.name
+    files = {f"results/{job}.json": folder / "status.json"}
+    for filename, suffix in (("run.log", ".log"), ("ttft_ms.json", ".ttft_ms.json")):
+        path = folder / filename
+        if path.exists():
+            files[f"results/{job}{suffix}"] = path
+    if not all(regular(path) for path in files.values()):
+        raise ApiError("Expected regular report files")
+    rev, manifest = publish(api, files, f"results/{job}.manifest.json")
+    worker.write_json(
+        folder / "verified.json",
+        {"commit": rev, "manifest": manifest, "verified_at": worker.now()},
+    )
+    return job, rev
+
+
+def send_manual(api, path, marker, signature):
+    if not regular(path) or fingerprint(path) != signature:
+        raise ApiError("File changed before upload")
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if fingerprint(path) != signature:
+        raise ApiError("File changed while hashing")
+    content = digest.hexdigest()
+    name = f"data/{content}/{path.name}"
+    rev, manifest = publish(
+        api, {name: path}, f"manifests/{marker.stem}-{content}.json", {name: content}
+    )
+    if manifest["files"][name]["sha256"] != content or fingerprint(path) != signature:
+        raise ApiError("Local file changed. Will recheck.")
+    worker.write_json(
+        marker,
+        {
+            "signature": signature,
+            "sha256": content,
+            "commit": rev,
+            "verified_at": worker.now(),
+        },
+    )
+    return path.name, rev
+
+
+def manual_files(state, seen):
+    # The local operator alone selects data. No queued path, recursion, links,
+    # automatic walk of old repositories, or deletion after upload.
+    outbox = state / "outbox"
+    if (
+        getattr(outbox.lstat(), "st_file_attributes", 0)
+        & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        or outbox.is_symlink()
+    ):
+        raise ApiError("Outbox must be a local directory")
+    for path in sorted(outbox.iterdir()):
+        if (
+            path.name.startswith((".", "~"))
+            or path.suffix.lower() in (".part", ".tmp", ".crdownload")
+            or not regular(path)
+        ):
+            continue
+        key = hashlib.sha256(path.name.encode()).hexdigest()
+        marker = state / "verified-files" / (key + ".json")
+        signature = fingerprint(path)
+        if (
+            marker.exists()
+            and tuple(json.loads(marker.read_text("utf-8"))["signature"]) == signature
+        ):
+            continue
+        if seen.get(path) != signature:
+            seen[path] = signature
+            continue
+        yield path, marker, signature
+
+
+def safe_error(error):
+    return str(error) if isinstance(error, ApiError) else type(error).__name__
+
+
+class Monitor:
+    """One serialized local job, a separate upload lane, and a periodic heartbeat."""
+
+    def __init__(self, api, state, pool):
+        self.api, self.state, self.pool = api, state, pool
+        self.etag = ""
+        self.jobs = []
+        saved = list(worker.local_statuses(state))
+        self.done = {path.parent.name for path, _ in saved}
+        self.seen = {}
+        self.running = self.upload = None
+        self.current = self.sending = None
+        self.last = max(
+            (s for _, s in saved if s.get("worker_version") == VERSION),
+            key=lambda s: s.get("started_at", ""),
+            default=None,
+        )
+        self.last_upload = None
+        self.upload_key = None
+        self.deferred = {}
+        self.errors = {}
+        self.attempts = {}
+        self.due = {"queue": 0, "status": 0, "upload": 0}
+        self.last_poll = None
+        self.dirty = True
+        self.last_beat = 0
+
+    def failed(self, lane, error):
+        attempt = min(5, self.attempts.get(lane, 0) + 1)
+        self.attempts[lane] = attempt
+        reason = safe_error(error)
+        delay = max(getattr(error, "retry", 0), min(300, 20 * 2 ** (attempt - 1)))
+        self.due[lane] = time.monotonic() + delay
+        self.dirty |= self.errors.get(lane) != reason
+        self.errors[lane] = reason
+        LOG.warning("%s: %s. Retry in %d s.", lane, reason, delay)
+
+    def recovered(self, lane):
+        if lane in self.errors:
+            self.errors.pop(lane)
+            self.attempts.pop(lane, None)
+            LOG.info("%s recovered.", lane)
+            self.dirty = True
+
+    def poll(self):
+        jobs, tag = load_queue(self.api, self.etag)
+        if jobs is not None:
+            self.jobs = jobs
+            self.etag = tag
+        if not self.last_poll:
+            LOG.info("Queue online. Version %s.", VERSION)
+        self.last_poll = worker.now()
+        if self.running:
+            return
+        for job in self.jobs:
+            name = job["id"]
+            folder = self.state / name
+            if name in self.done or folder.exists():
+                continue
+            try:
+                self.api.contents(RESULTS, f"results/{name}.json")
+            except ApiError as exc:
+                if exc.status != 404:
+                    raise
+                # Distinguish a missing receipt from a missing branch.
+                self.api.head()
+            else:
+                self.done.add(name)
+                continue
+            preflight(self.api, job)
+            folder.mkdir()
+            worker.write_json(folder / "request.json", job)
+            worker.write_json(
+                folder / "status.json",
+                {
+                    "id": name,
+                    "commit": job["commit"],
+                    "worker_version": VERSION,
+                    "status": "running",
+                    "started_at": worker.now(),
+                },
+            )
+            self.current = name
+            self.dirty = True
+            self.running = self.pool.submit(run_job, folder, job)
+            LOG.info("Starting %s.", name)
+            return
+
+    def send(self):
+        if self.upload:
+            return
+        now = time.monotonic()
+        for folder in pending_jobs(self.state):
+            if folder.name == self.current or now < self.deferred.get(folder.name, 0):
+                continue
+            self.upload_key = folder.name
+            self.sending = folder.name
+            self.upload = self.pool.submit(send_job, self.api, folder)
+            break
+        else:
+            for item in manual_files(self.state, self.seen):
+                if now < self.deferred.get(item[1].stem, 0):
+                    continue
+                self.upload_key = item[1].stem
+                self.sending = "outbox"
+                self.upload = self.pool.submit(send_manual, self.api, *item)
+                break
+        self.dirty |= self.upload is not None
+
+    def heartbeat(self):
+        phase = "running" if self.current else "uploading" if self.sending else "idle"
+        payload = {
+            "worker_version": VERSION,
+            "state": phase,
+            "updated_at": worker.now(),
+            "last_poll_ok": self.last_poll,
+            "current_task": self.current,
+            "uploading": self.sending,
+            "last_task": self.last,
+            "last_verified": self.last_upload,
+            "deferred_uploads": len(self.deferred),
+            "errors": {k: v for k, v in self.errors.items() if k != "status"},
+            "pending_jobs": [p.name for p in pending_jobs(self.state)],
+        }
+        self.api.heartbeat(payload)
+        self.last_beat = time.monotonic()
+        self.dirty = False
+        LOG.info(
+            "Heartbeat OK. State %s. Pending jobs %d.",
+            phase,
+            len(payload["pending_jobs"]),
+        )
+
+    def tick(self):
+        if self.running and self.running.done():
+            try:
+                self.last = self.running.result()
+            except Exception:
+                worker.recover_interrupted(self.state)
+                self.last = {"id": self.current, "status": "interrupted"}
+            self.running = self.current = None
+            self.dirty = True
+        if self.upload and self.upload.done():
+            try:
+                name, rev = self.upload.result()
+                LOG.info("Verified %s at %s.", name, rev[:12])
+                self.last_upload = {
+                    "commit": rev,
+                    "at": worker.now(),
+                    "source": self.sending,
+                }
+                self.deferred.pop(self.upload_key, None)
+                self.recovered("upload")
+                self.due["upload"] = 0
+            except Exception as exc:
+                self.failed("upload", exc)
+                # A conflict on one immutable file must not block other reports.
+                self.deferred[self.upload_key] = self.due["upload"]
+                if not getattr(exc, "retry", 0):
+                    self.due["upload"] = time.monotonic() + POLL
+            self.upload = self.sending = None
+            self.dirty = True
+        for lane, action, interval in (
+            ("queue", self.poll, POLL),
+            ("upload", self.send, POLL),
+            ("status", self.heartbeat, HEARTBEAT),
+        ):
+            now = time.monotonic()
+            changed = (
+                lane == "status"
+                and self.dirty
+                and lane not in self.errors
+                and now - self.last_beat >= 10
+            )
+            if now < self.due[lane] and not changed:
+                continue
+            try:
+                action()
+                if lane != "upload" or (not self.upload and not self.deferred):
+                    self.recovered(lane)
+                self.due[lane] = time.monotonic() + interval
+            except Exception as exc:
+                self.failed(lane, exc)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--state-dir", type=Path, required=True)
+    parser.add_argument("--setup", action="store_true")
+    parser.add_argument("--renew", action="store_true")
+    parser.add_argument("--proxy", default="")
+    args = parser.parse_args()
+    state = args.state_dir.resolve()
+    state.mkdir(parents=True, exist_ok=True)
+    with (state / "worker.lock").open("a+b") as lock:
+        try:
+            worker.lock_worker(lock)
+        except (PermissionError, BlockingIOError):
+            print("Worker is already running. Stop the idle window first.")
+            return 1 if args.setup else 0
+        for sub in ("outbox", "verified-files"):
+            (state / sub).mkdir(exist_ok=True)
+        api = configure(state, args.setup, args.proxy, args.renew)
+        print("Manual experiment files:", state / "outbox")
+        if args.setup:
+            return 0
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s  %(message)s",
+            handlers=[
+                logging.StreamHandler(sys.stdout),
+                RotatingFileHandler(
+                    state / "worker.log",
+                    maxBytes=2000000,
+                    backupCount=2,
+                    encoding="utf-8",
+                ),
+            ],
+        )
+        worker.recover_interrupted(state)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            monitor = Monitor(api, state, pool)
+            LOG.info("API worker %s started. Ctrl+C to stop when idle.", VERSION)
+            try:
+                while True:
+                    monitor.tick()
+                    time.sleep(1)
+            except KeyboardInterrupt:
+                LOG.info("Stopping after outstanding operations finish.")
+        return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print("API ERROR:", safe_error(exc))
+        sys.exit(1)

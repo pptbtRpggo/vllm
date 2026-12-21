@@ -131,6 +131,10 @@ def fetch_ref(repo, remote, ref, slot):
 def read_jobs(repo, remote, branch):
     revision = fetch_ref(repo, remote, f"refs/heads/{branch}", "queue")
     raw = git(repo, "show", f"{revision}:experiment_queue.json", capture=True)
+    return parse_jobs(raw)
+
+
+def parse_jobs(raw):
     jobs = json.loads(raw)
     if not isinstance(jobs, list):
         raise ValueError("experiment_queue.json must contain a list of jobs")

@@ -6,6 +6,9 @@ param(
     [string]$Handler,
     [string]$ReportDir,
     [string]$ReportGitRepo,
+    [switch]$Api,
+    [string]$ApiProxy,
+    [switch]$Renew,
     [switch]$SavePat,
     [string]$CodeRef = "refs/heads/ysy/hetero-pp-v023",
     [string]$QueueBranch = "ysy/experiment-queue",
@@ -33,7 +36,16 @@ $Handler = (Resolve-Path -LiteralPath $Handler).Path
 $Python = (Get-Command py.exe -ErrorAction Stop).Source
 & $Python -3 -c "import sys; assert sys.version_info >= (3, 9)"
 if ($LASTEXITCODE -ne 0) { throw "Python 3.9+ is required." }
-Get-Command git.exe -ErrorAction Stop | Out-Null
+if ($Api) {
+    if ($SavePat -or $ReportDir -or $ReportGitRepo) { throw "Use API or legacy options only." }
+    $Setup = @("-3", "-u", (Join-Path $PSScriptRoot "experiment_api.py"), "--setup", "--state-dir", $StateDir)
+    if ($ApiProxy) { $Setup += @("--proxy", $ApiProxy) }
+    if ($Renew) { $Setup += "--renew" }
+    & $Python @Setup
+    if ($LASTEXITCODE -ne 0) { throw "API check failed. Existing task was not replaced." }
+} else {
+    Get-Command git.exe -ErrorAction Stop | Out-Null
+}
 if ($SavePat) {
     $ReportGitRepo = (Resolve-Path -LiteralPath $ReportGitRepo).Path
     $Origin = & git -C $ReportGitRepo remote get-url origin
@@ -94,12 +106,24 @@ if ($SavePat) {
 }
 New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
 
-$Worker = Join-Path $StateDir "run_experiment_queue.py"
+$WorkerDir = $StateDir
+if ($Api) {
+    $WorkerDir = Join-Path $StateDir "api-worker"
+    New-Item -ItemType Directory -Path $WorkerDir -Force | Out-Null
+    foreach ($File in @("experiment_api.py", "experiment_github.py", "experiment_worker_handler.ps1", "recent_experiments.sh")) {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $File) -Destination $WorkerDir
+    }
+}
+$Worker = Join-Path $WorkerDir "run_experiment_queue.py"
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "run_experiment_queue.py") -Destination $Worker
 $TaskLauncher = Join-Path $StateDir "run_experiment_task.ps1"
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "run_experiment_task.ps1") -Destination $TaskLauncher
 $Arguments = @("-3", "-u", $Worker, "--watch", "--repo", $Repo, "--state-dir", $StateDir,
     "--handler", $Handler, "--queue-branch", $QueueBranch, "--code-ref", $CodeRef)
+if ($Api) {
+    $Arguments = @("-3", "-u", (Join-Path $WorkerDir "experiment_api.py"), "--state-dir", $StateDir)
+    $Repo = $WorkerDir
+}
 if ($ReportDir) {
     $ReportDir = (Resolve-Path -LiteralPath $ReportDir).Path
     if (!(Test-Path -LiteralPath $ReportDir -PathType Container)) {
