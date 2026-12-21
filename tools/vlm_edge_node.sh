@@ -7,8 +7,8 @@ set -euo pipefail
 export LC_ALL=C
 action=$1 host=$2 mode=$3
 run=$(basename "$PWD")
-[[ $run =~ ^vlm-[a-f0-9]{12}$ && $host =~ ^(53|55)$ && $mode =~ ^(local|pair)$ ]]
-[[ $mode == pair || $host == 53 ]]
+[[ $run =~ ^vlm-[a-f0-9]{12}$ && $host =~ ^(53|55)$ && $mode =~ ^(local|pair)$ ]] || exit 2
+[[ $mode == pair || $host == 53 ]] || exit 2
 entry=examples/online_serving/hetero_pp
 data="$PWD/$entry/data/mixed_v2"
 name="$run-$mode-$host"
@@ -148,16 +148,16 @@ print("NPU_OPEN_OK")' 2>&1; then
     exit 8
     ;;
   bench)
-    [[ $4 =~ ^(equal|edge)$ && $5 =~ ^(8|12|16|24|64|96)$ ]]
+    [[ $host == 53 && $4 =~ ^(equal|edge)$ && $5 =~ ^(8|12|16|24|64|96)$ ]] || exit 2
     target="$mode-$4-$5"
-    for part in warmup eval; do
-      count=400
-      if [[ $part == warmup ]]; then count=100; fi
-      dest="/results/$target-$part"
-      timeout 7200s docker exec "$client" bash /tmp/benchmark_gsm8k.sh \
-        --url "http://127.0.0.1:$api" --parallel "$5" --number "$count" --warmup-num 0 \
-        --dataset-path "/results/$part.jsonl" --max-tokens 1024 --output-dir "$dest"
-    done
+    part=$6
+    [[ $part == warmup || $part == eval ]] || exit 2
+    count=400
+    if [[ $part == warmup ]]; then count=100; fi
+    dest="/results/$target-$part"
+    timeout 7200s docker exec "$client" bash /tmp/benchmark_gsm8k.sh \
+      --url "http://127.0.0.1:$api" --parallel "$5" --number "$count" --warmup-num 0 \
+      --dataset-path "/results/$part.jsonl" --max-tokens 1024 --output-dir "$dest"
     ;;
   stop|stopclient)
     if [[ $action == stopclient ]]; then name=$client; fi

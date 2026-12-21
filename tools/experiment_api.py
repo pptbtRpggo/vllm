@@ -47,11 +47,15 @@ else:
         publish,
     )
 
-VERSION = "api-6"
+VERSION = "api-7"
 POLL = 15
 HEARTBEAT = 60
+LIVE_INTERVAL = 30
+QUERY_LIMIT = 2
+# One experiment, two read-only queries, one uploader, poll and heartbeat.
+WORKERS = QUERY_LIMIT + 4
 LOG = worker.logger
-ACTIONS = {"smoke", "inventory", "recent_experiments"}
+ACTIONS = {"smoke", "inventory", "recent_experiments", "live_status"}
 
 
 def protect(value, decrypt=False):
@@ -103,6 +107,10 @@ def load_queue(api, etag="", *, edge=False, resume=False):
                 raise ApiError(
                     "Invalid job. Use the installed EdgeShard preset"
                 ) from exc
+            continue
+        if action == "live_status":
+            if set(params) != {"action", "host"} or params["host"] not in ("53", "55"):
+                raise ApiError("Invalid job. Select 53 or 55 for live status")
             continue
         allowed = {"action", "include_55"} if action == "inventory" else {"action"}
         if (
@@ -174,7 +182,7 @@ def preflight(api, job):
                 raise ApiError("Script availability check failed")
 
 
-def run_job(folder, job):
+def run_job(folder, job, experiment=None):
     state = folder / "status.json"
     log = folder / "run.log"
     status = json.loads(state.read_text("utf-8"))
@@ -226,6 +234,16 @@ def run_job(folder, job):
             code = 0
         else:
             # This is a fixed local script, never a path or command from GitHub.
+            if job["parameters"]["action"] == "live_status":
+                status["host"] = job["parameters"]["host"]
+                live = live_snapshot(folder.parent, experiment)
+                if not live:
+                    log.write_text("No active queued experiment with a run ID.\n")
+                    raise ValueError("No active run")
+                status["observed_job"] = experiment
+                status["observed_run"] = live["run"]
+                worker.write_json(folder / "live.json", {"run": live["run"]})
+                log.write_bytes((json.dumps(live, ensure_ascii=False) + "\n").encode())
             handler = Path(__file__).with_name("experiment_worker_handler.ps1")
             cmd = [
                 "powershell.exe",
@@ -242,6 +260,16 @@ def run_job(folder, job):
             if job["parameters"]["action"] == "recent_experiments":
                 cmd.append("-ModelPaths")
             code = worker.stream_handler(cmd, folder, log)
+            if job["parameters"]["action"] == "live_status":
+                suffixes = [f"pair-{status['host']}"]
+                if status["host"] == "53":
+                    suffixes.extend(("local-53", "eval"))
+                lines = log.read_text("utf-8", errors="replace").splitlines()
+                status["containers"] = [
+                    f"{live['run']}-{suffix}"
+                    for suffix in suffixes
+                    if f"container={live['run']}-{suffix} running" in lines
+                ]
         outcome = "passed" if code == 0 else "failed"
         if code == 3 and status.get("experiment", {}).get("phase") == "needs-review":
             outcome = "needs-review"
@@ -259,6 +287,78 @@ def regular(path):
     return stat.S_ISREG(info.st_mode) and not (
         getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
     )
+
+
+def safe_label(value):
+    return (
+        isinstance(value, str)
+        and 1 <= len(value) <= 80
+        and not set(value).difference("abcdefghijklmnopqrstuvwxyz0123456789-")
+    )
+
+
+def live_snapshot(state, name):
+    """Read the current run's local SSH log tails without waiting for uploads."""
+    if not safe_label(name) or not name.startswith("job-"):
+        return None
+    try:
+        receipt = json.loads((state / name / "experiment.json").read_bytes())
+        run = receipt["run"]
+        if (
+            receipt["job_id"] != name
+            or receipt["source"] != vlm.SOURCE
+            or not isinstance(run, str)
+            or not run.startswith("vlm-")
+            or not vlm.lower_hex(run[4:], 12)
+            or not (state / run).is_dir()
+            or (state / run).is_symlink()
+            or getattr((state / run).lstat(), "st_file_attributes", 0)
+            & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or not isinstance(receipt.get("phase"), str)
+            or not isinstance(receipt.get("timestamp"), (float, int))
+            or not isinstance(receipt.get("logs", []), list)
+        ):
+            return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    result = {
+        "job_id": name,
+        "run": run,
+        "phase": receipt["phase"],
+        "phase_started_at": receipt["timestamp"],
+        "sampled_at": worker.now(),
+        "logs": {},
+    }
+    for key in ("plans", "npus", "layers", "expected", "counts_verified", "progress"):
+        if key in receipt:
+            result[key] = receipt[key]
+    for filename in receipt.get("logs", [])[:3]:
+        if (
+            not isinstance(filename, str)
+            or not filename.endswith(".log")
+            or not safe_label(filename[:-4])
+        ):
+            continue
+        path = state / run / filename
+        try:
+            if not regular(path):
+                continue
+            with path.open("rb") as stream:
+                info = os.fstat(stream.fileno())
+                stream.seek(max(0, info.st_size - 8192))
+                tail = stream.read(8192).decode("utf-8", "replace")
+        except OSError:
+            continue
+        result["logs"][filename] = {
+            "bytes": info.st_size,
+            "mtime": info.st_mtime,
+            "tail": vlm.clean_tail(tail),
+        }
+        if result.get("expected") in (100, 400) and filename.endswith(
+            ("-warmup.log", "-eval.log")
+        ):
+            result["progress"] = vlm.benchmark_progress(tail, result["expected"])
+    return result
 
 
 def model_snapshot(state):
@@ -403,7 +503,7 @@ def safe_error(error):
 
 
 class Monitor:
-    """One serialized local job, a separate upload lane, and a periodic heartbeat."""
+    """Own dispatch state on the tick thread. All network I/O runs in the pool."""
 
     def __init__(self, api, state, pool, *, upload_only=False):
         self.api, self.state, self.pool = api, state, pool
@@ -421,6 +521,9 @@ class Monitor:
         self.seen = {}
         self.running = self.upload = None
         self.current = self.sending = None
+        self.queries = {}
+        self.last_queries = []
+        self.checking = self.beating = None
         self.last = max(
             (s for _, s in saved if s.get("worker_version") == VERSION),
             key=lambda s: s.get("started_at", ""),
@@ -453,7 +556,8 @@ class Monitor:
             LOG.info("%s recovered.", lane)
             self.dirty = True
 
-    def poll(self):
+    def ready_jobs(self, free_queries, free_experiment):
+        """Fetch and validate, but never claim a job from a background thread."""
         jobs, tag = load_queue(self.api, self.etag)
         if jobs is not None:
             self.jobs = jobs
@@ -466,12 +570,11 @@ class Monitor:
         if resume_jobs is not None:
             self.resume_jobs = resume_jobs
             self.resume_tag = resume_tag
-        if not self.last_poll:
-            LOG.info("Queue online. Version %s.", VERSION)
-        self.last_poll = worker.now()
-        if self.running:
-            return
+        ready = []
         for job in self.jobs + self.resume_jobs + self.edge_jobs:
+            query = job["parameters"]["action"] in ACTIONS
+            if not (free_queries if query else free_experiment):
+                continue
             name = job["id"]
             folder = self.state / name
             if name in self.done or folder.exists():
@@ -494,6 +597,31 @@ class Monitor:
                     except (PermissionError, BlockingIOError):
                         continue
             preflight(self.api, job)
+            ready.append(job)
+            if query:
+                free_queries -= 1
+            else:
+                free_experiment = False
+        return ready
+
+    def poll(self):
+        if self.checking is None:
+            self.checking = self.pool.submit(
+                self.ready_jobs, QUERY_LIMIT - len(self.queries), self.running is None
+            )
+        if not self.checking.done():
+            return False
+        future, self.checking = self.checking, None
+        ready = future.result()
+        if not self.last_poll:
+            LOG.info("Queue online. Version %s.", VERSION)
+        self.last_poll = worker.now()
+        for job in ready:
+            name = job["id"]
+            folder = self.state / name
+            if folder.exists():
+                continue
+            query = job["parameters"]["action"] in ACTIONS
             folder.mkdir()
             worker.write_json(folder / "request.json", job)
             worker.write_json(
@@ -502,15 +630,21 @@ class Monitor:
                     "id": name,
                     "commit": job["commit"],
                     "worker_version": VERSION,
+                    "lane": "query" if query else "experiment",
                     "status": "running",
                     "started_at": worker.now(),
                 },
             )
-            self.current = name
             self.dirty = True
-            self.running = self.pool.submit(run_job, folder, job)
+            if query:
+                self.queries[name] = self.pool.submit(
+                    run_job, folder, job, self.current
+                )
+            else:
+                self.current = name
+                self.running = self.pool.submit(run_job, folder, job)
             LOG.info("Starting %s.", name)
-            return
+        return True
 
     def send(self):
         if self.upload:
@@ -529,7 +663,11 @@ class Monitor:
             self.deferred.pop(key, None)
             self.deferred_markers.pop(key)
         for folder in pending_jobs(self.state):
-            if folder.name == self.current or now < self.deferred.get(folder.name, 0):
+            if (
+                folder.name == self.current
+                or folder.name in self.queries
+                or now < self.deferred.get(folder.name, 0)
+            ):
                 continue
             self.upload_key = folder.name
             self.upload_marker = (folder / "verified.json", None)
@@ -551,14 +689,37 @@ class Monitor:
         self.dirty |= self.upload is not None
 
     def heartbeat(self):
-        phase = "running" if self.current else "uploading" if self.sending else "idle"
+        if self.beating is None:
+            payload = self.snapshot()
+            self.beating = self.pool.submit(self.api.heartbeat, payload)
+            self.last_beat = time.monotonic()
+            self.dirty = False
+            LOG.info(
+                "Sending heartbeat. State %s. Pending jobs %d.",
+                payload["state"],
+                len(payload["pending_jobs"]),
+            )
+        if not self.beating.done():
+            return False
+        future, self.beating = self.beating, None
+        future.result()
+        LOG.info("Heartbeat OK.")
+        return True
+
+    def snapshot(self):
+        active = self.current or next(iter(self.queries), None)
+        phase = "running" if active else "uploading" if self.sending else "idle"
         payload = {
             "worker_version": VERSION,
             "vlm_source": vlm.SOURCE,
             "state": phase,
             "updated_at": worker.now(),
             "last_poll_ok": self.last_poll,
-            "current_task": self.current,
+            "current_task": active,
+            "experiment": self.current,
+            "active_queries": list(self.queries),
+            "last_queries": list(self.last_queries),
+            "live": live_snapshot(self.state, self.current),
             "uploading": self.sending,
             "last_task": self.last,
             "last_verified": self.last_upload,
@@ -566,24 +727,41 @@ class Monitor:
             "errors": {k: v for k, v in self.errors.items() if k != "status"},
             "pending_jobs": [p.name for p in pending_jobs(self.state)],
         }
-        self.api.heartbeat(payload)
-        self.last_beat = time.monotonic()
-        self.dirty = False
-        LOG.info(
-            "Heartbeat OK. State %s. Pending jobs %d.",
-            phase,
-            len(payload["pending_jobs"]),
-        )
+        return payload
+
+    def finish(self, name, future):
+        try:
+            return future.result()
+        except Exception:
+            LOG.warning("Failed to collect %s.", name)
+            # Other workers may still be writing their own status files.
+            path = self.state / name / "status.json"
+            result = {"id": name, "status": "interrupted"}
+            try:
+                status = json.loads(path.read_bytes())
+                if status["status"] != "running":
+                    return status
+                status.update(result, detected_at=worker.now())
+                worker.write_json(path, status)
+            except (OSError, ValueError, KeyError, TypeError):
+                LOG.warning("Could not save interrupted status for %s.", name)
+            return result
 
     def tick(self):
         if self.running and self.running.done():
-            try:
-                self.last = self.running.result()
-            except Exception:
-                worker.recover_interrupted(self.state)
-                self.last = {"id": self.current, "status": "interrupted"}
+            self.last = self.finish(self.current, self.running)
             self.running = self.current = None
             self.dirty = True
+        for name, future in list(self.queries.items()):
+            if future.done():
+                result = self.finish(name, future)
+                self.last_queries = [result, *self.last_queries[: QUERY_LIMIT - 1]]
+                if not self.current and (
+                    not self.last or self.last.get("lane") != "experiment"
+                ):
+                    self.last = result
+                del self.queries[name]
+                self.dirty = True
         if self.upload and self.upload.done():
             try:
                 name, rev = self.upload.result()
@@ -616,7 +794,7 @@ class Monitor:
         for lane, action, interval in (
             ("queue", self.poll, POLL),
             ("upload", self.send, POLL),
-            ("status", self.heartbeat, HEARTBEAT),
+            ("status", self.heartbeat, LIVE_INTERVAL if self.current else HEARTBEAT),
         ):
             if self.upload_only and lane != "upload":
                 continue
@@ -627,13 +805,19 @@ class Monitor:
                 and lane not in self.errors
                 and now - self.last_beat >= 10
             )
-            if now < self.due[lane] and not changed:
+            if (
+                now < self.due[lane]
+                and not changed
+                and not (lane == "status" and self.beating is not None)
+            ):
                 continue
             try:
-                action()
+                if action() is False:
+                    continue
                 if lane != "upload" or (not self.upload and not self.deferred):
                     self.recovered(lane)
-                self.due[lane] = time.monotonic() + interval
+                start = self.last_beat if lane == "status" else time.monotonic()
+                self.due[lane] = start + interval
             except Exception as exc:
                 self.failed(lane, exc)
 
@@ -742,7 +926,7 @@ def main():
             ],
         )
         worker.recover_interrupted(state)
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        with ThreadPoolExecutor(max_workers=WORKERS) as pool:
             monitor = Monitor(api, state, pool)
             LOG.info("API worker %s started. Ctrl+C to stop when idle.", VERSION)
             try:

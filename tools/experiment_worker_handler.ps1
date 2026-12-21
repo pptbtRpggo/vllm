@@ -54,6 +54,22 @@ if ($EdgeShard) {
 
 $Job = Get-Content -LiteralPath $Request -Raw -Encoding UTF8 | ConvertFrom-Json
 switch ($Job.parameters.action) {
+    "live_status" {
+        $Node = $Job.parameters.host
+        $RunId = (Get-Content -LiteralPath (Join-Path $ResultDir "live.json") -Raw -Encoding UTF8 | ConvertFrom-Json).run
+        if ($RunId -cnotmatch '\Avlm-[a-f0-9]{12}\z') { throw "Invalid run ID" }
+        if ($Node -ceq "53") { $TargetAlias = "experiment-head" }
+        elseif ($Node -ceq "55") { $TargetAlias = "experiment-55" }
+        else { throw "Unknown status host" }
+        $Ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
+        $Login = Find-ExperimentSshTarget $Ssh $TargetAlias "141.147.135.$Node"
+        if (!$Login) { throw "Missing SSH login for $Node" }
+        $Options = @("-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+            "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2")
+        $Probe = Get-Content -LiteralPath (Join-Path $PSScriptRoot "experiment_status.sh") -Encoding ASCII
+        $Probe | & $Ssh @Options $Login "tr -d '\015' | timeout 50s bash -s -- $RunId $Node"
+        exit $LASTEXITCODE
+    }
     "smoke" {
         $Commit = (& git -C $Source rev-parse HEAD).Trim()
         if ($LASTEXITCODE -ne 0 -or $Commit -ne $Job.commit) {

@@ -34,6 +34,61 @@ PAIRS = {"local": [(8, 12), (16, 24)], "pair": [(8, 12), (64, 96)]}
 EQUAL = "14,14"
 
 
+def console_lines(text):
+    """Remove ANSI color/cursor codes and split carriage-return progress bars."""
+    first, *parts = text.split("\x1b[")
+    return (first + "".join(p.lstrip("0123456789;?")[1:] for p in parts)).splitlines()
+
+
+def clean_tail(text):
+    """Bound the private heartbeat and omit credential-bearing lines."""
+    sensitive = (
+        "authorization",
+        "password",
+        "apikey",
+        "api-key",
+        "api_key",
+        "bearer ",
+        "@",
+    )
+    return "\n".join(
+        line
+        for line in console_lines(text)[-12:]
+        if line.strip() and not any(key in line.lower() for key in sensitive)
+    )[-1024:]
+
+
+def benchmark_progress(text, expected):
+    """Keep a progress bar distinct from EvalScope's final success count."""
+    latest = None
+    for line in reversed(console_lines(text)):
+        # EvalScope table cells use either ASCII or Unicode vertical rules.
+        cell = line.replace("│", "|").strip(" \t|").rsplit("|", 1)[-1]
+        fields = [part.strip() for part in cell.split("/")]
+        if (
+            len(fields) == 3
+            and fields[0] == str(expected)
+            and all(x.isdecimal() and len(x) <= 3 for x in fields[1:])
+        ):
+            ok, failed = map(int, fields[1:])
+            if ok + failed == expected:
+                return dict(
+                    source="summary", completed=expected, success=ok, failed=failed
+                )
+        if latest is None and "%" in line:
+            for token in line.replace("|", " ").split():
+                count, _, total = token.partition("/")
+                if (
+                    total == str(expected)
+                    and count.isdecimal()
+                    and len(count) <= 3
+                    and int(count) <= expected
+                ):
+                    latest = dict(source="progress_bar", completed=int(count))
+                    break
+    return latest
+
+
 def git(directory, *args):
     return subprocess.check_output(["git", "-C", str(directory), *args], timeout=300)
 
@@ -223,6 +278,7 @@ class Experiment:
         self.plans = {}
         self.checkpoint = None
         self.unverified = []
+        self.service_logs = []
 
     def publish(self, key, data):
         path = self.out / (self.run + "-" + key)
@@ -247,7 +303,15 @@ class Experiment:
             record["job_id"] = self.job_dir.name
             tmp = self.job_dir / "experiment.tmp"
             tmp.write_text(json.dumps(record, indent=2), "utf-8")
-            tmp.replace(self.job_dir / "experiment.json")
+            # A Windows heartbeat reader can briefly hold the previous receipt.
+            for attempt in range(5):
+                try:
+                    tmp.replace(self.job_dir / "experiment.json")
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.05)
         self.publish(phase + ".json", json.dumps(record, indent=2).encode())
 
     def command(self, host, cmd):
@@ -273,8 +337,19 @@ class Experiment:
             self.command(host, cmd), input=payload, timeout=timeout
         )
 
-    def node(self, host, mode, action, args="", timeout=90):
+    def node(self, host, mode, action, args="", timeout=90, *, log=None):
         cmd = f"cd {self.run} && bash node.sh {action} {host} {mode} {args}"
+        if log is not None:
+            with log.open("wb") as out:
+                subprocess.run(
+                    self.command(host, cmd),
+                    stdin=subprocess.DEVNULL,
+                    stdout=out,
+                    stderr=subprocess.STDOUT,
+                    timeout=timeout,
+                    check=True,
+                )
+            return log.read_bytes()
         return self.remote(host, cmd, timeout)
 
     def upload(self, host, blob):
@@ -305,6 +380,13 @@ class Experiment:
         hosts = ["53", "55"] if mode == "pair" and action != "client" else ["53"]
         stop = "stopclient" if action == "client" else "stop"
         clean = True
+        logs = [f"{key}-{host}.log" for host in hosts]
+        if action == "profile":
+            self.status(mode + "-profiling", logs=logs)
+        elif action == "client":
+            self.status("client-preparing", logs=logs)
+        else:
+            self.status(key + "-starting", layers=split, logs=logs)
         try:
             for host in hosts:
                 args = (
@@ -343,7 +425,7 @@ class Experiment:
                             if tail and last.get(host) != tail:
                                 self.publish(log.stem + "-tail.log", tail)
                                 last[host] = tail
-                        next_update = time.monotonic() + 60
+                        next_update = time.monotonic() + 30
                     if time.monotonic() > deadline:
                         raise TimeoutError(key)
                     time.sleep(3)
@@ -359,8 +441,13 @@ class Experiment:
                 )
                 if any(p.poll() is not None for p, _ in procs.values()):
                     raise RuntimeError(key + " exited early")
+                if action == "serve":
+                    self.service_logs = logs
+                self.status(key + "-ready", logs=logs)
             yield
         finally:
+            if action == "serve":
+                self.service_logs = []
             for host, (proc, log) in reversed(procs.items()):
                 try:
                     self.node(host, mode, stop)
@@ -411,7 +498,6 @@ class Experiment:
         hosts = ["53"] if mode == "local" else ["53", "55"]
         self.status(mode + "-checking")
         self.devices[mode] = {host: self.select_devices(host, mode) for host in hosts}
-        self.status(mode + "-profiling")
         with self.running(mode, "profile"):
             self.plans[mode] = layers(self.node("53", mode, "plan"))
         self.status(mode + "-recommendation", layers=self.plans[mode])
@@ -451,18 +537,33 @@ class Experiment:
     def bench(self, mode, label, width):
         key = f"{mode}-{label}-{width}"
         self.status(key + "-started")
-        try:
-            log = self.node("53", mode, "bench", f"{label} {width}", timeout=14500)
-        except subprocess.CalledProcessError as exc:
-            self.publish(key + "-failed.log", exc.output)
-            raise
-        self.publish(key + ".log", log)
+        parts = []
+        ok = True
+        for part, expected in (("warmup", 100), ("eval", 400)):
+            phase = key + "-" + part
+            path = self.work / (phase + ".log")
+            self.status(phase, expected=expected, logs=[path.name, *self.service_logs])
+            try:
+                log = self.node(
+                    "53",
+                    mode,
+                    "bench",
+                    f"{label} {width} {part}",
+                    timeout=7250,
+                    log=path,
+                )
+            except (OSError, subprocess.SubprocessError):
+                if path.is_file():
+                    parts.append(path.read_bytes())
+                self.publish(key + "-failed.log", b"\n".join(parts))
+                raise
+            parts.append(log)
+            progress = benchmark_progress(log.decode("utf-8", "replace"), expected)
+            verified = bool(progress and progress.get("success") == expected)
+            ok &= verified
+            self.status(phase + "-done", counts_verified=verified, progress=progress)
+        self.publish(key + ".log", b"\n".join(parts))
         self.archive("53", key, f"client/{key}-warmup client/{key}-eval")
-        totals = {line.replace(b" ", b"").strip(b"|") for line in log.splitlines()}
-        ok = all(
-            any(line.endswith(f"{n}/{n}/0".encode()) for line in totals)
-            for n in (100, 400)
-        )
         if not ok:
             self.unverified.append(key)
         self.status(key + "-recorded", counts_verified=ok)

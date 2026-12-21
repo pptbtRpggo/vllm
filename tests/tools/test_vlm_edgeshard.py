@@ -37,7 +37,7 @@ def test_dispatch(tmp_path, monkeypatch):
         phases.append((mode, action, split))
         yield
 
-    def mock_node(host, mode, action, args="", timeout=90):
+    def mock_node(host, mode, action, args="", timeout=90, *, log=None):
         if action == "plan":
             return '{"stages":[{"layers":22},{"layers":6}]}'
         if action == "check":
@@ -45,8 +45,10 @@ def test_dispatch(tmp_path, monkeypatch):
         if action == "probe":
             return b"NPU_OPEN_OK"
         assert host == "53" and action == "bench"
-        benchmarks.append((mode, args))
-        return b"100 / 100 / 0\n400 / 400 / 0"
+        label_width, part = args.rsplit(" ", 1)
+        benchmarks.append((mode, label_width, part))
+        assert log.name == f"{mode}-{args.replace(' ', '-')}.log"
+        return b"100 / 100 / 0" if part == "warmup" else b"400 / 400 / 0"
 
     monkeypatch.setattr(run, "running", mock_launch)
     monkeypatch.setattr(run, "node", mock_node)
@@ -55,8 +57,9 @@ def test_dispatch(tmp_path, monkeypatch):
     run.execute()
     assert phases[:2] == [("local", "profile", "14,14"), ("pair", "profile", "14,14")]
     assert phases[-1] == ("pair", "serve", "22,6")
-    assert len(benchmarks) == 12 and len(set(benchmarks)) == 12
-    assert [r for r in benchmarks if r[1].startswith("edge")] == [
+    assert len(benchmarks) == 24 and len(set(benchmarks)) == 24
+    assert [r[2] for r in benchmarks] == ["warmup", "eval"] * 12
+    assert [r[:2] for r in benchmarks[::2] if r[1].startswith("edge")] == [
         ("local", "edge 12"),
         ("local", "edge 24"),
         ("pair", "edge 12"),
@@ -289,3 +292,91 @@ def test_resume_preserves_cards_and_requires_verified_head_plans(tmp_path, monke
     params["archives"]["pair"] = "0" * 64
     with pytest.raises(ValueError, match="archive mismatch"):
         run.resume_profiles(params)
+
+
+@pytest.mark.parametrize("part,total", [("warmup", 100), ("eval", 400)])
+def test_bench_node_runs_exactly_one_part(tmp_path, part, total):
+    work = tmp_path / "vlm-123456abcdef"
+    work.mkdir()
+    for tool, body in {"timeout": 'shift; exec "$@"', "docker": 'echo "$@"'}.items():
+        path = work / tool
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o755)
+    node = Path(v.__file__).with_name("vlm_edge_node.sh")
+    command = ["bash", str(node), "bench", "53", "pair", "edge", "96", part]
+    env = dict(os.environ, PATH=f"{work}:{os.environ['PATH']}")
+    cmd = subprocess.check_output(command, cwd=work, env=env, text=True, timeout=5)
+    assert cmd.count("exec vlm-123456abcdef-eval ") == 1
+    assert f"--parallel 96 --number {total} --warmup-num 0" in cmd
+    assert f"--dataset-path /results/{part}.jsonl --max-tokens 1024" in cmd
+    assert f"--output-dir /results/pair-edge-96-{part}" in cmd
+    invalid = subprocess.run(
+        [*command[:-1], "both"], cwd=work, env=env, capture_output=True, timeout=5
+    )
+    assert invalid.returncode and not invalid.stdout
+
+
+@pytest.mark.parametrize(
+    "eval_log,verified",
+    [
+        (b"100%| 400/400\r", False),
+        (b"| Total / Success / Failed | 400 / 399 / 1 |\n", False),
+        (b"| 100 / 100 / 0 |\n", False),
+        (b"| 400 / 400 / 0 |\r\n", True),
+        ("│ 400 / 400 / 0 │\n100%| 400/400\r".encode(), True),
+    ],
+)
+def test_bench_streams_before_completion_and_checks_each_summary(
+    tmp_path, monkeypatch, eval_log, verified
+):
+    from tools.experiment_api import live_snapshot
+
+    job = tmp_path / "job-active"
+    job.mkdir()
+    exp = v.Experiment(tmp_path, "53", "55", job_dir=job)
+    exp.service_logs = ["pair-serve-27-1-53.log", "pair-serve-27-1-55.log"]
+    for log in exp.service_logs:
+        (exp.work / log).write_bytes(b"serving")
+    phases = []
+
+    def ssh(cmd, stdout, **kwargs):
+        assert kwargs["timeout"] == 7250
+        part = cmd[-1].split()[-1]
+        total = 100 if part == "warmup" else 400
+        stdout.write(f"15%| {total * 15 // 100}/{total}".encode())
+        stdout.flush()
+        live = live_snapshot(tmp_path, job.name)
+        phases.append(live["phase"])
+        assert live["expected"] == total
+        assert live["progress"]["completed"] == total * 15 // 100
+        assert len(live["logs"]) == 3
+        stdout.write(b"\r\n")
+        stdout.write(b"| 100 / 100 / 0 |\n" if part == "warmup" else eval_log)
+
+    monkeypatch.setattr(v.subprocess, "run", ssh)
+    monkeypatch.setattr(exp, "archive", lambda *_: None)
+    exp.bench("pair", "edge", 96)
+    assert phases == ["pair-edge-96-warmup", "pair-edge-96-eval"]
+    receipt = json.loads((job / "experiment.json").read_bytes())
+    assert receipt["counts_verified"] is verified
+    assert exp.unverified == ([] if verified else ["pair-edge-96"])
+    assert next(exp.out.glob("*-edge-96.log")).read_bytes().endswith(eval_log)
+
+
+def test_dropped_eval_keeps_both_logs(tmp_path, monkeypatch):
+    run = v.Experiment(tmp_path, "53", "55")
+
+    def ssh(cmd, stdout, **kwargs):
+        if cmd[-1].endswith("warmup"):
+            stdout.write(b"100 / 100 / 0")
+        else:
+            stdout.write(b"partial eval")
+            raise subprocess.TimeoutExpired(cmd, 7250)
+
+    monkeypatch.setattr(v.subprocess, "run", ssh)
+    with pytest.raises(subprocess.TimeoutExpired):
+        run.bench("local", "equal", 8)
+    assert (
+        next(run.out.glob("*failed.log")).read_bytes() == b"100 / 100 / 0\npartial eval"
+    )
+    assert not list(run.out.glob("*recorded.json"))

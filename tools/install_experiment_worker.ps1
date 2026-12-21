@@ -110,7 +110,7 @@ $WorkerDir = $StateDir
 if ($Api) {
     $WorkerDir = Join-Path $StateDir "api-worker"
     New-Item -ItemType Directory -Path $WorkerDir -Force | Out-Null
-    foreach ($File in @("experiment_api.py", "experiment_github.py", "vlm_edgeshard.py", "experiment_worker_handler.ps1", "recent_experiments.sh")) {
+    foreach ($File in @("experiment_api.py", "experiment_github.py", "vlm_edgeshard.py", "experiment_worker_handler.ps1", "recent_experiments.sh", "experiment_status.sh")) {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot $File) -Destination $WorkerDir
     }
 }

@@ -24,7 +24,7 @@ git pull --ff-only
 .\tools\u.cmd
 ```
 
-新版补传窗口第一行包含 `api-6, part size 32 KiB`。旧版补传进程需要单独退出后再启动新版，保留原实验窗口。遇到 403 时，查看补传日志中失败的是文件分块、目录树还是提交。
+新版补传窗口第一行包含 `api-7, part size 32 KiB`。旧版补传进程需要单独退出后再启动新版，保留原实验窗口。遇到 403 时，查看补传日志中失败的是文件分块、目录树还是提交。
 
 补传只读取已完成的任务回执和 outbox 中写完的文件。它不启动实验、不改运行状态、不调用 SSH 和 Docker，也不重装常驻程序。它优先上传推荐分层和小文件。每份文件读回并校验后才写入本地确认记录。遇到单文件错误时，其他文件照常上传。服务端明确要求等待或限流时，会暂停整个上传队列。
 
@@ -38,13 +38,38 @@ git pull --ff-only
 
 | 分支 | 文件 | 含义 |
 | --- | --- | --- |
-| `worker-queue` | `experiment_queue.json`、`edgeshard_queue.json` | 每 15 秒检查一次，通过 ETag 跳过未变化的内容 |
-| `worker-status` | `worker.json` | 正常时约每 60 秒更新心跳，附 UTC 时间、当前任务、上个任务、待回传任务及错误 |
+| `worker-queue` | `experiment_queue.json`、`edgeshard_queue.json`、`edgeshard_resume_queue.json` | 每 15 秒检查一次，通过 ETag 跳过未变化的内容 |
+| `worker-status` | `worker.json` | 实验期间约每 30 秒更新，空闲时约每 60 秒更新。网络重试可能延迟更新 |
 | `worker-receipts` | `results/`、`data/`、`manifests/` | 任务回执、完整日志、可选 TTFT 文件、手动数据与校验清单 |
 
-队列是 JSON 数组。每项包含唯一的 `id`（例如 `job-smoke-010`）、`commit`（代码分支上的 40 位提交号）和 `parameters` 对象。普通队列支持已安装的 `smoke`、`inventory` 和 `recent_experiments` 三种 `action`。只有 `inventory` 允许额外的布尔参数 `include_55`。程序不执行队列里的任意命令，也不从远端加载执行脚本。
+队列是 JSON 数组。每项包含唯一的 `id`（例如 `job-smoke-010`）、`commit`（代码分支上的 40 位提交号）和 `parameters` 对象。普通队列支持已安装的 `smoke`、`inventory`、`recent_experiments` 和 `live_status`。只有 `inventory` 允许额外的布尔参数 `include_55`。程序不执行队列里的任意命令，也不从远端加载执行脚本。
 
-本机单实例串行领任务。已保存任务或已有远端回执的 ID 不会重跑。异常退出时，未完成任务记作 `interrupted` 并回传。需要再执行时使用新 ID。任务结果为 `passed`、`failed`、`interrupted` 或 `needs-review`。窗口显示 `Verified` 才表示文件已从远端读回并通过核验。断网保留本地数据，恢复后自动重试上传。
+同一个常驻窗口同时允许 1 个实验、2 个只读查询和 1 个文件上传。队列轮询和心跳各自独立。已保存任务或已有远端回执的 ID 不会重跑。异常退出时，未完成任务记作 `interrupted` 并回传。需要再执行时使用新 ID。任务结果为 `passed`、`failed`、`interrupted` 或 `needs-review`。窗口显示 `Verified` 才表示文件已从远端读回并通过核验。断网保留本地数据，恢复后自动重试上传。
+
+## 压测过程中查看进度
+
+等旧实验结束、窗口空闲后再更新。确认 `worker.json` 显示 `api-7` 后才下发新查询。旧版本无法识别 `live_status`。
+
+先看心跳中的 `experiment` 和 `live`。排队启动的实验会显示当前阶段、开始时间、已选卡和可用的本轮日志末尾。每个日志的 `mtime` 是最后写入时间，`sampled_at` 是读取时间。数据会随心跳发送，无需等待大文件上传。预热和正式压测分别显示 `warmup` 与 `eval`。若 EvalScope 输出进度条，`live.progress.completed` 表示已完成数。没有可识别的进度时该字段不可用。最终以两个阶段各自的汇总和 `counts_verified` 为准。
+
+要同时查看 53、55 的运行状态，在私有分支 `worker-queue` 的 `experiment_queue.json` 数组中追加两项，每次使用新的 ID。下面的提交号是预装的实验源码版本。
+
+```json
+[
+  {
+    "id": "job-status-53-001",
+    "commit": "4640839f3975e935d1e3b2eddf5de58252c0f65f",
+    "parameters": {"action": "live_status", "host": "53"}
+  },
+  {
+    "id": "job-status-55-001",
+    "commit": "4640839f3975e935d1e3b2eddf5de58252c0f65f",
+    "parameters": {"action": "live_status", "host": "55"}
+  }
+]
+```
+
+查询只读取本轮指定机器的容器状态、进程名、日志末尾和 NPU 使用情况。无运行中的队列实验时查询会失败，不会连接历史任务。查看 `active_queries`、`last_queries` 和 `worker-receipts` 下的 `results/查询ID.log`。查询成功只说明检查完成，实验结果单独记录。
 
 ## 查看启动配置和同目录模型
 
@@ -81,9 +106,9 @@ py -3 .\tools\restore_experiment_files.py C:\receipts\manifests\清单.json C:\r
 
 ## 自动执行 Qwen2-VL 的 EdgeShard 实验
 
-按开头步骤安装一次，心跳显示 `api-6` 和 `vlm_source` 后，跳板机会在登录状态下自动领取私有分支 `worker-queue` 的 `edgeshard_queue.json`。跳板机需要能免交互 SSH 到实验机。每轮无需再打开窗口。安装时会固定源码、数据和执行脚本。运行时只校验并使用本地安装包，更新实验代码需要重新安装。
+按开头步骤安装一次，心跳显示 `api-7` 和 `vlm_source` 后，跳板机会在登录状态下自动领取私有分支 `worker-queue` 的 `edgeshard_queue.json`。跳板机需要能免交互 SSH 到实验机。每轮无需再打开窗口。安装时会固定源码、数据和执行脚本。运行时只校验并使用本地安装包，更新实验代码需要重新安装。
 
-该文件是独立的 JSON 数组。每个任务使用一个两份队列中都没有用过的 ID，commit 必须等于心跳中的 vlm_source。只允许以下固定参数。
+该文件是独立的 JSON 数组。每个任务使用一个所有队列中都没有用过的 ID，commit 必须等于心跳中的 vlm_source。只允许以下固定参数。
 
 | 参数 | 可用值 |
 | --- | --- |
@@ -93,7 +118,7 @@ py -3 .\tools\restore_experiment_files.py C:\receipts\manifests\清单.json C:\r
 
 每次只运行一个实验。先用 npu-smi 选择空闲卡，再逐卡用服务镜像验证设备初始化和张量计算。可用卡不足会保存检查日志并退出。手工入口和自动任务共用本地锁。
 
-双机采样时，53 正常结束并读出推荐分层后，控制器主动关闭本轮 55 的后台 worker。采样期间每分钟检查一次两端的日志，内容变化时回传末尾 4 KiB，结束后再回传完整文件。
+双机采样时，53 正常结束并读出推荐分层后，控制器主动关闭本轮 55 的后台 worker。采样期间每 30 秒检查一次两端的日志，内容变化时回传末尾 4 KiB，结束后再回传完整文件。
 
 若旧任务在等待双机 worker 退出时失败，两份采样均已完成但没有开始压测，可以将新任务放在同一私有分支的 `edgeshard_resume_queue.json`。旧版不会领取。保留原任务目录和 outbox。使用新的任务 ID，参数为 `action=vlm_edgeshard`、`topology=both`、`stage=resume`、`resume_from`（原任务 ID）和 `archives`（`local` 与 `pair` 分别为原单机采样包和双机 53 诊断包的 SHA-256）。校验失败或原卡不可用时停止，不会自动重采或换卡。
 
