@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Run only in a fresh, private run directory created by vlm_edgeshard.py.
+set -euo pipefail
+action=$1 host=$2 mode=$3
+run=$(basename "$PWD")
+[[ $run =~ ^vlm-[a-f0-9]{12}$ && $host =~ ^(53|55)$ && $mode =~ ^(local|pair)$ ]]
+[[ $mode == pair || $host == 53 ]]
+entry=examples/online_serving/hetero_pp
+name="$run-$mode-$host"
+client="$run-eval"
+image=quay.io/ascend/vllm-ascend:v0.23.0-openeuler
+model=/ssd1/models/Qwen2-VL-7B-Instruct
+if [[ $host == 55 ]]; then model=/home/models/Qwen2-VL-7B-Instruct; fi
+api=18087
+case "$action" in
+  check)
+    ip -o -4 addr show | grep -F " 141.147.135.$host/" >/dev/null
+    [[ -r "$model/config.json" ]] && grep -q Qwen2VLForConditionalGeneration "$model/config.json" || exit 3
+    docker image inspect --format '{{.Id}}' "$image"
+    timeout 15s npu-smi info
+    ;;
+  profile|serve)
+    cards=$4 layers=$5
+    [[ $cards =~ ^[0-7](,[0-7])?$ && $layers =~ ^[0-9]+,[0-9]+$ ]]
+    if [[ $host == 53 ]]; then
+      listeners=$(ss -H -ltn "sport = :$api or sport = :29687")
+      [[ -z "$listeners" ]] || { echo "Experiment port in use" >&2; exit 5; }
+    fi
+    info=$(timeout 15s npu-smi info)
+    for i in ${cards//,/ }; do
+      if ! grep -Eq "No running processes found in NPU $i([^0-9]|$)" <<< "$info"; then
+        echo "NPU $i is busy or its state is unknown" >&2; exit 4
+      fi
+    done
+    dir="$PWD/results/$mode/$action-${layers//,/-}"
+    mkdir -p "$dir"
+    args=(--pp-size 2 --transport hccl --model "$model" --devices "$cards"
+          --name "$name" --layers "$layers" --log-dir "$dir" --head 141.147.135.53
+          --npu-core-fractions "1/7,1/14" --gpu-memory-utilization 0.9
+          --max-model-len 4096 --max-num-batched-tokens 8192 --max-num-seqs 96
+          --block-size 128 --num-gpu-blocks-override 3072
+          --seed 7 --api-port "$api" --master-port 29687 --startup-timeout 900)
+    if [[ $mode == pair ]]; then args+=(--peer 141.147.135.55); fi
+    if [[ $action == profile ]]; then
+      args+=(--profile --profile-dataset "$PWD/train_600.jsonl")
+    fi
+    timeout -k 90s 6h bash "$entry/start_hetero_pp_docker.sh" "${args[@]}" 2>&1 | tee "$dir/launch.log"
+    ;;
+  plan|export)
+    # mktemp inside Docker can create 0700 paths. Use the original image
+    # user with only this run's result tree mounted read-only.
+    dest="$PWD/results/$mode"
+    [[ -d "$dest" && ! -L "$dest" ]]
+    reader=(docker run --rm --network none --mount "type=bind,src=$dest,dst=/logs,readonly"
+            --workdir /logs --entrypoint /bin/bash "$image")
+    if [[ $action == plan ]]; then
+      # shellcheck disable=SC2016
+      timeout 60s "${reader[@]}" -ec '
+        shopt -s nullglob
+        plans=(profile-14-14/*/profiles/*/recommended_hetero_plan.json)
+        [[ ${#plans[@]} == 1 ]]
+        cat "${plans[0]}"'
+    else
+      [[ $4 =~ ^(profile-14-14|serve-[0-9]+-[0-9]+|\.)$ ]]
+      # shellcheck disable=SC2016
+      timeout 480s "${reader[@]}" -ec 'tar czf - "$1"' bash "$4"
+    fi
+    ;;
+  ready)
+    for ((i=0; i<180; i++)); do
+      if docker inspect --format '{{.State.Running}}' "$name" 2>/dev/null | grep -x true >/dev/null &&
+        curl -fsS --max-time 3 "http://127.0.0.1:$api/v1/models" 2>/dev/null | grep '"hetero-model"' >/dev/null; then
+        curl -fsS --max-time 120 -H 'Content-Type: application/json' \
+          -d '{"model":"hetero-model","messages":[{"role":"user","content":"Hello"}],"temperature":0,"max_tokens":8}' \
+          "http://127.0.0.1:$api/v1/chat/completions" | grep '"choices"' >/dev/null
+        exit 0
+      fi
+      if ((i>8)) && ! docker inspect "$name" >/dev/null 2>&1; then exit 5; fi
+      sleep 5
+    done
+    exit 6
+    ;;
+  client)
+    # Use the same isolated EvalScope container across all measurements.
+    echo 'exec sleep 43200' | timeout -k 60s 13h bash "$entry/start_evalscope_docker.sh" \
+      --output-dir "$PWD/client" --name "$client" --image "$image" \
+      --index-url http://mirrors.tools.huawei.com/pypi/simple --trusted-host mirrors.tools.huawei.com
+    ;;
+  prepare)
+    for ((i=0; i<180; i++)); do
+      if docker exec "$client" test -f /tmp/evalscope-client/.evalscope-ready 2>/dev/null; then
+        cp eval_400.jsonl client/eval.jsonl
+        tail -n 100 train_600.jsonl >client/warmup.jsonl
+        exit 0
+      fi
+      if ((i>6)) && ! docker inspect --format '{{.State.Running}}' "$client" 2>/dev/null | grep -x true >/dev/null; then exit 7; fi
+      sleep 5
+    done
+    exit 8
+    ;;
+  bench)
+    [[ $4 =~ ^(equal|edge)$ && $5 =~ ^(8|12|16|24|64|96)$ ]]
+    target="$mode-$4-$5"
+    for part in warmup eval; do
+      count=400
+      if [[ $part == warmup ]]; then count=100; fi
+      dest="/results/$target-$part"
+      timeout 7200s docker exec "$client" bash /tmp/benchmark_gsm8k.sh \
+        --url "http://127.0.0.1:$api" --parallel "$5" --number "$count" --warmup-num 0 \
+        --dataset-path "/results/$part.jsonl" --max-tokens 1024 --output-dir "$dest"
+    done
+    ;;
+  stop|stopclient)
+    if [[ $action == stopclient ]]; then name=$client; fi
+    if docker inspect "$name" >/dev/null 2>&1; then
+      timeout 65s docker stop --time 45 "$name"
+      if [[ $action == stopclient ]]; then docker rm "$name"; fi
+    fi
+    ;;
+  *) exit 2 ;;
+esac

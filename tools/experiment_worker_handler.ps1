@@ -1,15 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 param(
-    [Parameter(Mandatory = $true)][string]$Source,
-    [Parameter(Mandatory = $true)][string]$Request,
-    [Parameter(Mandatory = $true)][string]$ResultDir,
-    [switch]$ModelPaths
+    [Parameter(Mandatory = $true, ParameterSetName = "Job")][string]$Source,
+    [Parameter(Mandatory = $true, ParameterSetName = "Job")][string]$Request,
+    [Parameter(Mandatory = $true, ParameterSetName = "Job")][string]$ResultDir,
+    [Parameter(ParameterSetName = "Job")][switch]$ModelPaths,
+    [Parameter(Mandatory = $true, ParameterSetName = "Edge")][switch]$EdgeShard
 )
 
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-$Job = Get-Content -LiteralPath $Request -Raw -Encoding UTF8 | ConvertFrom-Json
 
 function Find-ExperimentSshTarget($Ssh, $Alias, $Address) {
     $AliasHost = & $Ssh -G $Alias 2>$null | Where-Object { $_ -eq "hostname $Address" }
@@ -36,6 +36,17 @@ function Find-ExperimentSshTarget($Ssh, $Alias, $Address) {
     return $null
 }
 
+# Local command only. No network queue action can enter this branch.
+if ($EdgeShard) {
+    $Ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
+    $HeadLogin = Find-ExperimentSshTarget $Ssh "experiment-head" "141.147.135.53"
+    $PeerLogin = Find-ExperimentSshTarget $Ssh "experiment-55" "141.147.135.55"
+    if (!$HeadLogin -or !$PeerLogin) { throw "Missing SSH login for 53 or 55" }
+    & py -3 -u (Join-Path $PSScriptRoot "vlm_edgeshard.py") $HeadLogin $PeerLogin
+    exit $LASTEXITCODE
+}
+
+$Job = Get-Content -LiteralPath $Request -Raw -Encoding UTF8 | ConvertFrom-Json
 switch ($Job.parameters.action) {
     "smoke" {
         $Commit = (& git -C $Source rev-parse HEAD).Trim()

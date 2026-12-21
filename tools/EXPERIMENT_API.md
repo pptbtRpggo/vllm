@@ -61,3 +61,20 @@ py -3 .\tools\restore_experiment_files.py C:\receipts\manifests\清单.json C:\r
 脚本按清单还原每个文件并核对字节数和 SHA-256。任务回执也可以使用 `results\任务ID.manifest.json` 核验。
 
 常驻日志位于 `%LOCALAPPDATA%\vllm-experiment-worker\worker.log`。启动失败看同目录的 `scheduler-error.log`。若出现 `PROXY-CONNECT-403`，说明代理拒绝建立连接。`GITHUB-403` 表示返回了含 GitHub 请求编号的拒绝响应。`HTTP-403` 的来源尚不能确定。
+
+## 一次启动 Qwen2-VL 的 EdgeShard 实验
+
+保留原有 API 常驻窗口。在跳板机的 worker 仓库另开 PowerShell 运行以下命令。
+
+```powershell
+git pull --ff-only
+.\tools\v.cmd
+```
+
+该本地入口使用现有 SSH 登录配置，只连接 53 和 55，不通过队列执行脚本。请保持窗口打开。需要拥有 SOW 私有仓库读权限，或者把含 train_600.jsonl 与 eval_400.jsonl 的 mixed_v2 目录路径设为 SOW_DIR。程序校验文件摘要，经 SSH 向各自独立的新目录传输固定提交的源码及数据，不传模型权重。
+
+先在 53 单机双卡、再在 53 与 55 各一卡，以 14/14、1/7 和 1/14 核心比例执行原有 Docker 入口的 --profile。每个拓扑按 prefill latency 推荐一次，32 条预热和 64 条采样均来自训练集。推荐结果只作为候选。
+
+正式压测使用 EvalScope，纯文本聊天输入，正常 EOS，上限 1024 token。每轮先用训练集末 100 条预热，再测独立评测集 400 条。同一拓扑固定用相同卡。单机比较并发 8 到 12 和 16 到 24，双机比较 8 到 12 和 64 到 96。均分测两档，推荐测提高 50% 后的档位。推荐恰好为均分时复用同次结果。两种部署均先核对可见空闲卡，重启前不抢占其他任务。
+
+查看常驻窗口回传的 vlm- 开头的文件。每个拓扑的 recommendation 保存层数，实际延迟看相应 eval 目录，warmup 只用于预热。needs-review 表示成功请求数需要人工复核。失败保留运行目录和已有回执，重新执行会新建一轮实验。
