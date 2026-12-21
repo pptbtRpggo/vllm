@@ -129,8 +129,13 @@ switch ($Job.parameters.action) {
         if (!$Recent -or $ModelPaths) {
             $Targets += @{ alias = "experiment-peer"; address = "141.147.135.63" }
         }
-        if ($Recent -or $Job.parameters.include_55 -eq $true) {
+        if ($Recent -or $Job.parameters.include_55 -eq $true -or $Job.parameters.host -eq "55") {
             $Targets += @{ alias = "experiment-55"; address = "141.147.135.55" }
+        }
+        if (!$Recent -and $Job.parameters.host) {
+            $Address = "141.147.135." + $Job.parameters.host
+            $Targets = @($Targets | Where-Object { $_.address -eq $Address })
+            if ($Targets.Count -ne 1) { throw "Unknown inventory host" }
         }
         foreach ($Target in $Targets) {
             Write-Output "=== $($Target.address) ==="

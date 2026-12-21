@@ -195,10 +195,67 @@ def valid_parent(name):
     )
 
 
+class Cancelled(Exception):
+    """Stop this run through its normal service and client cleanup."""
+
+
+def validate_matrix(params):
+    """Check the PP2 workload before allocating a server or contacting SSH."""
+    mode = params.get("topology")
+    runs = params.get("runs")
+    if (
+        mode not in ("local", "pair")
+        or params.get("eval_count") != 150
+        or type(params["eval_count"]) is not int
+        or not isinstance(runs, list)
+        or not runs
+    ):
+        raise ValueError("Expected a local or paired 150-sample experiment")
+    if "devices" in params:
+        devices = params["devices"]
+        sizes = {"53": 2} if mode == "local" else {"53": 1, "55": 1}
+        if not isinstance(devices, dict) or devices.keys() != sizes.keys():
+            raise ValueError("Devices do not match the topology")
+        for host, ids in devices.items():
+            if (
+                not isinstance(ids, list)
+                or len(ids) != sizes[host]
+                or any(type(i) is not int or i not in range(8) for i in ids)
+                or len(ids) != len(set(ids))
+            ):
+                raise ValueError("Invalid physical NPU selection")
+    splits = set()
+    for run in runs:
+        if not isinstance(run, dict) or run.keys() != {"layers", "parallel"}:
+            raise ValueError("Expected layers and parallel for each deployment")
+        split, widths = run["layers"], run["parallel"]
+        if (
+            not isinstance(split, list)
+            or len(split) != 2
+            or any(type(i) is not int or i < 1 for i in split)
+            or sum(split) != 28
+            or tuple(split) in splits
+        ):
+            raise ValueError("Expected distinct positive PP2 splits of 28 layers")
+        splits.add(tuple(split))
+        if (
+            not isinstance(widths, list)
+            or not widths
+            or any(type(i) is not int or not 1 <= i <= 100 for i in widths)
+            or len(widths) != len(set(widths))
+        ):
+            raise ValueError("Concurrency must fit the 100-request warmup")
+
+
 def validate_job(job):
     """Only allow installed experiments and pinned, local profile receipts."""
     params = job["parameters"]
     keys = {"action", "topology", "stage"}
+    if params.get("stage") == "matrix":
+        validate_matrix(params)
+        keys.update(("runs", "eval_count"))
+        if "devices" in params:
+            keys.add("devices")
     if params.get("stage") == "resume":
         keys.update(("resume_from", "archives"))
         if type(params.get("eval_count")) is int and params["eval_count"] == 150:
@@ -221,7 +278,7 @@ def validate_job(job):
         or set(params) != keys
         or params["action"] != "vlm_edgeshard"
         or params["topology"] not in ("local", "pair", "both")
-        or params["stage"] not in ("check", "profile", "full", "resume")
+        or params["stage"] not in ("check", "profile", "full", "resume", "matrix")
     ):
         raise ValueError("Invalid installed EdgeShard job")
     return params
@@ -268,6 +325,23 @@ def installed(directory):
     ):
         raise ValueError("Installed EdgeShard bundle has changed")
     return data
+
+
+def plan_bundle(directory):
+    """Use the release's node launcher for new plans only, retaining pinned data."""
+    original = installed(directory)
+    node = (directory / "vlm_edge_node.sh").read_bytes().replace(b"\r\n", b"\n")
+    result = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(original), mode="r:gz") as source:
+        if source.extractfile("node.sh").read() == node:
+            return original
+        with tarfile.open(fileobj=result, mode="w:gz", compresslevel=3) as updated:
+            for name in ("source.tar", "eval_150.jsonl", "sample_ids.json"):
+                updated.addfile(source.getmember(name), source.extractfile(name))
+            entry = tarfile.TarInfo("node.sh")
+            entry.size = len(node)
+            updated.addfile(entry, io.BytesIO(node))
+    return result.getvalue()
 
 
 def layers(raw):
@@ -404,6 +478,37 @@ class Experiment:
             cmd,
         ]
 
+    def check_cancel(self):
+        if self.job_dir and (self.job_dir / "cancel.json").is_file():
+            raise Cancelled(self.job_dir.name)
+
+    def wait_ssh(self, cmd, path, timeout):
+        """Interrupt only this SSH client. running() owns remote cleanup."""
+        with (
+            path.open("wb") as out,
+            subprocess.Popen(
+                cmd, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT
+            ) as proc,
+        ):
+            deadline = time.monotonic() + timeout
+            try:
+                while proc.poll() is None:
+                    self.check_cancel()
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        raise subprocess.TimeoutExpired(cmd, timeout)
+                    try:
+                        proc.wait(timeout=min(2, left))
+                    except subprocess.TimeoutExpired:
+                        continue
+                if proc.returncode:
+                    raise subprocess.CalledProcessError(proc.returncode, cmd)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=10)
+        return path.read_bytes()
+
     def remote(self, host, cmd, timeout=90, payload=b""):
         return subprocess.check_output(
             self.command(host, cmd), input=payload, timeout=timeout
@@ -411,6 +516,15 @@ class Experiment:
 
     def node(self, host, mode, action, args="", timeout=90, *, log=None):
         cmd = f"cd {self.run} && bash node.sh {action} {host} {mode} {args}"
+        if self.job_dir and action in ("ready", "prepare", "wait-ports", "bench"):
+            self.check_cancel()
+            path = log or self.work / f"{mode}-{action}.log"
+            try:
+                return self.wait_ssh(self.command(host, cmd), path, timeout)
+            except (OSError, subprocess.SubprocessError, Cancelled):
+                if log is None and path.is_file():
+                    self.publish(path.name, path.read_bytes())
+                raise
         if log is not None:
             with log.open("wb") as out:
                 subprocess.run(
@@ -447,6 +561,7 @@ class Experiment:
 
     @contextmanager
     def running(self, mode, action, split=EQUAL):
+        self.check_cancel()
         procs = {}
         key = mode + "-" + action + "-" + split.replace(",", "-")
         hosts = ["53", "55"] if mode == "pair" and action != "client" else ["53"]
@@ -487,6 +602,7 @@ class Experiment:
                 next_update = 0
                 last = {}
                 while head.poll() is None:
+                    self.check_cancel()
                     if "55" in procs and procs["55"][0].poll() not in (None, 0):
                         raise RuntimeError(key + " peer failed")
                     if time.monotonic() >= next_update:
@@ -671,6 +787,7 @@ class Experiment:
         return reused
 
     def bench(self, mode, label, width):
+        self.check_cancel()
         key = f"{mode}-{label}-{width}"
         self.status(key + "-started")
         parts = []
@@ -688,7 +805,7 @@ class Experiment:
                     timeout=7250,
                     log=path,
                 )
-            except (OSError, subprocess.SubprocessError):
+            except (OSError, subprocess.SubprocessError, Cancelled):
                 if path.is_file():
                     parts.append(path.read_bytes())
                 self.publish(key + "-failed.log", b"\n".join(parts))
@@ -704,11 +821,48 @@ class Experiment:
             self.unverified.append(key)
         self.status(key + "-recorded", counts_verified=ok)
 
+    def matrix(self, params):
+        """Use the same installed model, dataset and measurement path as resume."""
+        mode = params["topology"]
+        hosts = ("53", "55") if mode == "pair" else ("53",)
+        devices = params.get("devices")
+        self.status("matrix-checking", runs=params["runs"])
+        self.devices[mode] = {}
+        for host in hosts:
+            self.check_cancel()
+            cards = ",".join(map(str, devices[host])) if devices else None
+            self.devices[mode][host] = self.select_devices(host, mode, cards)
+        with self.running("local", "client"):
+            for run in params["runs"]:
+                split = ",".join(map(str, run["layers"]))
+                suffix = split.replace(",", "-")
+                label = "split-" + suffix
+                self.plans[mode] = split
+                with self.running(mode, "serve", split):
+                    for width in run["parallel"]:
+                        self.bench(mode, label, width)
+                for host in hosts:
+                    self.archive(
+                        host,
+                        f"{mode}-{label}-service",
+                        f"results/{mode}/serve-{suffix}",
+                    )
+        self.status(
+            "needs-review" if self.unverified else "finished",
+            unverified=self.unverified,
+            runs=params["runs"],
+        )
+
     def execute(self, topology="both", stage="full", bundle=None, resume=None):
         self.eval_count = (resume or {}).get("eval_count", 400)
         modes = tuple(PAIRS) if topology == "both" else (topology,)
         self.status("started", topology=topology, stage=stage)
         try:
+            self.check_cancel()
+            if stage == "matrix":
+                validate_matrix(resume)
+                if topology != resume["topology"]:
+                    raise ValueError("Conflicting experiment topologies")
             print("Preparing pinned vLLM and SOW files")
             blob = package(self) if bundle is None else bundle
             if self.eval_count == 150:
@@ -722,9 +876,14 @@ class Experiment:
                         ids=json.load(pkg.extractfile("sample_ids.json")),
                     )
             for host in ("53", "55") if "pair" in modes else ("53",):
+                self.check_cancel()
                 self.status("deploy-" + host)
                 self.upload(host, blob)
             self.status("uploaded", sha256=hashlib.sha256(blob).hexdigest())
+            self.check_cancel()
+            if stage == "matrix":
+                self.matrix(resume)
+                return
             if stage == "resume":
                 self.status("verifying-profiles")
                 self.resume_profiles(resume)
@@ -759,6 +918,9 @@ class Experiment:
                 unverified=self.unverified,
                 reused=reused,
             )
+        except Cancelled:
+            self.status("cancelled", stopped_at=self.phase)
+            raise
         except BaseException as exc:
             self.status(
                 "failed",
@@ -796,8 +958,10 @@ def main():
         options = dict(
             topology=params["topology"],
             stage=params["stage"],
-            bundle=installed(Path(__file__).parent),
-            resume=params if params["stage"] == "resume" else None,
+            bundle=(plan_bundle if params["stage"] == "matrix" else installed)(
+                Path(__file__).parent
+            ),
+            resume=params if params["stage"] in ("resume", "matrix") else None,
         )
     state.mkdir(parents=True, exist_ok=True)
     # Manual and queued experiments share the same OS lock.
@@ -808,7 +972,10 @@ def main():
         except OSError as exc:
             raise SystemExit("Another EdgeShard experiment is running") from exc
         experiment = Experiment(state, args.head, args.peer, job_dir=folder)
-        experiment.execute(**options)
+        try:
+            experiment.execute(**options)
+        except Cancelled:
+            return 4
         return 3 if experiment.unverified else 0
 
 

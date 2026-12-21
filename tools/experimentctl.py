@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Controller for project experiments. Preview locally, publish with --apply."""
+
+import argparse
+import binascii
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+if __package__:
+    from . import experiment_api as app
+else:
+    import experiment_api as app
+
+
+def api(repo, path="", body=None, missing=False):
+    cmd = ["gh", "api", f"repos/{repo}{path}"]
+    if body is not None:
+        cmd += ["--method", "PUT", "--input", "-"]
+    proc = subprocess.run(
+        cmd,
+        input=json.dumps(body).encode() if body is not None else b"",
+        capture_output=True,
+        timeout=45,
+    )
+    if proc.returncode:
+        if missing and b"HTTP 404" in proc.stderr:
+            return None
+        raise RuntimeError(proc.stderr.decode("utf-8", "replace").strip())
+    return json.loads(proc.stdout)
+
+
+def read_status(repo):
+    data = api(repo)
+    if not data["private"] or data["full_name"].lower() != repo.lower():
+        raise ValueError("Expected a private results repository")
+    response = api(repo, "/contents/worker.json?ref=worker-status")
+    return json.loads(app.decode_blob(response))
+
+
+def job(name, params):
+    item = {"id": name, "commit": app.vlm.SOURCE, "parameters": params}
+    app.parse_tasks(json.dumps({"jobs": [item], "cancel": []}))
+    return item
+
+
+def change(repo, *, item=None, cancel=None):
+    """Append one immutable plan or cancel an exact ID. Never force a write."""
+    status = read_status(repo)
+    if status.get("project_tasks") != 1:
+        raise ValueError("Waiting for a compatible worker heartbeat")
+    path = "/contents/" + app.TASKS
+    prior = api(repo, f"{path}?ref={app.QUEUE}", missing=True)
+    spec = json.loads(app.decode_blob(prior)) if prior else {"jobs": [], "cancel": []}
+    payload = {"branch": app.QUEUE}
+    if prior:
+        payload["sha"] = prior["sha"]
+    if cancel:
+        if cancel in spec["cancel"]:
+            return "Cancellation already requested"
+        if cancel != status.get("experiment") and not any(
+            j["id"] == cancel for j in spec["jobs"]
+        ):
+            raise ValueError("Expected the active experiment or a queued plan ID")
+        spec["cancel"].append(cancel)
+        payload["message"] = f"Request cancellation of {cancel}"
+    else:
+        name = item["id"]
+        if name in spec["cancel"]:
+            raise ValueError("Cancelled ID, choose a new name")
+        for prior_job in spec["jobs"]:
+            if prior_job["id"] == name:
+                if prior_job == item:
+                    return "Already submitted"
+                raise ValueError("This ID already has a different task")
+        if api(repo, f"/contents/results/{name}.json?ref={app.RESULTS}", missing=True):
+            raise ValueError("This ID already has a receipt")
+        spec["jobs"].append(item)
+        payload["message"] = f"Submit experiment {name}"
+    raw = (json.dumps(spec, indent=2) + "\n").encode()
+    app.parse_tasks(raw)
+    payload["content"] = binascii.b2a_base64(raw, newline=False).decode("ascii")
+    published = api(repo, path, payload)
+    if app.decode_blob(api(repo, f"{path}?ref={published['commit']['sha']}")) != raw:
+        raise ValueError("Read-back mismatch")
+    return payload["message"] + " (queue change verified)"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", help="Owner/vllm-experiment-results")
+    parser.add_argument("--apply", action="store_true", help="Publish the change")
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("status")
+    submit = commands.add_parser("submit")
+    submit.add_argument("id")
+    submit.add_argument("plan", help="JSON file or - for a generated plan from stdin")
+    query = commands.add_parser("query")
+    query.add_argument("id")
+    query.add_argument("probe", choices=["inventory", "live_status"])
+    query.add_argument("host", choices=["53", "55", "63"])
+    commands.add_parser("cancel").add_argument("id")
+    args = parser.parse_args()
+    if (args.action == "status" or args.apply) and (
+        not args.repo or args.repo.split("/")[1:] != ["vllm-experiment-results"]
+    ):
+        parser.error("Specify --repo OWNER/vllm-experiment-results")
+    if args.action == "status":
+        print(json.dumps(read_status(args.repo), ensure_ascii=False, indent=2))
+        return
+    if args.action == "cancel":
+        if not app.vlm.valid_parent(args.id):
+            parser.error("Expected an exact job ID")
+        request = {"cancel": args.id}
+    else:
+        if args.action == "query":
+            params = {"action": args.probe, "host": args.host}
+        else:
+            params = json.loads(
+                sys.stdin.read() if args.plan == "-" else Path(args.plan).read_bytes()
+            )
+        request = {"item": job(args.id, params)}
+    if args.apply:
+        print(change(args.repo, **request))
+    else:
+        print(json.dumps(request, indent=2))
+
+
+if __name__ == "__main__":
+    main()

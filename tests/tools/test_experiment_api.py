@@ -47,6 +47,8 @@ class Repo(g.GitHub):
 
     def contents(self, branch, path, etag=""):
         if branch == g.QUEUE:
+            if path == w.TASKS:
+                raise g.ApiError("missing", 404)
             if path == "edgeshard_continue_queue.json":
                 if not self.continue_jobs:
                     raise g.ApiError("missing", 404)

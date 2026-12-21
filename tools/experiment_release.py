@@ -25,6 +25,7 @@ FILES = (
     "experiment_github.py",
     "run_experiment_queue.py",
     "vlm_edgeshard.py",
+    "vlm_edge_node.sh",
     "experiment_worker_handler.ps1",
     "experiment_status.sh",
     "recent_experiments.sh",

@@ -353,7 +353,12 @@ def test_bench_streams_before_completion_and_checks_each_summary(
         stdout.write(b"\r\n")
         stdout.write(b"| 100 / 100 / 0 |\n" if part == "warmup" else eval_log)
 
-    monkeypatch.setattr(v.subprocess, "run", ssh)
+    def wait_ssh(cmd, path, timeout):
+        with path.open("wb") as output:
+            ssh(cmd, output, timeout=timeout)
+        return path.read_bytes()
+
+    monkeypatch.setattr(exp, "wait_ssh", wait_ssh)
     monkeypatch.setattr(exp, "archive", lambda *_: None)
     exp.bench("pair", "edge", 96)
     assert phases == ["pair-edge-96-warmup", "pair-edge-96-eval"]

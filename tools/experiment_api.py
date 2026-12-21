@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Fixed-action Windows experiment worker, using only HTTPS for GitHub."""
+"""Windows experiment worker with separate experiment, control and query lanes."""
 
 import argparse
 import ctypes
@@ -53,8 +53,9 @@ POLL = 15
 HEARTBEAT = 60
 LIVE_INTERVAL = 30
 QUERY_LIMIT = 2
-# One experiment, two read-only queries, one uploader, poll and heartbeat.
-WORKERS = QUERY_LIMIT + 4
+# One experiment, two read-only queries, uploader, queue, control and heartbeat.
+WORKERS = QUERY_LIMIT + 5
+TASKS = "tasks/current.json"
 LOG = worker.logger
 ACTIONS = {"smoke", "inventory", "recent_experiments", "live_status"}
 
@@ -81,6 +82,59 @@ def protect(value, decrypt=False):
         ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(dst.data))
 
 
+def parse_tasks(raw):
+    """Validate the controller's explicit experiment list before dispatch."""
+    spec = json.loads(raw)
+    if not isinstance(spec, dict) or spec.keys() != {"jobs", "cancel"}:
+        raise ValueError("Expected jobs and cancel")
+    jobs = worker.parse_jobs(json.dumps(spec["jobs"]))
+    for job in jobs:
+        if not job["id"].startswith("job-plan-") or job["commit"] != vlm.SOURCE:
+            raise ValueError("Plan IDs must use a separate namespace")
+        params = job["parameters"]
+        if params.get("action") in ACTIONS:
+            validate_query(params)
+        elif vlm.validate_job(job)["stage"] not in ("matrix", "profile"):
+            raise ValueError("Expected a matrix or profile")
+    cancel = spec["cancel"]
+    if not isinstance(cancel, list) or any(not vlm.valid_parent(j) for j in cancel):
+        raise ValueError("Cancellation requires explicit job IDs")
+    return jobs, frozenset(cancel)
+
+
+def read_tasks(api, tag):
+    try:
+        obj, new_tag = api.contents(QUEUE, TASKS, tag)
+    except ApiError as exc:
+        if exc.status == 404:
+            return ([], frozenset()), ""
+        raise
+    if obj is None:
+        return None, tag
+    api.check_private()
+    return parse_tasks(decode_blob(obj)), new_tag
+
+
+def validate_query(params):
+    action = params.get("action")
+    if action == "inventory" and set(params) == {"action", "host"}:
+        if params["host"] not in ("53", "55", "63"):
+            raise ApiError("Unknown inventory host")
+        return
+    if action == "live_status":
+        if set(params) != {"action", "host"} or params["host"] not in ("53", "55"):
+            raise ApiError("Invalid job. Select 53 or 55 for live status")
+        return
+    allowed = {"action", "include_55"} if action == "inventory" else {"action"}
+    if (
+        not isinstance(action, str)
+        or action not in ACTIONS
+        or set(params) - allowed
+        or type(params.get("include_55", False)) is not bool
+    ):
+        raise ApiError("Invalid job. Only installed actions are supported")
+
+
 def load_queue(api, etag="", *, edge=False, resume=False, continuation=False):
     # Keep older workers polling their original queue during rollout.
     path = "edgeshard_queue.json" if edge else "experiment_queue.json"
@@ -100,10 +154,11 @@ def load_queue(api, etag="", *, edge=False, resume=False, continuation=False):
     jobs = worker.parse_jobs(decode_blob(obj))
     for job in jobs:
         params = job["parameters"]
-        action = params.get("action")
         if edge or resume or continuation:
             try:
                 vlm.validate_job(job)
+                if params["stage"] == "matrix":
+                    raise ValueError("Use the project task queue")
                 if (params["stage"] == "resume") != (resume or continuation) or (
                     ("completed" in params) != continuation
                 ):
@@ -113,18 +168,7 @@ def load_queue(api, etag="", *, edge=False, resume=False, continuation=False):
                     "Invalid job. Use the installed EdgeShard preset"
                 ) from exc
             continue
-        if action == "live_status":
-            if set(params) != {"action", "host"} or params["host"] not in ("53", "55"):
-                raise ApiError("Invalid job. Select 53 or 55 for live status")
-            continue
-        allowed = {"action", "include_55"} if action == "inventory" else {"action"}
-        if (
-            not isinstance(action, str)
-            or action not in ACTIONS
-            or set(params) - allowed
-            or type(params.get("include_55", False)) is not bool
-        ):
-            raise ApiError("Invalid job. Only installed actions are supported")
+        validate_query(params)
     return jobs, new_tag
 
 
@@ -278,6 +322,10 @@ def run_job(folder, job, experiment=None):
         outcome = "passed" if code == 0 else "failed"
         if code == 3 and status.get("experiment", {}).get("phase") == "needs-review":
             outcome = "needs-review"
+        if code == 4 and status.get("experiment", {}).get("phase") == "cancelled":
+            # Older uploaders also recognize interrupted receipts.
+            outcome = "interrupted"
+            status["cancelled"] = True
         status.update(status=outcome, exit_code=code)
     except Exception as exc:
         status.update(status="failed", error=type(exc).__name__)
@@ -523,6 +571,10 @@ class Monitor:
         self.resume_jobs = []
         self.continue_tag = ""
         self.continue_jobs = []
+        self.task_tag = ""
+        self.control = None
+        self.plan_jobs = []
+        self.cancelled = frozenset()
         self.local_jobs = []
         self.release: dict = {}
         preset = Path(__file__).with_name("once-150.json")
@@ -552,7 +604,7 @@ class Monitor:
         self.deferred = {}
         self.errors = {}
         self.attempts = {}
-        self.due = {"queue": 0, "status": 0, "upload": 0}
+        self.due = {"queue": 0, "status": 0, "upload": 0, "control": 0}
         self.last_poll = None
         self.dirty = True
         self.last_beat = 0
@@ -573,6 +625,34 @@ class Monitor:
             self.attempts.pop(lane, None)
             LOG.info("%s recovered.", lane)
             self.dirty = True
+
+    def process_control(self):
+        """Never block an existing experiment or its heartbeat on a new task."""
+        if self.control is None:
+            self.control = self.pool.submit(read_tasks, self.api, self.task_tag)
+        if not self.control.done():
+            return False
+        future, self.control = self.control, None
+        try:
+            data, tag = future.result()
+        except Exception:
+            # Do not start a stale plan if its cancellation cannot be checked.
+            self.plan_jobs = []
+            self.task_tag = ""
+            raise
+        if data is not None:
+            self.plan_jobs, self.cancelled = data
+            self.task_tag = tag
+            if self.plan_jobs and not self.errors.get("queue"):
+                self.due["queue"] = 0
+        if self.current in self.cancelled:
+            folder = self.state / self.current
+            marker = folder / "cancel.json"
+            if not marker.exists():
+                worker.write_json(marker, {"id": self.current, "at": worker.now()})
+                LOG.info("Requested cleanup for %s.", self.current)
+                self.dirty = True
+        return True
 
     def ready_jobs(self, free_queries, free_experiment):
         """Fetch and validate, but never claim a job from a background thread."""
@@ -598,6 +678,7 @@ class Monitor:
             self.local_jobs
             + self.jobs
             + self.continue_jobs
+            + self.plan_jobs
             + self.resume_jobs
             + self.edge_jobs
         ):
@@ -606,7 +687,7 @@ class Monitor:
                 continue
             name = job["id"]
             folder = self.state / name
-            if name in self.done or folder.exists():
+            if name in self.done or folder.exists() or name in self.cancelled:
                 continue
             try:
                 self.api.contents(RESULTS, f"results/{name}.json")
@@ -648,7 +729,9 @@ class Monitor:
         for job in ready:
             name = job["id"]
             folder = self.state / name
-            if folder.exists():
+            if folder.exists() or name in self.cancelled:
+                continue
+            if name.startswith("job-plan-") and job not in self.plan_jobs:
                 continue
             query = job["parameters"]["action"] in ACTIONS
             folder.mkdir()
@@ -741,6 +824,15 @@ class Monitor:
         payload = {
             "worker_version": VERSION,
             "fixed_sample_resume": True,
+            "project_tasks": 1,
+            "plans_waiting": [
+                j["id"]
+                for j in self.plan_jobs
+                if j["id"] not in self.cancelled
+                and j["id"] not in self.done
+                and not (self.state / j["id"]).exists()
+            ][:20],
+            "cancel_requested": self.current in self.cancelled,
             "vlm_source": vlm.SOURCE,
             "state": phase,
             "updated_at": worker.now(),
@@ -768,6 +860,7 @@ class Monitor:
             or self.running
             or self.queries
             or self.checking
+            or self.control
             or self.upload
             or self.beating
             or self.deferred
@@ -855,6 +948,7 @@ class Monitor:
             self.upload = self.sending = None
             self.dirty = True
         for lane, action, interval in (
+            ("control", self.process_control, 10 if self.current else 30),
             ("queue", self.poll, POLL),
             ("upload", self.send, POLL),
             ("status", self.heartbeat, LIVE_INTERVAL if self.current else HEARTBEAT),

@@ -167,7 +167,9 @@ print("NPU_OPEN_OK")' 2>&1; then
     exit 8
     ;;
   bench)
-    [[ $host == 53 && $4 =~ ^(equal|edge)$ && $5 =~ ^(8|12|16|24|64|96)$ ]] || exit 2
+    [[ $host == 53 && $4 =~ ^(equal|edge|split-[1-9][0-9]?-[1-9][0-9]?)$ ]] || exit 2
+    [[ $5 =~ ^([1-9][0-9]?|100)$ ]] || exit 2
+    if [[ $4 == split-* && $6 == eval && ${7:-} != 150 ]]; then exit 2; fi
     target="$mode-$4-$5"
     part=$6
     [[ $part == warmup || $part == eval ]] || exit 2

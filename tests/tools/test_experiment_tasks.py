@@ -1,0 +1,356 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Offline controller, worker and cleanup checks for project tasks."""
+
+import binascii
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+from contextlib import contextmanager
+from pathlib import Path
+
+import pytest
+
+from tests.tools.test_experiment_api import Immediate, Repo, response
+from tools import experiment_api as app
+from tools import experimentctl as ctl
+from tools import vlm_edgeshard as vlm
+
+ID = "job-plan-pair"
+MATRIX: dict = {
+    "action": "vlm_edgeshard",
+    "stage": "matrix",
+    "topology": "pair",
+    "devices": {"53": [3], "55": [3]},
+    "eval_count": 150,
+    "runs": [
+        {"layers": [14, 14], "parallel": [8, 12, 64, 96]},
+        {"layers": [27, 1], "parallel": [12, 96]},
+    ],
+}
+
+
+class Project(Repo):
+    def __init__(self):
+        super().__init__()
+        self.jobs = []
+        self.spec = {"jobs": [ctl.job(ID, MATRIX)], "cancel": []}
+
+    def contents(self, branch, path, etag=""):
+        if branch == app.QUEUE and path == app.TASKS:
+            obj = response(json.dumps(self.spec).encode())
+            return (None if etag == obj["sha"] else obj), obj["sha"]
+        return super().contents(branch, path, etag)
+
+
+def test_dispatch_and_cancel_exact_task(tmp_path):
+    api = Project()
+    m = app.Monitor(api, tmp_path, Immediate())
+    m.process_control()
+    assert m.snapshot()["plans_waiting"] == [ID]
+    assert m.ready_jobs(2, False) == []
+    assert m.ready_jobs(2, True) == api.spec["jobs"]
+    assert m.process_control() and m.ready_jobs(2, True) == api.spec["jobs"]
+    m.current = "job-vlm-edge-017"
+    folder = tmp_path / m.current
+    folder.mkdir()
+    api.spec["cancel"].append(ID)
+    m.process_control()
+    assert not (folder / "cancel.json").exists()
+    assert not m.snapshot()["cancel_requested"]
+    assert m.ready_jobs(2, True) == []
+    api.spec["cancel"].append(m.current)
+    m.process_control()
+    assert m.snapshot()["cancel_requested"]
+    assert json.loads((folder / "cancel.json").read_bytes())["id"] == m.current
+    assert m.ready_jobs(2, True) == []
+
+
+def test_plan_generator_and_preview():
+    tools = Path(ctl.__file__).parent
+    cmd = [sys.executable, str(tools / "experiment_plans" / "pp_sweep.py")]
+    args = [
+        "pair",
+        "--cards",
+        "3",
+        "3",
+        "--split",
+        "14",
+        "8",
+        "12",
+        "64",
+        "96",
+        "--split",
+        "27",
+        "12",
+        "96",
+    ]
+    data = subprocess.check_output(cmd + args, timeout=10)
+    assert json.loads(data) == MATRIX
+    preview = subprocess.check_output(
+        [sys.executable, str(tools / "experimentctl.py"), "submit", ID, "-"],
+        input=data,
+        timeout=10,
+    )
+    assert json.loads(preview)["item"] == ctl.job(ID, MATRIX)
+
+
+def test_new_launcher_does_not_change_frozen_resume(tmp_path, monkeypatch):
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w:gz") as archive:
+        for name in ("source.tar", "node.sh", "eval_150.jsonl", "sample_ids.json"):
+            entry = tarfile.TarInfo(name)
+            entry.size = len(name)
+            archive.addfile(entry, io.BytesIO(name.encode()))
+    monkeypatch.setattr(vlm, "package", raw.getvalue)
+    vlm.prepare(tmp_path)
+    (tmp_path / "vlm_edge_node.sh").write_bytes(b"new\r\n")
+    plan = vlm.plan_bundle(tmp_path)
+    assert vlm.installed(tmp_path) == raw.getvalue()
+    with tarfile.open(fileobj=io.BytesIO(plan), mode="r:gz") as archive:
+        node = archive.extractfile("node.sh")
+        assert node and node.read() == b"new\n"
+        for name in ("source.tar", "eval_150.jsonl", "sample_ids.json"):
+            member = archive.extractfile(name)
+            assert member and member.read() == name.encode()
+
+
+def test_matrix_uses_selected_width_and_frozen_eval_only(tmp_path):
+    work = tmp_path / "vlm-0123456789ab"
+    work.mkdir()
+    for tool, body in {
+        "timeout": 'shift; exec "$@"',
+        "docker": 'echo "$@"',
+        "sha256sum": "cat > checked",
+    }.items():
+        path = work / tool
+        path.write_text("#!/bin/sh\n" + body + "\n")
+        path.chmod(0o700)
+    node = Path(vlm.__file__).with_name("vlm_edge_node.sh")
+    cmd = ["bash", str(node), "bench", "53", "pair", "split-18-10", "37", "eval"]
+    env = dict(os.environ, PATH=str(work) + os.pathsep + os.environ["PATH"])
+    assert subprocess.run(cmd, cwd=work, env=env, timeout=8).returncode == 2
+    out = subprocess.check_output(
+        [*cmd, "150"], cwd=work, env=env, timeout=8, text=True
+    )
+    assert "--parallel 37 --number 150" in out
+    assert "--dataset-path /results/eval_150.jsonl" in out
+    assert "--output-dir /results/pair-split-18-10-37-eval" in out
+    assert (work / "checked").read_text().strip() == (
+        vlm.SAMPLE_SHA + "  client/eval_150.jsonl"
+    )
+
+
+def test_control_failure_does_not_block_old_queues(tmp_path):
+    api = Project()
+    m = app.Monitor(api, tmp_path, Immediate())
+    m.process_control()
+    api.spec["jobs"] = [{"id": "broken"}]
+    api.jobs = [ctl.job("job-plan-status", {"action": "smoke"}) | {"id": "job-old"}]
+    with pytest.raises(ValueError):
+        m.process_control()
+    assert m.ready_jobs(2, True) == api.jobs
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"runs": [{"layers": [0, 28], "parallel": [1]}]},
+        {"runs": [{"layers": [13, 16], "parallel": [1]}]},
+        {"runs": [{"layers": [18, 10], "parallel": [12, 12]}]},
+        {"runs": [{"layers": [18, 10], "parallel": ["8;echo"]}]},
+        {"runs": [MATRIX["runs"][0]] * 2},
+        {"devices": {"53": [3], "55": [False]}},
+        {"eval_count": 400},
+        {"topology": "local"},
+        {"cmd": "echo"},
+    ],
+)
+def test_reject_before_dispatch(bad):
+    with pytest.raises(ValueError):
+        ctl.job(ID, MATRIX | bad)
+
+
+def test_matrix_scope_and_deployment_order(tmp_path, monkeypatch):
+    run = vlm.Experiment(tmp_path, "53", "55")
+    launches, groups, archives = [], [], []
+
+    @contextmanager
+    def launch(mode, action, split=vlm.EQUAL):
+        launches.append((mode, action, split))
+        yield
+
+    monkeypatch.setattr(run, "running", launch)
+    monkeypatch.setattr(run, "select_devices", lambda host, mode, device: device)
+    monkeypatch.setattr(run, "bench", lambda *args: groups.append(args))
+    monkeypatch.setattr(run, "archive", lambda *args: archives.append(args))
+    run.eval_count = 150
+    run.matrix(MATRIX)
+    assert run.phase == "finished"
+    assert run.devices == {"pair": {"53": "3", "55": "3"}}
+    assert launches == [
+        ("local", "client", "14,14"),
+        ("pair", "serve", "14,14"),
+        ("pair", "serve", "27,1"),
+    ]
+    assert groups == [("pair", "split-14-14", n) for n in (8, 12, 64, 96)] + [
+        ("pair", "split-27-1", n) for n in (12, 96)
+    ]
+    assert len(archives) == 4
+
+
+def test_cancel_during_ssh_wait_retains_partial_log(tmp_path):
+    folder = tmp_path / ID
+    folder.mkdir()
+    exp = vlm.Experiment(tmp_path, "53", "55", job_dir=folder)
+    log = exp.work / "progress.log"
+    cmd = [
+        sys.executable,
+        "-c",
+        (
+            "import pathlib,time; print('partial',flush=True);"
+            f"pathlib.Path({str(folder / 'cancel.json')!r}).touch();time.sleep(15)"
+        ),
+    ]
+    with pytest.raises(vlm.Cancelled):
+        exp.wait_ssh(cmd, log, 7)
+    assert b"partial" in log.read_bytes()
+
+
+def test_cancel_cleans_only_the_current_services(tmp_path, monkeypatch):
+    folder = tmp_path / ID
+    folder.mkdir()
+    exp = vlm.Experiment(tmp_path, "53", "55", job_dir=folder)
+    exp.devices = {"pair": {"53": "3", "55": "3"}}
+    stopped = []
+
+    class Child:
+        def __init__(self, cmd, **kwargs):
+            assert cmd[-1].startswith("cd " + exp.run + " && ")
+
+        def poll(self):
+            return None
+
+        def wait(self, **kwargs):
+            return 0
+
+    def node(host, mode, action, *args, **kwargs):
+        if action.startswith("stop"):
+            stopped.append((host, mode, action))
+
+    monkeypatch.setattr(vlm.subprocess, "Popen", Child)
+    monkeypatch.setattr(exp, "node", node)
+    with (
+        pytest.raises(vlm.Cancelled),
+        exp.running("local", "client"),
+        exp.running("pair", "serve", "27,1"),
+    ):
+        (folder / "cancel.json").touch()
+        exp.bench("pair", "split-27-1", 12)
+    assert stopped == [
+        ("55", "pair", "stop"),
+        ("53", "pair", "stop"),
+        ("53", "local", "stopclient"),
+    ]
+
+
+def test_cancelled_receipt_upload(tmp_path, monkeypatch):
+    folder = tmp_path / ID
+    folder.mkdir()
+    app.worker.write_json(
+        folder / "status.json",
+        {"id": ID, "worker_version": app.VERSION, "status": "running"},
+    )
+
+    def cancelled(*args):
+        app.worker.write_json(
+            folder / "experiment.json",
+            {"job_id": ID, "source": vlm.SOURCE, "phase": "cancelled"},
+        )
+        return 4
+
+    monkeypatch.setattr(app.worker, "stream_handler", cancelled)
+    result = app.run_job(folder, ctl.job(ID, MATRIX))
+    assert result["status"] == "interrupted" and result["cancelled"]
+    assert list(app.pending_jobs(tmp_path)) == [folder]
+    app.send_job(Repo(), folder)
+    assert not list(app.pending_jobs(tmp_path))
+
+
+def test_submit_lost_reply_and_duplicate_id(monkeypatch):
+    repo = "test/vllm-experiment-results"
+    plan = ctl.job(ID, MATRIX)
+    stored: list[dict] = []
+
+    def api(name, path="", body=None, missing=False):
+        assert name == repo
+        if not path:
+            return dict(private=True, full_name=repo)
+        if "worker.json" in path:
+            return response(b'{"project_tasks":1}')
+        if "results/" in path:
+            return None
+        assert "tasks/current.json" in path
+        if body:
+            assert body["branch"] == app.QUEUE
+            if stored:
+                assert body["sha"] == stored[-1]["sha"]
+            stored.append(response(binascii.a2b_base64(body["content"])))
+            if len(stored) == 1:
+                raise TimeoutError
+            return {"commit": {"sha": "abc"}}
+        return stored[-1] if stored else None
+
+    monkeypatch.setattr(ctl, "api", api)
+    with pytest.raises(TimeoutError):
+        ctl.change(repo, item=plan)
+    assert ctl.change(repo, item=plan) == "Already submitted"
+    with pytest.raises(ValueError, match="different task"):
+        ctl.change(repo, item=ctl.job(ID, {"action": "smoke"}))
+    ctl.change(repo, cancel=ID)
+    assert len(stored) == 2
+    assert app.parse_tasks(app.decode_blob(stored[-1])) == ([plan], {ID})
+
+
+@pytest.mark.skipif(not shutil.which("pwsh"), reason="PowerShell unavailable")
+@pytest.mark.parametrize("host", ["53", "55", "63"])
+def test_selected_inventory_only(tmp_path, host):
+    ssh = tmp_path / "ssh.exe"
+    ssh.write_text(
+        '#!/bin/sh\nif [ "$1" = "-G" ]; then\n'
+        ' case "$2" in experiment-head) n=53;; experiment-55) n=55;;'
+        " experiment-peer) n=63;; esac\n"
+        ' echo "hostname 141.147.135.$n"\nelse echo "$@" >> "$TRACE";fi\n'
+    )
+    ssh.chmod(0o700)
+    trace = tmp_path / "calls"
+    request = tmp_path / "request.json"
+    app.worker.write_json(request, ctl.job(ID, {"action": "inventory", "host": host}))
+    handler = Path(app.__file__).with_name("experiment_worker_handler.ps1")
+    proc = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(handler),
+            str(tmp_path),
+            str(request),
+            str(tmp_path),
+        ],
+        env=dict(
+            os.environ,
+            PATH=str(tmp_path) + os.pathsep + os.environ["PATH"],
+            TRACE=str(trace),
+        ),
+        capture_output=True,
+        text=True,
+        timeout=12,
+        check=True,
+    )
+    assert proc.stdout.strip() == f"=== 141.147.135.{host} ==="
+    assert len(trace.read_text().splitlines()) == 1

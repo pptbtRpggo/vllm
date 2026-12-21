@@ -26,10 +26,39 @@ cmd /c "git pull --ff-only && tools\a.cmd -AutoUpdate"
 以后由发布者指定版本，跳板机每 5 分钟通过现有 GitHub API 检查。普通推送不会触发部署。查看私有仓库 `worker-status` 分支下 `worker.json` 的 `release.commit` 确认运行版本。`waiting-for-idle` 表示已下载、等待空闲，`rolled-back` 表示新版本启动检查未通过、旧版本已恢复，`check-failed` 表示检查或下载失败、稍后重试。
 
 1. 发布者先将测试通过的 worker 代码推到 `pptbtRpggo/vllm` 的 `ysy/experiment-queue`。在该提交的仓库根目录执行 `.venv/bin/python tools/experiment_release.py --manifest`，把输出的 JSON 原样写到私有结果仓库 `worker-queue` 分支根目录的 `worker_release.json`。该文件只含提交号和固定文件清单的 SHA256。发布权限应仅授予受信任的维护者。
-2. 更新器检查提交来自上述分支且包含当前版本，再按提交号下载七个指定的 worker 文件，校验内容。实验期间只准备候选版本。当前任务、只读查询及上传全部完成并核验后，旧进程主动退出。切换前再次确认发布记录，取消发布会继续使用旧版。
+2. 更新器检查提交来自上述分支且包含当前版本，再按提交号下载清单中的 worker 文件并校验内容。实验期间只准备候选版本。当前任务、只读查询及上传全部完成并核验后，旧进程主动退出。切换前再次确认发布记录，取消发布会继续使用旧版。
 3. 新进程先验证 PowerShell 参数、实验包和数据版本，通过后才允许领取任务。启动检查失败会退回原版本，失败版本不重复尝试。修复后发布新提交。已经开始执行的任务失败按原规则记入回执，不自动回滚或重跑。
 
-更新范围限于 worker 运行文件。常驻更新器本身、安装器、模型、数据及已打包的 vLLM 源码不会随发布替换。要关闭自动更新，等空闲后关闭窗口，执行 `.\tools\a.cmd` 恢复普通 API 安装。
+更新范围限于 worker 运行文件和新实验计划使用的节点启动脚本。续跑仍使用安装时冻结的实验包。常驻更新器本身、安装器、模型、数据及已打包的 vLLM 源码不会随发布替换。要关闭自动更新，等空闲后关闭窗口，执行 `.\tools\a.cmd` 恢复普通 API 安装。
+
+## 从开发机下发实验计划
+
+跳板机安装完成后，开发机用已登录的 gh 读取私有结果仓库。看到心跳里有 `project_tasks: 1` 才能提交。下面的命令都在开发机运行。把 OWNER 换成私有结果仓库的账户名。
+
+```bash
+repo=OWNER/vllm-experiment-results
+.venv/bin/python tools/experimentctl.py --repo "$repo" status
+.venv/bin/python tools/experiment_plans/pp_sweep.py pair --cards 3 3 \
+  --split 14 8 12 64 96 --split 27 12 96 > plan.json
+.venv/bin/python tools/experimentctl.py submit job-plan-pair-001 plan.json
+```
+
+上面只预览。每个 `--split` 后的第一个值是第一张卡的层数，后面是这次部署要测的并发。示例只测双机均分四组和 27/1 两组。单机用 `local --cards 3 5`。同一计划可指定多种分层，每种只部署一次。每组使用 100 条独立预热和固定的 150 条正式样本。并发上限 100 来自预热样本数。未指定卡号时会预检并选择空闲卡。
+
+仅需补哪几组就写哪几组。没有计划外的自动补测。计划生成脚本在开发机运行，可按需修改或替换，支持通过标准输入传入 JSON。跳板机只消费计划数据，执行经过版本校验的实验流程。没有开放内联 shell。需要新执行逻辑时，通过上面的版本发布流程更新，不用手动拉取每个计划。
+
+实际提交、单独查询及取消分别使用下面的命令。每行独立操作，按需选择。
+
+```bash
+.venv/bin/python tools/experimentctl.py --repo "$repo" --apply submit job-plan-pair-001 plan.json
+.venv/bin/python tools/experimentctl.py --repo "$repo" --apply query job-plan-check-001 inventory 55
+.venv/bin/python tools/experimentctl.py --repo "$repo" --apply query job-plan-check-002 live_status 53
+.venv/bin/python tools/experimentctl.py --repo "$repo" --apply cancel job-plan-pair-001
+```
+
+控制器只更新私有 `worker-queue` 分支的 `tasks/current.json`，按文件版本写入并读回确认。同一 ID 重试不会重复排队。新计划使用不同的 `job-plan-*` ID。任务领取、运行、回传是三个不同阶段，请分别看 `current_task`、`live` 和 `worker-receipts` 的回执及清单。续跑队列优先，新的模型任务串行，独立查询最多同时两条。
+
+运行时约每 10 秒检查取消请求。指定任务的压测和服务就绪检查可中断，传包、设备预检和归档需等当前操作返回。取消后保留已完成的组，清理该轮自己启动的服务与客户端，成功清理后回执为 `status=interrupted` 和 `cancelled=true`。等待中的计划被取消后不再领取。其他任务不受影响。
 
 ## 在旧版实验运行期间单独查询
 
