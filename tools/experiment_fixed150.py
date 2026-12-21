@@ -117,7 +117,7 @@ def main():
                 "eval_sha256": api.vlm.SAMPLE_SHA,
             },
         )
-        print("Waiting for old service cleanup and uploads. Keep open.")
+        print("Waiting for old service cleanup. Uploads continue on api-7. Keep open.")
         upgrade.wait_and_switch(state, run, OLD, original, updated, retiring=True)
 
 

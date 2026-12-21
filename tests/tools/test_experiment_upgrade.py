@@ -12,6 +12,44 @@ JOB = "job-vlm-edge-test"
 RUN = "vlm-123456abcdef"
 
 
+def test_retire_waits_for_cleanup_but_not_old_upload(tmp_path):
+    job = "job-vlm-edge-015"
+    folder = tmp_path / job
+    folder.mkdir()
+    box = tmp_path / "outbox"
+    box.mkdir()
+    (box / f"{RUN}-retired.json").write_text(
+        json.dumps(
+            dict(
+                run=RUN,
+                job_id=job,
+                reason="replaced-by-fixed-150",
+                replacement="job-vlm-edge-016",
+                eval_sha256=u.api.vlm.SAMPLE_SHA,
+            )
+        )
+    )
+    status = folder / "status.json"
+    data: dict = dict(id=job, worker_version="api-6", status="running")
+    status.write_text(json.dumps(data))
+    assert not u.ready(tmp_path, RUN, job, retiring=True)
+    report = dict(
+        job_id=job,
+        run=RUN,
+        phase="failed",
+        failed_step="local-equal-12-started",
+        error="CalledProcessError",
+    )
+    data.update(status="failed", experiment=report)
+    status.write_text(json.dumps(data))
+    assert not u.ready(tmp_path, RUN, job)
+    assert u.ready(tmp_path, RUN, job, retiring=True)
+    report["error"] = "RuntimeError"
+    status.write_text(json.dumps(data))
+    with pytest.raises(SystemExit):
+        u.ready(tmp_path, RUN, job, retiring=True)
+
+
 def test_completion_guard(tmp_path):
     folder = tmp_path / JOB
     folder.mkdir()

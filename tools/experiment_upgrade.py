@@ -92,17 +92,27 @@ def prepare(state, original):
 
 def ready(state, run, job, *, retiring=False):
     folder = state / job
-    if not (folder / "verified.json").is_file():
+    if not retiring and not (folder / "verified.json").is_file():
         return False
     status = json.loads((folder / "status.json").read_bytes())
+    if status.get("status") == "running":
+        return False
     report = status.get("experiment", {})
     allowed = {("passed", "finished"), ("needs-review", "needs-review")}
-    if (
-        retiring
-        and job == "job-vlm-edge-015"
-        and report.get("failed_step", "").endswith("-started")
-    ):
-        allowed.add(("failed", "failed"))
+    if retiring:
+        marker = json.loads((state / "outbox" / f"{run}-retired.json").read_bytes())
+        if (
+            job != "job-vlm-edge-015"
+            or marker.get("job_id") != job
+            or marker.get("run") != run
+            or marker.get("replacement") != "job-vlm-edge-016"
+            or marker.get("eval_sha256") != api.vlm.SAMPLE_SHA
+            or marker.get("reason") != "replaced-by-fixed-150"
+            or report.get("error") != "CalledProcessError"
+            or not report.get("failed_step", "").endswith("-started")
+        ):
+            raise SystemExit("Expected a deliberate EvalScope stop after cleanup.")
+        allowed = {("failed", "failed")}
     if (
         status.get("id") != job
         or status.get("worker_version") != "api-6"
@@ -113,6 +123,10 @@ def ready(state, run, job, *, retiring=False):
         raise SystemExit("No completed matching experiment. Kept current worker.")
     if any(s["status"] == "running" for _, s in api.worker.local_statuses(state)):
         return False
+    if retiring:
+        # api-7 uses the same durable outbox and resumes any incomplete archives.
+        # A legacy n.cmd also waits here but can never switch a failed job.
+        return True
     if any(api.pending_jobs(state)):
         return False
     # Check every existing upload marker, including the last service archive.
@@ -173,18 +187,18 @@ def wait_and_switch(state, run, job, original, updated, *, retiring=False):
             try:
                 if ready(state, run, job, retiring=retiring):
                     if retiring:
-                        guard.enter_context(exclusive(state / "upgrade.lock"))
+                        guard.enter_context(exclusive(state / "retire-switch.lock"))
                     guard.enter_context(exclusive(state / "vlm.lock"))
                     guard.enter_context(exclusive(state / "backfill.lock"))
                     drained = ready(state, run, job, retiring=retiring)
             except OSError:
                 pass
             if drained:
-                print("Reports verified. Switching worker.")
+                print("Cleanup verified. Switching worker.")
                 switch(state, original, updated)
                 print("Started new worker. Check api-7 heartbeat.")
                 return
-        time.sleep(20)
+        time.sleep(3 if retiring else 20)
 
 
 def main():
