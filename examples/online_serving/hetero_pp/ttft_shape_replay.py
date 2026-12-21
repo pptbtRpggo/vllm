@@ -173,7 +173,7 @@ def _native_library():
     func.argtypes = [
         integer,
         ints,
-        integer,
+        ints,
         integer,
         integer,
         ints,
@@ -205,8 +205,11 @@ def fast_scorer(cost, work, limits, host):
         )
     ):
         return None
-    outputs = {r.output for r in work}
-    if len(outputs) != 1 or len(cost.weights) != limits.inflight:
+    if (
+        not work
+        or len(cost.weights) != limits.inflight
+        or any(type(x) is not int or x < 1 for r in work for x in (r.prompt, r.output))
+    ):
         return None
     max_int = np.iinfo(np.int32).max
     if (
@@ -237,7 +240,7 @@ def fast_scorer(cost, work, limits, host):
         ],
         dtype=np.float64,
     )
-    output = work[0].output
+    outputs = np.array([r.output for r in work], dtype=np.int32)
 
     def score(parts):
         if len(parts) != limits.inflight or min(parts) < 1 or max(parts) >= max_int:
@@ -246,7 +249,7 @@ def fast_scorer(cost, work, limits, host):
         code = native(
             len(work),
             prompts,
-            output,
+            outputs,
             limits.concurrency,
             len(parts),
             np.array(parts, dtype=np.int32),

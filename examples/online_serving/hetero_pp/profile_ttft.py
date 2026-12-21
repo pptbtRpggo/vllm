@@ -169,7 +169,8 @@ def fit_clock(client, scheduler, measured, output_tokens):
         len(emits) != len(client)
         or min(ingress + emits) < 0
         or any(
-            processed[k] != r["prompt_tokens"] + output_tokens - 1
+            processed[k]
+            != r["prompt_tokens"] + r.get("output_tokens", output_tokens) - 1
             for k, r in by_id.items()
         )
     ):
@@ -203,6 +204,7 @@ class Calibration:
     measured: dict
     prompt_lengths: list
     host: HostTiming
+    output_lengths: list[int]
 
 
 def _capture(trace):
@@ -264,7 +266,19 @@ def _capture(trace):
         )
     ):
         raise ValueError("incomplete calibration client receipts")
-    host = fit_clock(client, clocks["scheduler"], measured, workload["max_tokens"])
+    cap = workload["max_tokens"]
+    outputs = []
+    for key in expected:
+        row = client[key]
+        natural = not workload.get("ignore_eos", True)
+        size = row.get("output_tokens", None if natural else cap)
+        if type(size) is not int or not 1 <= size <= cap:
+            raise ValueError("missing or invalid measured output length")
+        reason = row.get("finish_reason", None if natural else "length")
+        if not ((reason == "length" and size == cap) or (natural and reason == "stop")):
+            raise ValueError("invalid calibration finish reason")
+        outputs.append(size)
+    host = fit_clock(client, clocks["scheduler"], measured, cap)
     return Calibration(
         manifest,
         hashlib.sha256(manifest_raw).hexdigest(),
@@ -275,6 +289,7 @@ def _capture(trace):
         measured,
         lengths,
         host,
+        outputs,
     )
 
 
@@ -330,6 +345,8 @@ def plan(
         if (
             any(extra.manifest[key] != manifest[key] for key in compat)
             or extra.manifest["workload"]["max_tokens"] != workload["max_tokens"]
+            or extra.manifest["workload"].get("ignore_eos", True)
+            != workload.get("ignore_eos", True)
             or _wire_factors(trace) != _wire_factors(mixed_trace)
         ):
             raise ValueError("incompatible supplemental mixed calibration")
@@ -378,15 +395,21 @@ def plan(
 
     lengths = calibration.prompt_lengths
     work = [
-        RequestSize(lengths[i % len(lengths)], workload["max_tokens"])
+        RequestSize(
+            lengths[i % len(lengths)], calibration.output_lengths[i % len(lengths)]
+        )
         for i in range(count)
     ]
     if request_sizes is not None:
         if len(request_sizes) != count or any(
-            w.output != workload["max_tokens"] or w.prompt < 1 for w in request_sizes
+            type(w.output) is not int
+            or type(w.prompt) is not int
+            or not 1 <= w.output <= workload["max_tokens"]
+            or w.prompt < 1
+            for w in request_sizes
         ):
             raise ValueError(
-                "request lengths must match count and captured output length"
+                "request lengths must match count and respect the captured output cap"
             )
         work = request_sizes
     if any(w.prompt + w.output > cfg["max_model_len"] for w in work):
@@ -501,17 +524,21 @@ def plan(
         feasible_count=search["feasible_count"],
         assumptions=[
             (
-                "user-supplied prompt lengths"
+                "user-supplied prompt/output pairs in send order"
                 if request_sizes is not None
-                else "synthetic prompt lengths in measured order"
-            )
-            + ", fixed output length",
+                else "measured training prompt/output pairs cycled in file order"
+                if workload.get("dataset_sha256")
+                else "synthetic prompt lengths in measured order, fixed output length"
+            ),
             "FCFS, closed-loop refill, FIFO stages and links, no preemption",
             "per-rank homogeneous decoder layers; batch-shape ridge cost",
             "unmeasured host delays set to zero",
         ],
         target_prompt_lengths=[w.prompt for w in work],
-        output_tokens=work[0].output,
+        output_tokens=work[0].output if len({w.output for w in work}) == 1 else None,
+        output_cap=workload["max_tokens"],
+        dataset_sha256=workload.get("dataset_sha256"),
+        target_output_lengths=[w.output for w in work],
         fit=fits,
         calibration_batch_errors=fit_errors,
         host_timing_ms=asdict(host),

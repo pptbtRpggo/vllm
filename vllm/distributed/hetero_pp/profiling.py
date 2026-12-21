@@ -504,7 +504,8 @@ class StageProfiler:
         )
         if self.compute_timing not in ("event", "host-sync"):
             raise ValueError("unknown compute timing")
-        inner = getattr(model, "model", model)
+        decoder = getattr(model, "language_model", model)
+        inner = getattr(decoder, "model", decoder)
         start, end = (
             getattr(inner, "start_layer", None),
             getattr(inner, "end_layer", None),

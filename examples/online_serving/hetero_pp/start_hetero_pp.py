@@ -151,6 +151,11 @@ def argument_parser():
         metavar="C",
         help="按客户端并发 C 做闭环 TTFT 分层（默认 P90）",
     )
+    parser.add_argument(
+        "--profile-dataset",
+        type=Path,
+        help="含 question 的训练 JSONL，TTFT 采样时按自然 EOS 停止",
+    )
     parser.add_argument("--ttft-metric", choices=("p90", "p99", "mean"))
     parser.add_argument(
         "--profile-requests", type=int, help="TTFT 规划请求数，默认 150"
@@ -264,6 +269,16 @@ def validate_options(args):
         ):
             raise ValueError("--profile-ttft 的并发数、请求数和输出长度须为正整数")
         args.profile = True
+    if args.profile_dataset is not None:
+        if not args.profile or args.profile_closed_loop or args.chat_template:
+            raise ValueError(
+                "--profile-dataset 需要 --profile 或 --profile-ttft 和模型原生模板"
+            )
+        args.profile_dataset = args.profile_dataset.expanduser().resolve(strict=True)
+        if not args.profile_dataset.is_file():
+            raise ValueError("--profile-dataset 需要 JSONL 文件")
+        if args.profile_ttft is not None and args.output_tokens is None:
+            args.output_tokens = 1024
     args.transport = args.transport or ("hccl" if args.pp_size == 2 else "gloo")
     if args.gloo_links and (args.pp_size != 3 or args.transport != "gloo"):
         raise ValueError("--gloo-links 仅用于三机 Gloo PP3")
@@ -384,9 +399,16 @@ def validate_options(args):
         raise ValueError("gpu-memory-utilization 需在 0 和 1 之间")
     args.model = args.model.expanduser().resolve(strict=True)
     config = json.loads((args.model / "config.json").read_text())
-    if config.get("architectures") not in (["LlamaForCausalLM"], ["Qwen2ForCausalLM"]):
-        raise ValueError("当前入口只支持 LlamaForCausalLM/Qwen2ForCausalLM")
-    total = config.get("num_hidden_layers")
+    architecture = config.get("architectures")
+    if architecture == ["Qwen2VLForConditionalGeneration"]:
+        if args.transport != "hccl":
+            raise ValueError("Qwen2-VL 当前支持原生 HCCL PP")
+        text = config.get("text_config") or config
+        total = text.get("num_hidden_layers", config.get("num_hidden_layers"))
+    elif architecture in (["LlamaForCausalLM"], ["Qwen2ForCausalLM"]):
+        total = config.get("num_hidden_layers")
+    else:
+        raise ValueError("当前入口只支持 LlamaForCausalLM/Qwen2ForCausalLM/Qwen2-VL")
     if type(total) is not int or total < args.pp_size:
         raise ValueError("模型 num_hidden_layers 必须为整数且至少等于 PP stage 数")
     if args.layers is None:
@@ -596,6 +618,8 @@ def profile_head_command(args, role):
             for name, default, key in _PROFILE_OPTIONS
         }
     )
+    if args.profile_dataset is not None:
+        environment["PROFILE_DATASET"] = str(args.profile_dataset)
     if args.profile_ttft is not None:
         environment["PROFILE_TTFT_CONCURRENCY"] = str(args.profile_ttft)
         environment["PROFILE_TTFT_METRIC"] = args.ttft_metric or "p90"

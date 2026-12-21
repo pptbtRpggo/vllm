@@ -11,6 +11,7 @@ head="${HEAD_IP:-${HEAD_LAST:-}}"
 peer="${PEER_IP:-${PEER_LAST:-}}"
 head_soc="" peer_soc="" middle="" middle_soc="" transport="" pp_size=4
 model="${HOST_MODEL_DIR:-}"
+profile_dataset=""
 log_dir="${HOST_LOG_DIR:-${HOME:?需要 HOME 或 HOST_LOG_DIR}/vllm_hetero_pp_logs}"
 image_910b="${IMAGE_910B:-quay.io/ascend/vllm-ascend:v0.23.0-openeuler}"
 image_310p="${IMAGE_310P:-quay.io/ascend/vllm-ascend:v0.23.0-310p-openeuler}"
@@ -55,6 +56,7 @@ usage() {
   --npu-core-fractions LIST
                        每个 stage 一个核心比例，例如三机 PP3 用 1,1/2,1
   --profile           Gloo 或 HCCL：head 采集/打印统计/生成 DP，不启动 API
+  --profile-dataset FILE   训练 JSONL，使用原生对话模板，TTFT 输出上限默认 1024
   --profile-ttft C    按并发 C 回放候选分层，默认优化 P90 TTFT
   --ttft-metric p90|p99|mean  --profile-requests N（默认 150） --output-tokens N（默认 1）
   --profile-closed-loop C:N [--output-tokens N]
@@ -205,6 +207,10 @@ while (($#)); do
       (($# >= 2)) && [[ -n "$2" && "$2" != --* ]] || die '--gloo-links 缺少数据 IP'
       gloo_links="$2"; shift 2 ;;
     --profile) profile=true; shift ;;
+    --profile-dataset)
+      [[ -f "${2:-}" && -r "$2" && "$2" != *,* ]] || die '--profile-dataset 需要可读 JSONL'
+      profile_dataset="$(cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")"
+      forward+=("--profile-dataset" "/work/pp_training.jsonl"); shift 2 ;;
     --profile-closed-loop)
       [[ ${2:-} =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]] || die '--profile-closed-loop 需要 并发数:请求数'
       profile=true; forward+=("$1" "$2"); shift 2 ;;
@@ -451,6 +457,10 @@ else
 command+=(--mount "type=bind,src=$run_dir,dst=/work/hetero_logs"
   --mount "type=bind,src=$model,dst=/workspace/model,readonly"
   -e "HETERO_PP_ROLE=$role" -e "HETERO_PP_TRANSPORT=$transport")
+if [[ -n "$profile_dataset" ]]; then
+  "$profile" || die '--profile-dataset 需要 --profile 或 --profile-ttft'
+  command+=(--mount "type=bind,src=$profile_dataset,dst=/work/pp_training.jsonl,readonly")
+fi
 if "$profile" && [[ -n "$trace_root" ]]; then
   command+=(--mount "type=bind,src=$trace_root,dst=/work/hetero_profiles"
     -e HETERO_PP_MODE=profile)
