@@ -10,6 +10,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("topology", choices=("local", "pair"))
     parser.add_argument("--cards", type=int, nargs=2, metavar=("FIRST", "SECOND"))
+    parser.add_argument("--fixed-output-tokens", type=int, metavar="N")
     parser.add_argument(
         "--split",
         nargs="+",
@@ -31,6 +32,10 @@ def main():
         "eval_count": 150,
         "runs": runs,
     }
+    if args.fixed_output_tokens is not None:
+        if not 1 <= args.fixed_output_tokens <= 1024:
+            parser.error("Expected a fixed output length in [1, 1024]")
+        params["fixed_output_tokens"] = args.fixed_output_tokens
     if args.cards:
         a, b = args.cards
         params["devices"] = (

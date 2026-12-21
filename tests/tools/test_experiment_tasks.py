@@ -7,6 +7,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -156,6 +157,42 @@ def test_control_failure_does_not_block_old_queues(tmp_path):
     assert m.ready_jobs(2, True) == api.jobs
 
 
+def test_fixed_output_matrix_checks_each_row(tmp_path, monkeypatch):
+    params = MATRIX | {"fixed_output_tokens": 32}
+    assert ctl.job(ID, params)["parameters"] == params
+    exp = vlm.Experiment(tmp_path, "53", "55")
+    exp.eval_count = 150
+    exp.fixed_output_tokens = 32
+    commands = []
+
+    def node(host, mode, action, args, **kwargs):
+        commands.append(args)
+        count = int(args.split()[-2])
+        return f"| {count} / {count} / 0 |".encode()
+
+    monkeypatch.setattr(exp, "node", node)
+    monkeypatch.setattr(exp, "archive", lambda *_: None)
+    exp.bench("pair", "split-19-9", 96)
+    assert commands == ["split-19-9 96 warmup 100 32", "split-19-9 96 eval 150 32"]
+    rec = json.loads(next(exp.out.glob("*-recorded.json")).read_bytes())
+    assert rec["fixed_output_tokens"] == 32 and rec["ignore_eos"] is True
+
+    script = Path(vlm.__file__).with_name("vlm_edge_node.sh").read_text()
+    check = script.split("<<'CHECK'\n")[1].split("\nCHECK\n")[0]
+    path = tmp_path / "results" / "benchmark_data.db"
+    path.parent.mkdir()
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE result(request, success, completion_tokens)")
+        req = json.dumps({"max_tokens": 32, "min_tokens": 32, "ignore_eos": True})
+        db.executemany("INSERT INTO result VALUES (?, 1, 32)", [(req,)] * 150)
+    cmd = [sys.executable, "-c", check, str(tmp_path), "150", "32"]
+    subprocess.run(cmd, check=True, timeout=5)
+    with db:
+        db.execute("UPDATE result SET completion_tokens=31 WHERE rowid=1")
+    assert subprocess.run(cmd, capture_output=True, timeout=5).returncode != 0
+    db.close()
+
+
 @pytest.mark.parametrize(
     "bad",
     [
@@ -166,6 +203,10 @@ def test_control_failure_does_not_block_old_queues(tmp_path):
         {"runs": [MATRIX["runs"][0]] * 2},
         {"devices": {"53": [3], "55": [False]}},
         {"eval_count": 400},
+        {"fixed_output_tokens": True},
+        {"fixed_output_tokens": "32"},
+        {"fixed_output_tokens": 0},
+        {"fixed_output_tokens": 1025},
         {"topology": "local"},
         {"cmd": "echo"},
     ],

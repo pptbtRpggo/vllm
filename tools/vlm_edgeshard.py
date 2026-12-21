@@ -207,6 +207,10 @@ def validate_matrix(params):
     """Check the PP2 workload before allocating a server or contacting SSH."""
     mode = params.get("topology")
     runs = params.get("runs")
+    if "fixed_output_tokens" in params:
+        length = params["fixed_output_tokens"]
+        if type(length) is not int or not 1 <= length <= 1024:
+            raise ValueError("Expected a fixed output length in [1, 1024]")
     if (
         mode not in ("local", "pair")
         or params.get("eval_count") != 150
@@ -269,8 +273,7 @@ def validate_job(job):
     if params.get("stage") == "matrix":
         validate_matrix(params)
         keys.update(("runs", "eval_count"))
-        if "devices" in params:
-            keys.add("devices")
+        keys.update(params.keys() & {"devices", "fixed_output_tokens"})
     if params.get("stage") == "resume":
         keys.update(("resume_from", "archives"))
         if type(params.get("eval_count")) is int and params["eval_count"] == 150:
@@ -571,6 +574,7 @@ class Experiment:
         self.unverified = []
         self.service_logs = []
         self.eval_count = 400
+        self.fixed_output_tokens = None
 
     def publish(self, key, data):
         path = self.out / (self.run + "-" + key)
@@ -597,6 +601,8 @@ class Experiment:
         )
         if self.source_sha256:
             record["source_sha256"] = self.source_sha256
+        if self.fixed_output_tokens is not None:
+            record.update(fixed_output_tokens=self.fixed_output_tokens, ignore_eos=True)
         if self.job_dir:
             record["job_id"] = self.job_dir.name
             tmp = self.job_dir / "experiment.tmp"
@@ -948,12 +954,15 @@ class Experiment:
             phase = key + "-" + part
             path = self.work / (phase + ".log")
             self.status(phase, expected=expected, logs=[path.name, *self.service_logs])
+            suffix = " 150" if expected == 150 else ""
+            if self.fixed_output_tokens is not None:
+                suffix = f" {expected} {self.fixed_output_tokens}"
             try:
                 log = self.node(
                     "53",
                     mode,
                     "bench",
-                    f"{label} {width} {part}" + (" 150" if expected == 150 else ""),
+                    f"{label} {width} {part}{suffix}",
                     timeout=7250,
                     log=path,
                 )
@@ -1022,6 +1031,8 @@ class Experiment:
             ):
                 raise ValueError("Source request does not match execution")
         self.eval_count = (resume or {}).get("eval_count", 400)
+        if stage == "matrix":
+            self.fixed_output_tokens = resume.get("fixed_output_tokens")
         modes = tuple(PAIRS) if topology == "both" else (topology,)
         self.status("started", topology=topology, stage=stage)
         try:
