@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory = $true, ParameterSetName = "Job")][string]$Request,
     [Parameter(Mandatory = $true, ParameterSetName = "Job")][string]$ResultDir,
     [Parameter(ParameterSetName = "Job")][switch]$ModelPaths,
-    [Parameter(Mandatory = $true, ParameterSetName = "Edge")][switch]$EdgeShard
+    [Parameter(Mandatory = $true, ParameterSetName = "Edge")][switch]$EdgeShard,
+    [Parameter(ParameterSetName = "Edge")][string]$QueuedRequest
 )
 
 $ErrorActionPreference = "Stop"
@@ -36,13 +37,18 @@ function Find-ExperimentSshTarget($Ssh, $Alias, $Address) {
     return $null
 }
 
-# Local command only. No network queue action can enter this branch.
+# Resolve SSH targets locally for both manual and installed EdgeShard runs.
 if ($EdgeShard) {
     $Ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
     $HeadLogin = Find-ExperimentSshTarget $Ssh "experiment-head" "141.147.135.53"
-    $PeerLogin = Find-ExperimentSshTarget $Ssh "experiment-55" "141.147.135.55"
+    $PeerLogin = "unused"
+    if (!$QueuedRequest -or (Get-Content -LiteralPath $QueuedRequest -Raw -Encoding UTF8 | ConvertFrom-Json).parameters.topology -ne "local") {
+        $PeerLogin = Find-ExperimentSshTarget $Ssh "experiment-55" "141.147.135.55"
+    }
     if (!$HeadLogin -or !$PeerLogin) { throw "Missing SSH login for 53 or 55" }
-    & py -3 -u (Join-Path $PSScriptRoot "vlm_edgeshard.py") $HeadLogin $PeerLogin
+    $RunArgs = @($HeadLogin, $PeerLogin)
+    if ($QueuedRequest) { $RunArgs += @("--queued", $QueuedRequest) }
+    & py -3 -u (Join-Path $PSScriptRoot "vlm_edgeshard.py") @RunArgs
     exit $LASTEXITCODE
 }
 

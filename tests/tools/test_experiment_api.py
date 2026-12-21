@@ -6,7 +6,9 @@ import base64
 import hashlib
 import json
 from concurrent.futures import Future
+from http.client import HTTPMessage
 from io import BytesIO
+from typing import Any
 from urllib.error import HTTPError, URLError
 
 import pytest
@@ -32,6 +34,7 @@ class Repo(g.GitHub):
     def __init__(self):
         self.repo = "test/vllm-experiment-results"
         self.jobs = [JOB]
+        self.edge_jobs = []
         self.blobs = {}
         self.tree_map = {}
         self.beats = []
@@ -42,6 +45,10 @@ class Repo(g.GitHub):
 
     def contents(self, branch, path, etag=""):
         if branch == g.QUEUE:
+            if path == "edgeshard_queue.json":
+                if not self.edge_jobs:
+                    raise g.ApiError("missing", 404)
+                return (None if etag else response(g.encode(self.edge_jobs))), "edge"
             assert path == "experiment_queue.json"
             return (None if etag else response(g.encode(self.jobs))), "tag"
         assert branch == g.RESULTS
@@ -106,7 +113,7 @@ def test_manual_upload_retries_lost_reply_without_another_commit(state):
     (state / "outbox" / "unfinished.part").touch()
     (state / "outbox" / "directory").mkdir()
     (state / "sensitive").touch()
-    seen = {}
+    seen: dict = {}
     assert not list(w.manual_files(state, seen))
     (item,) = w.manual_files(state, seen)
     api.drop = True
@@ -207,7 +214,7 @@ def test_refuse_uninstalled_commands(params):
 
 class Immediate:
     def submit(self, fn, *args):
-        result = Future()
+        result: Future[Any] = Future()
         try:
             result.set_result(fn(*args))
         except Exception as error:
@@ -286,13 +293,17 @@ def test_status_uses_previous_sha(monkeypatch):
     assert json.loads(base64.b64decode(body["content"])) == {"state": "idle"}
 
 
+def github_headers():
+    headers = HTTPMessage()
+    headers["X-GitHub-Request-Id"] = "id"
+    return headers
+
+
 @pytest.mark.parametrize(
     "error,reason",
     [
         (
-            HTTPError(
-                "private", 403, "private", {"X-GitHub-Request-Id": "id"}, BytesIO()
-            ),
+            HTTPError("private", 403, "private", github_headers(), BytesIO()),
             "GITHUB-403",
         ),
         (URLError(TimeoutError("private")), "TIMEOUT"),
@@ -354,7 +365,7 @@ def test_304_and_conditional_request(monkeypatch):
     class Unchanged:
         def open(self, req, timeout):
             assert req.get_header("If-none-match") == '"tag"'
-            raise HTTPError("url", 304, "not modified", {}, BytesIO())
+            raise HTTPError("url", 304, "not modified", HTTPMessage(), BytesIO())
 
     monkeypatch.setattr(g.request, "build_opener", lambda *args: Unchanged())
     assert g.GitHub("dummy").call("user", etag='"tag"') == (None, '"tag"')
@@ -380,3 +391,111 @@ def test_setup_and_restart_use_protected_token(state, monkeypatch):
         w.getpass, "getpass", lambda _: pytest.fail("prompt on restart")
     )
     assert w.configure(state, False, "") == api
+
+
+def edge_repo(stage="check"):
+    api = Repo()
+    api.jobs = []
+    api.edge_jobs = [
+        {
+            "id": "job-vlm-test",
+            "commit": w.vlm.SOURCE,
+            "parameters": {
+                "action": "vlm_edgeshard",
+                "topology": "both",
+                "stage": stage,
+            },
+        }
+    ]
+    return api
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"topology": "63"},
+        {"stage": "shell"},
+        {"command": "echo"},
+        {"action": "smoke"},
+        {"topology": []},
+        {"stage": None},
+    ],
+)
+def test_edge_preset_is_closed(changes):
+    api = edge_repo()
+    api.edge_jobs[0]["parameters"].update(changes)
+    with pytest.raises(g.ApiError, match="preset"):
+        w.load_queue(api, edge=True)
+
+
+def test_edge_revision_and_queue():
+    api = edge_repo()
+    api.jobs = api.edge_jobs
+    with pytest.raises(g.ApiError, match="installed actions"):
+        w.load_queue(api)
+    api.edge_jobs[0]["commit"] = "b" * 40
+    with pytest.raises(g.ApiError, match="preset"):
+        w.load_queue(api, edge=True)
+
+
+def test_edge_waits_for_manual_run_and_deduplicates(state, monkeypatch):
+    api = edge_repo()
+    monitor = w.Monitor(api, state, Immediate())
+    monkeypatch.setattr(w.vlm, "installed", lambda _: b"fixed")
+    monkeypatch.setattr(w.worker, "stream_handler", lambda *_: pytest.fail("no SSH"))
+    with (state / "vlm.lock").open("a+b") as lock:
+        w.worker.lock_worker(lock)
+        monitor.poll()
+        assert monitor.running is None
+        assert not (state / "job-vlm-test").exists()
+    monitor.poll()
+    assert monitor.running is not None
+    result = monitor.running.result()
+    assert result["status"] == "passed"
+    assert result["bundle_sha256"] == hashlib.sha256(b"fixed").hexdigest()
+    monitor.heartbeat()
+    assert api.beats[-1]["vlm_source"] == w.vlm.SOURCE
+    w.Monitor(api, state, Immediate()).poll()
+    assert api.preflights == 1
+
+
+@pytest.mark.parametrize(
+    "stage,phase,rc,expected",
+    [
+        ("profile", "profile-complete", 0, "passed"),
+        ("full", "finished", 0, "passed"),
+        ("full", "needs-review", 3, "needs-review"),
+        ("full", "profile-complete", 0, "failed"),
+        ("full", "wrong-job", 0, "failed"),
+        ("profile", None, 0, "failed"),
+    ],
+)
+def test_edge_receipts(state, monkeypatch, stage, phase, rc, expected):
+    api = edge_repo(stage)
+
+    def handler(cmd, folder, log):
+        assert cmd[-3:] == [
+            "-EdgeShard",
+            "-QueuedRequest",
+            str(folder / "request.json"),
+        ]
+        assert json.loads((folder / "request.json").read_bytes()) == api.edge_jobs[0]
+        log.write_bytes(b"test")
+        if phase:
+            w.worker.write_json(
+                folder / "experiment.json",
+                dict(
+                    job_id="other" if phase == "wrong-job" else folder.name,
+                    source=w.vlm.SOURCE,
+                    phase=phase,
+                ),
+            )
+        return rc
+
+    monkeypatch.setattr(w.worker, "stream_handler", handler)
+    monitor = w.Monitor(api, state, Immediate())
+    monitor.poll()
+    assert monitor.running.result()["status"] == expected
+    (folder,) = w.pending_jobs(state)
+    w.send_job(api, folder)
+    assert "results/job-vlm-test.json" in api.tree_map

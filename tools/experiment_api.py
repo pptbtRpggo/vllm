@@ -20,6 +20,7 @@ from urllib.parse import quote
 
 if __package__:
     from . import run_experiment_queue as worker
+    from . import vlm_edgeshard as vlm
     from .experiment_github import (
         CODE,
         QUEUE,
@@ -32,6 +33,7 @@ if __package__:
     )
 else:
     import run_experiment_queue as worker
+    import vlm_edgeshard as vlm
     from experiment_github import (
         CODE,
         QUEUE,
@@ -43,7 +45,7 @@ else:
         publish,
     )
 
-VERSION = "api-2"
+VERSION = "api-3"
 POLL = 15
 HEARTBEAT = 60
 LOG = worker.logger
@@ -72,8 +74,15 @@ def protect(value, decrypt=False):
         ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(dst.data))
 
 
-def load_queue(api, etag=""):
-    obj, new_tag = api.contents(QUEUE, "experiment_queue.json", etag)
+def load_queue(api, etag="", *, edge=False):
+    # Keep older workers polling their original queue during rollout.
+    path = "edgeshard_queue.json" if edge else "experiment_queue.json"
+    try:
+        obj, new_tag = api.contents(QUEUE, path, etag)
+    except ApiError as exc:
+        if not edge or exc.status != 404:
+            raise
+        return [], ""
     if obj is None:
         return None, etag
     api.check_private()
@@ -81,6 +90,14 @@ def load_queue(api, etag=""):
     for job in jobs:
         params = job["parameters"]
         action = params.get("action")
+        if edge:
+            try:
+                vlm.validate_job(job)
+            except ValueError as exc:
+                raise ApiError(
+                    "Invalid job. Use the installed EdgeShard preset"
+                ) from exc
+            continue
         allowed = {"action", "include_55"} if action == "inventory" else {"action"}
         if (
             not isinstance(action, str)
@@ -156,7 +173,46 @@ def run_job(folder, job):
     log = folder / "run.log"
     status = json.loads(state.read_text("utf-8"))
     try:
-        if job["parameters"]["action"] == "smoke":
+        if job["parameters"]["action"] == "vlm_edgeshard":
+            params = vlm.validate_job(job)
+            status["parameters"] = params
+            if params["stage"] == "check":
+                blob = vlm.installed(Path(__file__).parent)
+                status["bundle_sha256"] = hashlib.sha256(blob).hexdigest()
+                log.write_text(
+                    "Installed EdgeShard bundle verified. No SSH or NPU use.\n", "utf-8"
+                )
+                code = 0
+            else:
+                handler = Path(__file__).with_name("experiment_worker_handler.ps1")
+                cmd = [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "RemoteSigned",
+                    "-File",
+                    str(handler),
+                    "-EdgeShard",
+                    "-QueuedRequest",
+                    str(folder / "request.json"),
+                ]
+                code = worker.stream_handler(cmd, folder, log)
+                receipt = folder / "experiment.json"
+                if receipt.exists():
+                    report = json.loads(receipt.read_text("utf-8"))
+                    if (
+                        report.get("job_id") != job["id"]
+                        or report.get("source") != vlm.SOURCE
+                    ):
+                        raise ValueError("Wrong experiment receipt")
+                    status["experiment"] = report
+                expected = (
+                    "profile-complete" if params["stage"] == "profile" else "finished"
+                )
+                if code == 0 and status.get("experiment", {}).get("phase") != expected:
+                    raise ValueError("Missing completed experiment receipt")
+        elif job["parameters"]["action"] == "smoke":
             log.write_text(
                 f"Experiment scripts verified via API at {job['commit']}\n",
                 encoding="utf-8",
@@ -180,7 +236,10 @@ def run_job(folder, job):
             if job["parameters"]["action"] == "recent_experiments":
                 cmd.append("-ModelPaths")
             code = worker.stream_handler(cmd, folder, log)
-        status.update(status="passed" if code == 0 else "failed", exit_code=code)
+        outcome = "passed" if code == 0 else "failed"
+        if code == 3 and status.get("experiment", {}).get("phase") == "needs-review":
+            outcome = "needs-review"
+        status.update(status=outcome, exit_code=code)
     except Exception as exc:
         status.update(status="failed", error=type(exc).__name__)
     status["finished_at"] = worker.now()
@@ -322,6 +381,8 @@ class Monitor:
         self.api, self.state, self.pool = api, state, pool
         self.etag = ""
         self.jobs = []
+        self.edge_tag = ""
+        self.edge_jobs = []
         saved = list(worker.local_statuses(state))
         self.done = {path.parent.name for path, _ in saved}
         self.seen = {}
@@ -364,12 +425,16 @@ class Monitor:
         if jobs is not None:
             self.jobs = jobs
             self.etag = tag
+        edge_jobs, edge_tag = load_queue(self.api, self.edge_tag, edge=True)
+        if edge_jobs is not None:
+            self.edge_jobs = edge_jobs
+            self.edge_tag = edge_tag
         if not self.last_poll:
             LOG.info("Queue online. Version %s.", VERSION)
         self.last_poll = worker.now()
         if self.running:
             return
-        for job in self.jobs:
+        for job in self.jobs + self.edge_jobs:
             name = job["id"]
             folder = self.state / name
             if name in self.done or folder.exists():
@@ -384,6 +449,13 @@ class Monitor:
             else:
                 self.done.add(name)
                 continue
+            if job["parameters"]["action"] == "vlm_edgeshard":
+                # Leave the job unclaimed while a manually launched run is active.
+                with (self.state / "vlm.lock").open("a+b") as lock:
+                    try:
+                        worker.lock_worker(lock)
+                    except (PermissionError, BlockingIOError):
+                        continue
             preflight(self.api, job)
             folder.mkdir()
             worker.write_json(folder / "request.json", job)
@@ -428,6 +500,7 @@ class Monitor:
         phase = "running" if self.current else "uploading" if self.sending else "idle"
         payload = {
             "worker_version": VERSION,
+            "vlm_source": vlm.SOURCE,
             "state": phase,
             "updated_at": worker.now(),
             "last_poll_ok": self.last_poll,
@@ -520,6 +593,8 @@ def main():
             return 1 if args.setup else 0
         for sub in ("outbox", "verified-files"):
             (state / sub).mkdir(exist_ok=True)
+        if args.setup:
+            vlm.prepare(state / "api-worker")
         api = configure(state, args.setup, args.proxy, args.renew)
         print("Manual experiment files:", state / "outbox")
         if args.setup:

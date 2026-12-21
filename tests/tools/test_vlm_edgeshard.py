@@ -18,9 +18,8 @@ def test_valid_plan_and_cards():
     for x, y in [(14, 13), (0, 28), (27, True), (15.5, 12.5)]:
         with pytest.raises(ValueError):
             v.layers(json.dumps({"stages": [{"layers": x}, {"layers": y}]}))
-    assert v.cards(FREE, 2) == "3,5"
-    with pytest.raises(ValueError):
-        v.cards(FREE, 3)
+    assert v.idle_cards(FREE) == ["3", "5"]
+    assert not v.idle_cards(b"occupied")
     assert list(v.cases("pair", "14,14")) == [("equal", "14,14", [8, 12, 64, 96])]
 
 
@@ -40,6 +39,8 @@ def test_dispatch(tmp_path, monkeypatch):
             return '{"stages":[{"layers":22},{"layers":6}]}'
         if action == "check":
             return FREE
+        if action == "probe":
+            return b"NPU_OPEN_OK"
         assert host == "53" and action == "bench"
         benchmarks.append((mode, args))
         return b"100 / 100 / 0\n400 / 400 / 0"
@@ -119,3 +120,51 @@ def test_bundled_data_integrity_without_network(monkeypatch):
     monkeypatch.setattr(v, "HASHES", {"train_600.jsonl": "bad"})
     with pytest.raises(ValueError, match="Unexpected SOW version"):
         v.package()
+
+
+def test_installed_bundle(tmp_path, monkeypatch):
+    monkeypatch.setattr(v, "package", lambda: b"fixed")
+    v.prepare(tmp_path)
+    assert v.installed(tmp_path) == b"fixed"
+    next(tmp_path.glob("*.tgz")).write_bytes(b"changed")
+    with pytest.raises(ValueError, match="changed"):
+        v.installed(tmp_path)
+
+
+def test_skip_unusable_npu_but_abort_on_lost_ssh(tmp_path, monkeypatch):
+    run = v.Experiment(tmp_path, "53", "55")
+    checked = []
+    rc = 4
+
+    def node(host, mode, action, args="", timeout=90):
+        if action == "check":
+            return b"No running processes found in NPU 2\n" + FREE
+        assert action == "probe"
+        checked.append(args)
+        if args == "2":
+            raise subprocess.CalledProcessError(rc, action, output=b"not available")
+        return b"NPU_OPEN_OK\n"
+
+    monkeypatch.setattr(run, "node", node)
+    assert run.select_devices("53", "local") == "3,5"
+    assert checked == ["2", "3", "5"]
+    assert next(run.out.glob("*-probe-53-2.log")).read_bytes() == b"not available"
+    checked.clear()
+    rc = 255
+    with pytest.raises(subprocess.CalledProcessError):
+        run.select_devices("53", "pair")
+    assert checked == ["2"]
+
+
+def test_local_profile_only(tmp_path, monkeypatch):
+    job = tmp_path / "job-local"
+    job.mkdir()
+    run = v.Experiment(tmp_path, "53", "unused", job_dir=job)
+    actions = []
+    monkeypatch.setattr(run, "upload", lambda h, b: actions.append((h, b)))
+    monkeypatch.setattr(run, "profile", lambda mode: actions.append(mode))
+    run.execute("local", "profile", bundle=b"fixed")
+    assert actions == [("53", b"fixed"), "local"]
+    receipt = json.loads((job / "experiment.json").read_bytes())
+    assert receipt["phase"] == "profile-complete"
+    assert receipt["job_id"] == job.name

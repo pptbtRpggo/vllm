@@ -21,13 +21,13 @@ git pull --ff-only
 
 | 分支 | 文件 | 含义 |
 | --- | --- | --- |
-| `worker-queue` | `experiment_queue.json` | 每 15 秒检查一次，通过 ETag 跳过未变化的内容 |
+| `worker-queue` | `experiment_queue.json`、`edgeshard_queue.json` | 每 15 秒检查一次，通过 ETag 跳过未变化的内容 |
 | `worker-status` | `worker.json` | 正常时约每 60 秒更新心跳，附 UTC 时间、当前任务、上个任务、待回传任务及错误 |
 | `worker-receipts` | `results/`、`data/`、`manifests/` | 任务回执、完整日志、可选 TTFT 文件、手动数据与校验清单 |
 
-队列是 JSON 数组。每项包含唯一的 `id`（例如 `job-smoke-010`）、`commit`（代码分支上的 40 位提交号）和 `parameters` 对象。仅支持已安装的 `smoke`、`inventory` 和 `recent_experiments` 三种 `action`。只有 `inventory` 允许额外的布尔参数 `include_55`。程序不执行队列里的任意命令，也不从远端加载执行脚本。
+队列是 JSON 数组。每项包含唯一的 `id`（例如 `job-smoke-010`）、`commit`（代码分支上的 40 位提交号）和 `parameters` 对象。普通队列支持已安装的 `smoke`、`inventory` 和 `recent_experiments` 三种 `action`。只有 `inventory` 允许额外的布尔参数 `include_55`。程序不执行队列里的任意命令，也不从远端加载执行脚本。
 
-本机单实例串行领任务。已保存任务或已有远端回执的 ID 不会重跑。异常退出时，未完成任务记作 `interrupted` 并回传。需要再执行时使用新 ID。任务结果为 `passed`、`failed` 或 `interrupted`。窗口显示 `Verified` 才表示文件已从远端读回并通过核验。断网保留本地数据，恢复后自动重试上传。
+本机单实例串行领任务。已保存任务或已有远端回执的 ID 不会重跑。异常退出时，未完成任务记作 `interrupted` 并回传。需要再执行时使用新 ID。任务结果为 `passed`、`failed`、`interrupted` 或 `needs-review`。窗口显示 `Verified` 才表示文件已从远端读回并通过核验。断网保留本地数据，恢复后自动重试上传。
 
 ## 查看启动配置和同目录模型
 
@@ -40,7 +40,7 @@ git pull --ff-only
 
 该命令只读检查三台实验主机。它保留模型路径的大小写和空格，从近期实验启动记录中提取本机模型目录，在同级目录和两个常用模型根目录下检查一层 `config.json`。返回的 `text_layers` 优先取 `text_config.num_hidden_layers`，否则取顶层层数。`vision_config=yes` 表示声明了视觉配置。记录不会包含完整命令、完整配置或模型权重。未保存的历史、动态构造的路径或链接可能无法识别。
 
-一次性检查会把结果放进已有的 `outbox`，由常驻窗口自动回传。部分机器失败也会保留其余报告。若要让后续私有队列的 `recent_experiments` 任务也包含这些信息，等旧窗口空闲后按 Ctrl+C，运行一次 `.\tools\a.cmd` 安装 `api-2`。旧版 Git 模式不回传路径。
+一次性检查会把结果放进已有的 `outbox`，由常驻窗口自动回传。部分机器失败也会保留其余报告。若要让后续私有队列的 `recent_experiments` 任务也包含这些信息，等旧窗口空闲后按 Ctrl+C，运行一次 `.\tools\a.cmd` 安装最新版。旧版 Git 模式不回传路径。
 
 ## 手动回传实验数据
 
@@ -62,7 +62,21 @@ py -3 .\tools\restore_experiment_files.py C:\receipts\manifests\清单.json C:\r
 
 常驻日志位于 `%LOCALAPPDATA%\vllm-experiment-worker\worker.log`。启动失败看同目录的 `scheduler-error.log`。若出现 `PROXY-CONNECT-403`，说明代理拒绝建立连接。`GITHUB-403` 表示返回了含 GitHub 请求编号的拒绝响应。`HTTP-403` 的来源尚不能确定。
 
-## 一次启动 Qwen2-VL 的 EdgeShard 实验
+## 自动执行 Qwen2-VL 的 EdgeShard 实验
+
+按开头步骤安装一次，心跳显示 `api-3` 和 `vlm_source` 后，跳板机会在登录状态下自动领取私有分支 `worker-queue` 的 `edgeshard_queue.json`。跳板机需要能免交互 SSH 到实验机。每轮无需再打开窗口。安装时会固定源码、数据和执行脚本。运行时只校验并使用本地安装包，更新实验代码需要重新安装。
+
+该文件是独立的 JSON 数组。每个任务使用一个两份队列中都没有用过的 ID，commit 必须等于心跳中的 vlm_source。只允许以下固定参数。
+
+| 参数 | 可用值 |
+| --- | --- |
+| action | vlm_edgeshard |
+| topology | local（53 双卡）、pair（53 和 55 各一卡）、both（依次执行两种） |
+| stage | check（只校验安装包）、profile（只采样并推荐分层）、full（采样后再跑均分和推荐分层的压测） |
+
+每次只运行一个实验。先用 npu-smi 选择空闲卡，再逐卡用服务镜像验证设备初始化和张量计算。可用卡不足会保存检查日志并退出。手工入口和自动任务共用本地锁。
+
+## 可选的手工入口
 
 保留原有 API 常驻窗口。在跳板机的 worker 仓库另开 PowerShell 运行以下命令。
 

@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Local Windows driver for two Qwen2-VL text tests. No queue commands."""
+"""Fixed Qwen2-VL text experiments for local or installed Windows use."""
 
+import argparse
 import hashlib
 import io
 import json
 import os
 import secrets
 import subprocess
-import sys
 import tarfile
 import time
 from contextlib import contextmanager
@@ -89,6 +89,41 @@ def package(step=None):
     return result.getvalue()
 
 
+def validate_job(job):
+    """Only the installed experiment with these two explicit choices is allowed."""
+    params = job["parameters"]
+    if (
+        job["commit"] != SOURCE
+        or set(params) != {"action", "topology", "stage"}
+        or params["action"] != "vlm_edgeshard"
+        or params["topology"] not in ("local", "pair", "both")
+        or params["stage"] not in ("check", "profile", "full")
+    ):
+        raise ValueError("Invalid installed EdgeShard job")
+    return params
+
+
+def prepare(directory):
+    """Freeze the experiment once during local installation, never on a poll."""
+    blob = package()
+    directory.mkdir(exist_ok=True, parents=True)
+    path = directory / f"vlm-{SOURCE}.tgz"
+    tmp = path.with_suffix(".part")
+    tmp.write_bytes(blob)
+    tmp.replace(path)
+    path.with_suffix(".sha256").write_text(hashlib.sha256(blob).hexdigest(), "ascii")
+
+
+def installed(directory):
+    path = directory / f"vlm-{SOURCE}.tgz"
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != path.with_suffix(".sha256").read_text(
+        "ascii"
+    ):
+        raise ValueError("Installed EdgeShard bundle has changed")
+    return data
+
+
 def layers(raw):
     counts = [s["layers"] for s in json.loads(raw)["stages"]]
     if (
@@ -107,20 +142,18 @@ def cases(mode, plan):
         yield "edge", plan, [c for _, c in pairs]
 
 
-def cards(info, size):
+def idle_cards(info):
     free = []
     for line in info.splitlines():
         _, marker, tail = line.partition(b"No running processes found in NPU ")
         if marker and tail.strip(b"| ").strip() in [str(i).encode() for i in range(8)]:
             free.append(tail.strip(b"| ").strip())
-    found = sorted(set(free))
-    if len(found) < size:
-        raise ValueError("Insufficient idle NPUs or unknown npu-smi format")
-    return b",".join(found[:size]).decode()
+    return sorted({i.decode() for i in free})
 
 
 class Experiment:
-    def __init__(self, state, head, peer):
+    def __init__(self, state, head, peer, *, job_dir=None):
+        self.job_dir = job_dir
         self.targets = {"53": head, "55": peer}
         self.run = "vlm-" + secrets.token_hex(6)
         self.out = state / "outbox"
@@ -150,6 +183,11 @@ class Experiment:
             npus=self.devices,
             **details,
         )
+        if self.job_dir:
+            record["job_id"] = self.job_dir.name
+            tmp = self.job_dir / "experiment.tmp"
+            tmp.write_text(json.dumps(record, indent=2), "utf-8")
+            tmp.replace(self.job_dir / "experiment.json")
         self.publish(phase + ".json", json.dumps(record, indent=2).encode())
 
     def command(self, host, cmd):
@@ -259,12 +297,32 @@ class Experiment:
             if not clean:
                 raise RuntimeError("Cleanup not confirmed for " + key)
 
+    def select_devices(self, host, mode):
+        count = 2 if mode == "local" else 1
+        info = self.node(host, mode, "check")
+        selected = []
+        for card in idle_cards(info):
+            key = f"{mode}-probe-{host}-{card}.log"
+            try:
+                raw = self.node(host, mode, "probe", card, timeout=150)
+            except subprocess.CalledProcessError as exc:
+                self.publish(key, exc.output)
+                if exc.returncode != 4:
+                    raise
+                print("Skipped unavailable NPU", host, card)
+                continue
+            self.publish(key, raw)
+            if b"NPU_OPEN_OK" not in raw.splitlines():
+                raise RuntimeError("Missing probe receipt")
+            selected.append(card)
+            if len(selected) == count:
+                return ",".join(selected)
+        raise RuntimeError(f"Not enough usable idle NPUs on {host}")
+
     def profile(self, mode):
         hosts = ["53"] if mode == "local" else ["53", "55"]
-        self.devices[mode] = {
-            host: cards(self.node(host, mode, "check"), 2 if mode == "local" else 1)
-            for host in hosts
-        }
+        self.status(mode + "-checking")
+        self.devices[mode] = {host: self.select_devices(host, mode) for host in hosts}
         self.status(mode + "-profiling")
         with self.running(mode, "profile"):
             self.plans[mode] = layers(self.node("53", mode, "plan"))
@@ -291,17 +349,21 @@ class Experiment:
             self.unverified.append(key)
         self.status(key + "-recorded", counts_verified=ok)
 
-    def execute(self):
-        self.status("started")
+    def execute(self, topology="both", stage="full", bundle=None):
+        modes = tuple(PAIRS) if topology == "both" else (topology,)
+        self.status("started", topology=topology, stage=stage)
         try:
             print("Preparing pinned vLLM and SOW files")
-            blob = package(self)
-            for host in self.targets:
+            blob = package(self) if bundle is None else bundle
+            for host in ("53", "55") if "pair" in modes else ("53",):
                 self.status("deploy-" + host)
                 self.upload(host, blob)
             self.status("uploaded", sha256=hashlib.sha256(blob).hexdigest())
-            for mode in PAIRS:
+            for mode in modes:
                 self.profile(mode)
+            if stage == "profile":
+                self.status("profile-complete")
+                return
             with self.running("local", "client"):
                 for mode, plan in self.plans.items():
                     for label, split, widths in cases(mode, plan):
@@ -334,16 +396,41 @@ class Experiment:
             raise
 
 
-if __name__ == "__main__":
-    root = Path(os.environ["LOCALAPPDATA"]) / "vllm-experiment-worker"
-    # An OS lock is released even if the window is closed.
+def main():
     import msvcrt
 
-    root.mkdir(parents=True, exist_ok=True)
-    with (root / "vlm.lock").open("a+b") as lock:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("head")
+    parser.add_argument("peer")
+    parser.add_argument("--queued", type=Path)
+    args = parser.parse_args()
+    state = Path(os.environ["LOCALAPPDATA"]) / "vllm-experiment-worker"
+    options = {}
+    folder = None
+    if args.queued:
+        folder = args.queued.parent
+        state = folder.parent
+        job = json.loads(args.queued.read_text("utf-8"))
+        params = validate_job(job)
+        if job["id"] != folder.name or params["stage"] == "check":
+            raise ValueError("Expected a matching execution job")
+        options = dict(
+            topology=params["topology"],
+            stage=params["stage"],
+            bundle=installed(Path(__file__).parent),
+        )
+    state.mkdir(parents=True, exist_ok=True)
+    # Manual and queued experiments share the same OS lock.
+    with (state / "vlm.lock").open("a+b") as lock:
         lock.seek(0)
         try:
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         except OSError as exc:
             raise SystemExit("Another EdgeShard experiment is running") from exc
-        Experiment(root, *sys.argv[1:]).execute()
+        experiment = Experiment(state, args.head, args.peer, job_dir=folder)
+        experiment.execute(**options)
+        return 3 if experiment.unverified else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -24,6 +24,46 @@ case "$action" in
     docker image inspect --format '{{.Id}}' "$image"
     timeout 15s npu-smi info
     ;;
+  probe)
+    card=$4
+    [[ $card =~ ^[0-7]$ ]]
+    info=$(timeout 15s npu-smi info)
+    if ! grep -Eq "No running processes found in NPU $card([^0-9]|$)" <<< "$info"; then
+      echo "NPU $card no longer idle"; exit 4
+    fi
+    probe_name="$name-probe-$card"
+    opts=(--rm --name "$probe_name" --net=host --shm-size=1g
+          --device "/dev/davinci$card" --device /dev/davinci_manager --device /dev/hisi_hdc)
+    if [[ -c /dev/devmm_svm ]]; then opts+=(--device /dev/devmm_svm); fi
+    for path in /usr/local/dcmi /usr/local/Ascend/driver/lib64 \
+        /usr/local/Ascend/driver/version.info /etc/ascend_install.info; do
+      opts+=(--mount "type=bind,src=$path,dst=$path,readonly")
+    done
+    # Test only a single idle physical device with the serving image.
+    # This process exits before the model container can start.
+    if timeout -k 8s 90s docker run "${opts[@]}" "$image" python -c '
+import torch, torch_npu
+if torch.npu.device_count() != 1:
+    raise RuntimeError("Unexpected NPU visibility")
+torch.npu.set_device(0)
+if not torch.npu.get_device_name(0).lower().startswith("ascend910b"):
+    raise RuntimeError("Expected Ascend910B")
+value = torch.tensor([2], device="npu") + 3
+torch.npu.synchronize()
+if value.item() != 5:
+    raise RuntimeError("NPU compute mismatch")
+print("NPU_OPEN_OK")' 2>&1; then
+      exit 0
+    else
+      rc=$?
+      if [[ $rc == 124 || $rc == 137 ]]; then
+        timeout 30s docker stop --time 15 "$probe_name" || true
+        exit 8
+      fi
+      if ((rc >= 125 && rc <= 127)); then exit 9; fi
+      exit 4
+    fi
+    ;;
   profile|serve)
     cards=$4 layers=$5
     [[ $cards =~ ^[0-7](,[0-7])?$ && $layers =~ ^[0-9]+,[0-9]+$ ]]

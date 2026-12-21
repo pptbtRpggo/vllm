@@ -176,7 +176,7 @@ def local_statuses(state):
                 not isinstance(status, dict)
                 or status.get("id") != path.parent.name
                 or status.get("status")
-                not in ("running", "passed", "failed", "interrupted")
+                not in ("running", "passed", "failed", "interrupted", "needs-review")
             ):
                 raise ValueError
         except (OSError, ValueError):
