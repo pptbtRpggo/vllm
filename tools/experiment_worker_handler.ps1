@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory = $true, ParameterSetName = "Job")][string]$Request,
     [Parameter(Mandatory = $true, ParameterSetName = "Job")][string]$ResultDir,
     [Parameter(ParameterSetName = "Job")][switch]$ModelPaths,
+    [Parameter(Mandatory = $true, ParameterSetName = "Progress")][string]$ProgressRun,
     [Parameter(Mandatory = $true, ParameterSetName = "Edge")][switch]$EdgeShard,
     [Parameter(ParameterSetName = "Edge")][string]$QueuedRequest
 )
@@ -35,6 +36,18 @@ function Find-ExperimentSshTarget($Ssh, $Alias, $Address) {
         }
     }
     return $null
+}
+
+if ($ProgressRun) {
+    if ($ProgressRun -cnotmatch '\Avlm-[a-f0-9]{12}\z') { throw "Invalid run ID" }
+    $Ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
+    $Login = Find-ExperimentSshTarget $Ssh "experiment-head" "141.147.135.53"
+    if (!$Login) { throw "Missing SSH login for 53" }
+    $Options = @("-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+        "-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=10", "-o", "ServerAliveCountMax=2")
+    $Probe = Get-Content -LiteralPath (Join-Path $PSScriptRoot "experiment_progress.sh") -Encoding ASCII
+    $Probe | & $Ssh @Options $Login "tr -d '\015' | timeout 15s bash -s -- $ProgressRun"
+    exit $LASTEXITCODE
 }
 
 # Resolve SSH targets locally for both manual and installed EdgeShard runs.
