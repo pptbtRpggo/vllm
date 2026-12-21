@@ -825,6 +825,7 @@ class Monitor:
             "worker_version": VERSION,
             "fixed_sample_resume": True,
             "project_tasks": 1,
+            "worker_build": "pp-plans-2",
             "plans_waiting": [
                 j["id"]
                 for j in self.plan_jobs
