@@ -15,6 +15,22 @@ git pull --ff-only
 
 安装会更新原来的 `vLLM Experiment Worker` 登录任务并立即启动。只需在更新代码时再次安装。旧版 Git 入口仍保留，运行旧安装器会切回 Git 模式。
 
+## 可选的自动更新
+
+旧版没有自动更新入口。首次启用时等实验、查询和回传都结束，关闭空闲的常驻窗口，在跳板机的 `vllm-experiment-worker` 目录确认分支是 `ysy/experiment-queue`，执行一次
+
+```powershell
+cmd /c "git pull --ff-only && tools\a.cmd -AutoUpdate"
+```
+
+以后由发布者指定版本，跳板机每 5 分钟通过现有 GitHub API 检查。普通推送不会触发部署。查看私有仓库 `worker-status` 分支下 `worker.json` 的 `release.commit` 确认运行版本。`waiting-for-idle` 表示已下载、等待空闲，`rolled-back` 表示新版本启动检查未通过、旧版本已恢复，`check-failed` 表示检查或下载失败、稍后重试。
+
+1. 发布者先将测试通过的 worker 代码推到 `pptbtRpggo/vllm` 的 `ysy/experiment-queue`。在该提交的仓库根目录执行 `.venv/bin/python tools/experiment_release.py --manifest`，把输出的 JSON 原样写到私有结果仓库 `worker-queue` 分支根目录的 `worker_release.json`。该文件只含提交号和固定文件清单的 SHA256。发布权限应仅授予受信任的维护者。
+2. 更新器检查提交来自上述分支且包含当前版本，再按提交号下载七个指定的 worker 文件，校验内容。实验期间只准备候选版本。当前任务、只读查询及上传全部完成并核验后，旧进程主动退出。切换前再次确认发布记录，取消发布会继续使用旧版。
+3. 新进程先验证 PowerShell 参数、实验包和数据版本，通过后才允许领取任务。启动检查失败会退回原版本，失败版本不重复尝试。修复后发布新提交。已经开始执行的任务失败按原规则记入回执，不自动回滚或重跑。
+
+更新范围限于 worker 运行文件。常驻更新器本身、安装器、模型、数据及已打包的 vLLM 源码不会随发布替换。要关闭自动更新，等空闲后关闭窗口，执行 `.\tools\a.cmd` 恢复普通 API 安装。
+
 ## 在旧版实验运行期间单独查询
 
 若 `api-6` 正在压测，保留原窗口，在跳板机同一账号的另一个终端进入 `vllm-experiment-worker` 后执行
@@ -55,7 +71,7 @@ git pull --ff-only
 | `worker-status` | `worker.json` | 实验期间约每 30 秒更新，空闲时约每 60 秒更新。网络重试可能延迟更新 |
 | `worker-receipts` | `results/`、`data/`、`manifests/` | 任务回执、完整日志、可选 TTFT 文件、手动数据与校验清单 |
 
-队列是 JSON 数组。每项包含唯一的 `id`（例如 `job-smoke-010`）、`commit`（代码分支上的 40 位提交号）和 `parameters` 对象。普通队列支持已安装的 `smoke`、`inventory`、`recent_experiments` 和 `live_status`。只有 `inventory` 允许额外的布尔参数 `include_55`。程序不执行队列里的任意命令，也不从远端加载执行脚本。
+队列是 JSON 数组。每项包含唯一的 `id`（例如 `job-smoke-010`）、`commit`（代码分支上的 40 位提交号）和 `parameters` 对象。普通队列支持已安装的 `smoke`、`inventory`、`recent_experiments` 和 `live_status`。只有 `inventory` 允许额外的布尔参数 `include_55`。任务只调用已安装的固定功能，不能指定任意脚本或命令。可选的版本发布独立于任务队列。
 
 同一个常驻窗口同时允许 1 个实验、2 个只读查询和 1 个文件上传。队列轮询和心跳各自独立。已保存任务或已有远端回执的 ID 不会重跑。异常退出时，未完成任务记作 `interrupted` 并回传。需要再执行时使用新 ID。任务结果为 `passed`、`failed`、`interrupted` 或 `needs-review`。窗口显示 `Verified` 才表示文件已从远端读回并通过核验。断网保留本地数据，恢复后自动重试上传。
 

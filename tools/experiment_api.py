@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from urllib.parse import quote
@@ -517,6 +518,7 @@ class Monitor:
         self.resume_tag = ""
         self.resume_jobs = []
         self.local_jobs = []
+        self.release: dict = {}
         preset = Path(__file__).with_name("once-150.json")
         if not upload_only and preset.is_file():
             (job,) = worker.parse_jobs(preset.read_bytes())
@@ -737,7 +739,40 @@ class Monitor:
             "errors": {k: v for k, v in self.errors.items() if k != "status"},
             "pending_jobs": [p.name for p in pending_jobs(self.state)],
         }
+        if self.release:
+            payload["release"] = self.release
         return payload
+
+    def can_switch(self):
+        """Only the dispatch thread may decide to leave between jobs."""
+        if (
+            self.current
+            or self.running
+            or self.queries
+            or self.checking
+            or self.upload
+            or self.beating
+            or self.deferred
+            or any(pending_jobs(self.state))
+            or any(
+                s["status"] == "running" for _, s in worker.local_statuses(self.state)
+            )
+        ):
+            return False
+        try:
+            with (
+                (self.state / "vlm.lock").open("a+b") as vlm_lock,
+                (self.state / "backfill.lock").open("a+b") as backfill_lock,
+            ):
+                worker.lock_worker(vlm_lock)
+                worker.lock_worker(backfill_lock)
+                # manual_files requires two sightings. Even a *new* file must
+                # block this switch until the verified marker matches it.
+                seen: dict = {}
+                list(manual_files(self.state, seen))
+                return not seen
+        except (OSError, ValueError, KeyError, ApiError):
+            return False
 
     def finish(self, name, future):
         try:
@@ -901,6 +936,7 @@ def main():
     parser.add_argument("--models-once", action="store_true")
     parser.add_argument("--renew", action="store_true")
     parser.add_argument("--proxy", default="")
+    parser.add_argument("--managed", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     state = args.state_dir.resolve()
     if args.upload_only:
@@ -935,12 +971,37 @@ def main():
                 ),
             ],
         )
-        worker.recover_interrupted(state)
         with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+            if args.managed:
+                # A trial process must never claim work before acceptance.
+                vlm.installed(Path(__file__).parent)
+                Monitor(api, state, pool)
+                worker.write_json(
+                    args.managed / "ready.json",
+                    {
+                        "source": vlm.SOURCE,
+                        "data": vlm.DATA,
+                        "sample": vlm.SAMPLE_SHA,
+                    },
+                )
+                for _ in range(600):
+                    if (args.managed / "go").is_file():
+                        break
+                    time.sleep(0.1)
+                else:
+                    return 1
+            worker.recover_interrupted(state)
             monitor = Monitor(api, state, pool)
             LOG.info("API worker %s started. Ctrl+C to stop when idle.", VERSION)
             try:
                 while True:
+                    if args.managed:
+                        status = args.managed / "release.json"
+                        with suppress(OSError, ValueError):
+                            monitor.release = json.loads(status.read_bytes())
+                        if (args.managed / "switch").is_file() and monitor.can_switch():
+                            LOG.info("All jobs and uploads complete. Handing over.")
+                            return 42
                     monitor.tick()
                     time.sleep(1)
             except KeyboardInterrupt:

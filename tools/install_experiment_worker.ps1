@@ -7,6 +7,7 @@ param(
     [string]$ReportDir,
     [string]$ReportGitRepo,
     [switch]$Api,
+    [switch]$AutoUpdate,
     [string]$ApiProxy,
     [switch]$Renew,
     [switch]$SavePat,
@@ -16,6 +17,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if ($AutoUpdate -and !$Api) { throw "AutoUpdate requires the API worker." }
 if ($ReportDir -and $ReportGitRepo) { throw "Choose ReportDir or ReportGitRepo." }
 if ($SavePat -and !$ReportGitRepo) { throw "SavePat requires ReportGitRepo." }
 $Existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -107,7 +109,15 @@ if ($SavePat) {
 New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
 
 $WorkerDir = $StateDir
-if ($Api) {
+if ($AutoUpdate) {
+    # Prepare a new installation first. The local supervisor is not replaced
+    # by a release, and the scheduled task keeps its existing login identity.
+    $Folder = & $Python -3 -u (Join-Path $PSScriptRoot "experiment_release.py") --install --state-dir $StateDir
+    if ($LASTEXITCODE -ne 0 -or $Folder -cnotmatch '^api-managed-[a-z0-9_-]+$') {
+        throw "Auto-update setup failed. Existing task was not replaced."
+    }
+    $WorkerDir = Join-Path $StateDir $Folder
+} elseif ($Api) {
     $WorkerDir = Join-Path $StateDir "api-worker"
     New-Item -ItemType Directory -Path $WorkerDir -Force | Out-Null
     foreach ($File in @("experiment_api.py", "experiment_github.py", "vlm_edgeshard.py", "experiment_worker_handler.ps1", "recent_experiments.sh", "experiment_status.sh")) {
@@ -115,13 +125,16 @@ if ($Api) {
     }
 }
 $Worker = Join-Path $WorkerDir "run_experiment_queue.py"
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot "run_experiment_queue.py") -Destination $Worker
+if (!$AutoUpdate) {
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "run_experiment_queue.py") -Destination $Worker
+}
 $TaskLauncher = Join-Path $StateDir "run_experiment_task.ps1"
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "run_experiment_task.ps1") -Destination $TaskLauncher
 $Arguments = @("-3", "-u", $Worker, "--watch", "--repo", $Repo, "--state-dir", $StateDir,
     "--handler", $Handler, "--queue-branch", $QueueBranch, "--code-ref", $CodeRef)
 if ($Api) {
-    $Arguments = @("-3", "-u", (Join-Path $WorkerDir "experiment_api.py"), "--state-dir", $StateDir)
+    $Entry = if ($AutoUpdate) { "experiment_release.py" } else { "experiment_api.py" }
+    $Arguments = @("-3", "-u", (Join-Path $WorkerDir $Entry), "--state-dir", $StateDir)
     $Repo = $WorkerDir
 }
 if ($ReportDir) {
