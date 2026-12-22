@@ -867,7 +867,7 @@ class Monitor:
             "worker_version": VERSION,
             "fixed_sample_resume": True,
             "project_tasks": 1,
-            "worker_build": "pp-fixed-output-1",
+            "worker_build": "pp-edge-core-2",
             "source_updates": 1,
             "plans_waiting": [
                 j["id"]

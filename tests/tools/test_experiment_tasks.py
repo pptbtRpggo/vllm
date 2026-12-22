@@ -207,6 +207,9 @@ def test_fixed_output_matrix_checks_each_row(tmp_path, monkeypatch):
         {"fixed_output_tokens": "32"},
         {"fixed_output_tokens": 0},
         {"fixed_output_tokens": 1025},
+        {"core_fractions": "1/4,1/14;echo"},
+        {"edgeshard": 1},
+        {"edgeshard": True},
         {"topology": "local"},
         {"cmd": "echo"},
     ],
@@ -242,6 +245,57 @@ def test_matrix_scope_and_deployment_order(tmp_path, monkeypatch):
         ("pair", "split-27-1", n) for n in (12, 96)
     ]
     assert len(archives) == 4
+
+
+@pytest.mark.parametrize("mode", ["local", "pair"])
+def test_profiled_matrix(tmp_path, monkeypatch, mode):
+    exp = vlm.Experiment(tmp_path, "53", "55")
+    devices = MATRIX["devices"] if mode == "pair" else {"53": [3, 5]}
+    widths = [8, 12, 64, 96] if mode == "pair" else [8, 12, 16, 24]
+    params = dict(
+        MATRIX,
+        topology=mode,
+        devices=devices,
+        runs=[{"layers": [14, 14], "parallel": widths}],
+        fixed_output_tokens=32,
+        core_fractions="1/4,1/14",
+        edgeshard=True,
+    )
+    ctl.job(ID, params)
+    launches, groups = [], []
+    choices = {"latency": [27, 1], "throughput": [21, 7]}
+    result = {
+        k: dict(objective=k, partitions=v, memory_feasibility_checked=True)
+        for k, v in choices.items()
+    }
+
+    @contextmanager
+    def launch(topology, action, split=vlm.EQUAL):
+        assert exp.core_fractions == "1/4,1/14"
+        launches.append((action, split))
+        yield
+
+    def profile(path, topology, digest, fractions):
+        assert fractions == "1/4,1/14" and topology == mode
+        return "27,1", "a" * 64
+
+    monkeypatch.setattr(vlm, "read_profile", profile)
+    monkeypatch.setattr(exp, "running", launch)
+    monkeypatch.setattr(exp, "select_devices", lambda host, mode, cards: cards)
+    monkeypatch.setattr(exp, "archive", lambda *args: "b" * 64)
+    monkeypatch.setattr(exp, "node", lambda *a, **kw: json.dumps(result).encode())
+    monkeypatch.setattr(exp, "bench", lambda *args: groups.append(args))
+    exp.matrix(params)
+    assert launches == [
+        ("profile", "14,14"),
+        ("client", "14,14"),
+        ("serve", "14,14"),
+        ("serve", "27,1"),
+        ("serve", "21,7"),
+    ]
+    assert exp.recommendations == choices and exp.checkpoint == "a" * 64
+    assert [g[2] for g in groups] == widths + widths[1::2] * 2
+    assert len(params["runs"]) == 1
 
 
 def test_cancel_during_ssh_wait_retains_partial_log(tmp_path):

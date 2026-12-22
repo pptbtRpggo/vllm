@@ -94,8 +94,12 @@ def test_profile_entry(tmp_path, host, mode, devices):
     assert "--pp-size 2 --transport hccl" in call
     assert "--npu-core-fractions 1/7,1/14" in call
     assert ("--peer" in call) == (mode == "pair")
+    env["NPU_CORE_FRACTIONS"] = "1/4,1/14"
+    call = subprocess.check_output(cmd, cwd=work, env=env, text=True, timeout=10)
+    assert "--npu-core-fractions 1/4,1/14" in call
     cmd[2] = "serve"
     call = subprocess.check_output(cmd, cwd=work, env=env, text=True, timeout=10)
+    assert "--npu-core-fractions 1/4,1/14" in call
     assert "--profile" not in call
 
 

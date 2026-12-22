@@ -33,6 +33,8 @@ HASHES = {
 }
 PAIRS = {"local": [(8, 12), (16, 24)], "pair": [(8, 12), (64, 96)]}
 EQUAL = "14,14"
+DEFAULT_CORES = "1/7,1/14"
+CORE_PAIRS = (DEFAULT_CORES, "1/4,1/14")
 SAMPLE_SHA = "a5144ae3562c1b0ff1351bb5c2c68002b392a69b49e375dbc5e77fd7b9e21bb8"
 
 
@@ -207,6 +209,10 @@ def validate_matrix(params):
     """Check the PP2 workload before allocating a server or contacting SSH."""
     mode = params.get("topology")
     runs = params.get("runs")
+    if params.get("core_fractions", DEFAULT_CORES) not in CORE_PAIRS:
+        raise ValueError("Unsupported PP2 core fractions")
+    if type(params.get("edgeshard", False)) is not bool:
+        raise ValueError("Expected a boolean edgeshard option")
     if "fixed_output_tokens" in params:
         length = params["fixed_output_tokens"]
         if type(length) is not int or not 1 <= length <= 1024:
@@ -253,6 +259,10 @@ def validate_matrix(params):
             or len(widths) != len(set(widths))
         ):
             raise ValueError("Concurrency must fit the 100-request warmup")
+    if params.get("edgeshard"):
+        widths = sorted({c for pair in PAIRS[mode] for c in pair})
+        if runs != [{"layers": [14, 14], "parallel": widths}]:
+            raise ValueError("EdgeShard needs the full equal-split baseline only")
 
 
 def validate_job(job):
@@ -273,7 +283,10 @@ def validate_job(job):
     if params.get("stage") == "matrix":
         validate_matrix(params)
         keys.update(("runs", "eval_count"))
-        keys.update(params.keys() & {"devices", "fixed_output_tokens"})
+        keys.update(
+            params.keys()
+            & {"devices", "fixed_output_tokens", "core_fractions", "edgeshard"}
+        )
     if params.get("stage") == "resume":
         keys.update(("resume_from", "archives"))
         if type(params.get("eval_count")) is int and params["eval_count"] == 150:
@@ -506,7 +519,7 @@ def layers(raw):
     return ",".join(map(str, counts))
 
 
-def read_profile(path, mode, digest):
+def read_profile(path, mode, digest, fractions=DEFAULT_CORES):
     """Read a verified head archive without extracting files or running old code."""
     raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != digest:
@@ -532,7 +545,7 @@ def read_profile(path, mode, digest):
         or workload["max_tokens"] != 1
         or [s["node_ip"] for s in plan["stages"]]
         != [f"141.147.135.{host}" for host in hosts]
-        or [s["npu_core_fraction"] for s in plan["stages"]] != ["1/7", "1/14"]
+        or [s["npu_core_fraction"] for s in plan["stages"]] != fractions.split(",")
     ):
         raise ValueError(f"Incomplete or incompatible {mode} profile")
     digests = [r["checkpoint_sha256"] for r in manifest["startup_reports"]]
@@ -575,6 +588,8 @@ class Experiment:
         self.service_logs = []
         self.eval_count = 400
         self.fixed_output_tokens = None
+        self.core_fractions = DEFAULT_CORES
+        self.recommendations = {}
 
     def publish(self, key, data):
         path = self.out / (self.run + "-" + key)
@@ -592,6 +607,8 @@ class Experiment:
             phase=phase,
             timestamp=time.time(),
             plans=self.plans,
+            core_fractions=self.core_fractions,
+            recommendations=self.recommendations,
             npus=self.devices,
             eval_count=self.eval_count,
             eval_sha256=SAMPLE_SHA
@@ -716,6 +733,7 @@ class Experiment:
             if not archive.getnames():
                 raise ValueError("Empty archive")
         self.publish(key + "-" + host + ".tar.gz", raw)
+        return hashlib.sha256(raw).hexdigest()
 
     @contextmanager
     def running(self, mode, action, split=EQUAL):
@@ -742,7 +760,14 @@ class Experiment:
                 )
                 if action == "serve" and self.checkpoint:
                     args += " " + self.checkpoint
-                cmd = f"cd {self.run} && bash node.sh {action} {host} {mode} {args}"
+                env = ""
+                if action in ("serve", "profile"):
+                    if self.core_fractions not in CORE_PAIRS:
+                        raise ValueError("Unsupported PP2 core fractions")
+                    env = f"NPU_CORE_FRACTIONS={self.core_fractions} "
+                cmd = (
+                    f"cd {self.run} && {env}bash node.sh {action} {host} {mode} {args}"
+                )
                 log = self.work / f"{key}-{host}.log"
                 with log.open("wb") as output:
                     proc = subprocess.Popen(
@@ -982,19 +1007,64 @@ class Experiment:
             self.unverified.append(key)
         self.status(key + "-recorded", counts_verified=ok)
 
+    def profiled_runs(self, mode, baseline):
+        """Compute both objectives from one trace under the selected core limits."""
+        self.node("53", mode, "wait-ports", timeout=160)
+        with self.running(mode, "profile"):
+            self.check_cancel()
+        self.status(mode + "-planning")
+        key = mode + "-profile"
+        for host in self.devices[mode]:
+            digest = self.archive(host, key, f"results/{mode}/profile-14-14")
+            if host == "53":
+                latency, self.checkpoint = read_profile(
+                    self.out / f"{self.run}-{key}-53.tar.gz",
+                    mode,
+                    digest,
+                    self.core_fractions,
+                )
+        data = self.node("53", mode, "policies", timeout=180)
+        self.publish(mode + "-policies.json", data)
+        policies = json.loads(data)
+        runs = [baseline]
+        for goal in ("latency", "throughput"):
+            plan = policies[goal]
+            counts = plan["partitions"]
+            if (
+                plan["objective"] != goal
+                or not isinstance(counts, list)
+                or len(counts) != 2
+                or any(type(n) is not int or n < 1 for n in counts)
+                or sum(counts) != 28
+                or not plan["memory_feasibility_checked"]
+            ):
+                raise ValueError("Invalid profiled split for " + goal)
+            if goal == "latency" and ",".join(map(str, counts)) != latency:
+                raise ValueError("Inconsistent latency recommendation")
+            self.recommendations[goal] = counts
+            if not any(row["layers"] == counts for row in runs):
+                runs.append({"layers": counts, "parallel": [b for _, b in PAIRS[mode]]})
+        self.status(mode + "-recommendations", runs=runs)
+        return runs
+
     def matrix(self, params):
         """Use the same installed model, dataset and measurement path as resume."""
         mode = params["topology"]
         hosts = ("53", "55") if mode == "pair" else ("53",)
         devices = params.get("devices")
-        self.status("matrix-checking", runs=params["runs"])
+        validate_matrix(params)
+        self.core_fractions = params.get("core_fractions", DEFAULT_CORES)
+        runs = params["runs"]
+        self.status("matrix-checking", runs=runs)
         self.devices[mode] = {}
         for host in hosts:
             self.check_cancel()
             cards = ",".join(map(str, devices[host])) if devices else None
             self.devices[mode][host] = self.select_devices(host, mode, cards)
+        if params.get("edgeshard"):
+            runs = self.profiled_runs(mode, runs[0])
         with self.running("local", "client"):
-            for run in params["runs"]:
+            for run in runs:
                 split = ",".join(map(str, run["layers"]))
                 suffix = split.replace(",", "-")
                 label = "split-" + suffix
@@ -1011,7 +1081,7 @@ class Experiment:
         self.status(
             "needs-review" if self.unverified else "finished",
             unverified=self.unverified,
-            runs=params["runs"],
+            runs=runs,
         )
 
     def execute(
@@ -1033,6 +1103,7 @@ class Experiment:
         self.eval_count = (resume or {}).get("eval_count", 400)
         if stage == "matrix":
             self.fixed_output_tokens = resume.get("fixed_output_tokens")
+            self.core_fractions = resume.get("core_fractions", DEFAULT_CORES)
         modes = tuple(PAIRS) if topology == "both" else (topology,)
         self.status("started", topology=topology, stage=stage)
         try:

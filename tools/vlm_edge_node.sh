@@ -84,6 +84,8 @@ print("NPU_OPEN_OK")' 2>&1; then
     ;;
   profile|serve)
     cards=$4 layers=$5
+    fractions=${NPU_CORE_FRACTIONS:-1/7,1/14}
+    [[ $fractions == 1/7,1/14 || $fractions == 1/4,1/14 ]] || exit 2
     [[ $cards =~ ^[0-7](,[0-7])?$ && $layers =~ ^[0-9]+,[0-9]+$ ]]
     if [[ $host == 53 ]]; then
       listeners=$(ss -H -ltn "sport = :$api or sport = :29687")
@@ -99,7 +101,7 @@ print("NPU_OPEN_OK")' 2>&1; then
     mkdir -p "$dir"
     args=(--pp-size 2 --transport hccl --model "$model" --devices "$cards"
           --name "$name" --layers "$layers" --log-dir "$dir" --head 141.147.135.53
-          --npu-core-fractions "1/7,1/14" --gpu-memory-utilization 0.9
+          --npu-core-fractions "$fractions" --gpu-memory-utilization 0.9
           --max-model-len 4096 --max-num-batched-tokens 8192 --max-num-seqs 96
           --block-size 128 --num-gpu-blocks-override 3072
           --seed 7 --api-port "$api" --master-port 29687 --startup-timeout 900)
@@ -113,14 +115,46 @@ print("NPU_OPEN_OK")' 2>&1; then
     fi
     timeout -k 90s 6h bash "$entry/start_hetero_pp_docker.sh" "${args[@]}" 2>&1 | tee "$dir/launch.log"
     ;;
-  plan|export)
+  plan|policies|export)
     # mktemp inside Docker can create 0700 paths. Use the original image
     # user with only this run's result tree mounted read-only.
     dest="$PWD/results/$mode"
     [[ -d "$dest" && ! -L "$dest" ]]
     reader=(docker run --rm --network none --mount "type=bind,src=$dest,dst=/logs,readonly"
             --workdir /logs --entrypoint /bin/bash "$image")
-    if [[ $action == plan ]]; then
+    if [[ $action == policies ]]; then
+      [[ $host == 53 ]] || exit 2
+      timeout 120s docker run -i --rm --network none \
+        --mount "type=bind,src=$dest,dst=/logs,readonly" \
+        --mount "type=bind,src=$PWD/vllm,dst=/work/vllm,readonly" \
+        --workdir /work --entrypoint python "$image" - <<'PY'
+import json
+import sys
+import types
+from pathlib import Path
+
+# Only load the pinned CPU planners. No NPU, driver or vLLM initialization.
+for name in ("vllm", "vllm.distributed"):
+    pkg = types.ModuleType(name)
+    pkg.__path__ = [str(Path.cwd() / name.replace(".", "/"))]
+    sys.modules[name] = pkg
+
+from vllm.distributed.pp_partition import plan_from_trace_dir
+
+trace, = Path("/logs").glob("profile-14-14/*/profiles/*/latency_plan.json")
+result = {}
+for goal in ("latency", "throughput"):
+    plan = plan_from_trace_dir(
+        trace.parent, expected_pp_size=2, objective=goal, workload="prefill",
+        warmup_steps=0, num_layers=28, min_pp_size=2, max_pp_size=2,
+        compute_model="layer-measured", layer_aggregation="microbatch",
+    )
+    result[goal] = plan.to_dict()
+if result["latency"]["partitions"] != json.loads(trace.read_bytes())["partitions"]:
+    raise ValueError("Replayed latency split differs from profiler")
+print(json.dumps(result))
+PY
+    elif [[ $action == plan ]]; then
       # shellcheck disable=SC2016
       timeout 60s "${reader[@]}" -ec '
         shopt -s nullglob
