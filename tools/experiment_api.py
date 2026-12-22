@@ -57,6 +57,7 @@ QUERY_LIMIT = 2
 WORKERS = QUERY_LIMIT + 6
 TASKS = "tasks/current.json"
 PAIR_TASKS = "tasks/parallel.json"
+COMPARISONS = "tasks/comparisons.json"
 LOG = worker.logger
 ACTIONS = {"smoke", "inventory", "recent_experiments", "live_status"}
 
@@ -119,13 +120,13 @@ def read_tasks(api, tag, path=TASKS):
 
 
 def read_managed_tasks(api, cache):
-    """Merge the regular queue and the queue staged for dual-capable workers."""
+    """Keep staged comparisons hidden from older, incompatible workers."""
     previous = cache if isinstance(cache, dict) else {}
     fresh = {}
     changed = False
     jobs = []
     cancelled = set()
-    for path in (TASKS, PAIR_TASKS):
+    for path in (TASKS, PAIR_TASKS, COMPARISONS):
         prior, etag = previous.get(path, (None, ""))
         data, tag = read_tasks(api, etag, path)
         if data is None:
@@ -135,6 +136,10 @@ def read_managed_tasks(api, cache):
         elif data != prior:
             changed = True
         entries, stops = data
+        if path == COMPARISONS and any(
+            not j["parameters"].get("compare_edgeshard") for j in entries
+        ):
+            raise ValueError("Expected a matched EdgeShard comparison")
         if path == PAIR_TASKS and any(
             "pair_lane" not in j["parameters"] for j in entries
         ):

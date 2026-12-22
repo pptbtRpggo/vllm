@@ -108,7 +108,7 @@ def test_profile_entry(tmp_path, host, mode, devices):
         digest = hashlib.sha256(b"data").hexdigest()
         (work / "bench.conf").write_text(f"16384 2048 {digest} {digest}\n")
         (work / "pair.ports").write_text("18187 29787\n")
-        for action in ("ttft", "serve"):
+        for action in ("ttft", "profile", "serve"):
             cmd[2] = action
             args = cmd + (["16"] if action == "ttft" else [])
             call = subprocess.check_output(args, cwd=work, env=env, text=True)
@@ -116,6 +116,9 @@ def test_profile_entry(tmp_path, host, mode, devices):
             assert "--max-num-batched-tokens 16384" in call
             assert "--num-gpu-blocks-override 3456" in call
             assert "--max-model-len 4608" in call
+            if action == "profile":
+                assert "--profile --profile-dataset" in call
+                assert "train_bench.jsonl" in call and "--output-tokens" not in call
             if action == "ttft":
                 assert "--output-tokens 16" in call and "train_bench.jsonl" in call
         (work / "eval_bench.jsonl").write_bytes(b"wrong")

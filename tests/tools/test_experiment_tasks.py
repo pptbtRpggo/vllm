@@ -727,8 +727,13 @@ class DualProject(Project):
         self.parallel: dict = {"jobs": [], "cancel": []}
 
     def contents(self, branch, path, etag=""):
-        if branch == app.QUEUE and path == app.PAIR_TASKS:
-            obj = response(json.dumps(self.parallel).encode())
+        if branch == app.QUEUE and path in (app.PAIR_TASKS, app.COMPARISONS):
+            spec = (
+                self.parallel
+                if path == app.PAIR_TASKS
+                else getattr(self, "comparison", {"jobs": [], "cancel": []})
+            )
+            obj = response(json.dumps(spec).encode())
             return (None if etag == obj["sha"] else obj), obj["sha"]
         return super().contents(branch, path, etag)
 
@@ -864,3 +869,144 @@ def test_paired_device_wait_only_reads_inventory(tmp_path, monkeypatch):
     assert calls == ["53", "55", "53", "55"]
     receipt = next(exp.out.glob("*-waiting-for-devices.json"))
     assert json.loads(receipt.read_bytes())["busy_hosts"] == ["55"]
+
+
+def test_comparison_queue_rejects_mismatched_jobs():
+    api = DualProject()
+    d = pair_job("base", 1, 0, 3)
+    p = dict(d["parameters"], runs=MATRIX["runs"][:1], compare_edgeshard=True)
+    api.comparison = dict(jobs=[ctl.job(ID, p)], cancel=[])
+    result, tag = app.read_managed_tasks(api, "")
+    assert result == ([ctl.job(ID, p)], frozenset())
+    assert app.read_managed_tasks(api, tag)[0] is None
+    api.comparison["jobs"] = [d]
+    with pytest.raises(ValueError, match="matched"):
+        app.read_managed_tasks(api, tag)
+    for delta in (
+        dict(ttft_from="../a"),
+        dict(prefill_from=3),
+        dict(ttft_only_new=True),
+        dict(compare_edgeshard=False),
+        dict(runs=MATRIX["runs"]),
+    ):
+        with pytest.raises(ValueError):
+            ctl.job(ID, p | delta)
+
+
+def test_deduplicate_by_cut_and_width():
+    choices = {
+        "p99-12": [25, 3],
+        "p90-96": [19, 9],
+        "latency": [27, 1],
+        "throughput": [19, 9],
+    }
+    expected = {
+        ((14, 14), 8),
+        ((14, 14), 12),
+        ((14, 14), 64),
+        ((14, 14), 96),
+        ((25, 3), 12),
+        ((19, 9), 96),
+        ((19, 9), 12),
+        ((27, 1), 12),
+        ((27, 1), 96),
+    }
+    rows = vlm.comparison_runs(choices, [])
+    assert len(rows) == 4
+    cells = [(tuple(r["layers"]), w) for r in rows for w in r["parallel"]]
+    assert set(cells) == expected and len(cells) == 9
+    old = [
+        MATRIX["runs"][0],
+        dict(layers=[25, 3], parallel=[12]),
+        dict(layers=[19, 9], parallel=[96]),
+    ]
+    assert vlm.comparison_runs(choices, old) == [
+        dict(layers=[27, 1], parallel=[12, 96]),
+        dict(layers=[19, 9], parallel=[12]),
+    ]
+    choices.update(latency=[14, 14], throughput=[14, 14])
+    assert vlm.comparison_runs(choices, old) == []
+
+
+def test_parent_uses_matching_cards_cap_and_trace(tmp_path, monkeypatch):
+    parent = "job-plan-complete"
+    folder = tmp_path / parent
+    folder.mkdir()
+    exp = vlm.Experiment(tmp_path, "53", "55")
+    exp.devices = {"pair": {"53": "0", "55": "3"}}
+    exp.workload = dict(sample="x", token_budget=16384, eval_sha256="b" * 64)
+    exp.fixed_output_tokens = 16
+    cuts = {"p99-12": [25, 3], "p90-96": [19, 9]}
+    rows = [
+        MATRIX["runs"][0],
+        dict(layers=[25, 3], parallel=[12]),
+        dict(layers=[19, 9], parallel=[96]),
+    ]
+    rec = dict(
+        run="vlm-abcdef012345",
+        job_id=parent,
+        source=vlm.SOURCE,
+        data=vlm.DATA,
+        phase="finished",
+        head="53",
+        eval_count=150,
+        ignore_eos=True,
+        fixed_output_tokens=16,
+        npus=exp.devices,
+        core_fractions=exp.core_fractions,
+        unverified=[],
+        runs=rows,
+        recommendations=cuts,
+        **exp.workload,
+    )
+
+    def save():
+        app.worker.write_json(
+            folder / "status.json", dict(id=parent, status="passed", experiment=rec)
+        )
+
+    save()
+    rank = dict(
+        checkpoint="a" * 64,
+        cap=16,
+        sample_sha256="b" * 64,
+        token_budget=16384,
+        fractions=exp.core_fractions.split(","),
+        rankings={k: [dict(partition=v)] for k, v in cuts.items()},
+    )
+    app.worker.write_json(exp.out / (rec["run"] + "-ttft-ranking.json"), rank)
+
+    def collect(mode, baseline):
+        exp.recommendations.update(latency=[27, 1], throughput=[19, 9])
+
+    monkeypatch.setattr(exp, "profiled_runs", collect)
+    config = dict(runs=MATRIX["runs"][:1], ttft_from=parent)
+    assert exp.comparison(config) == [
+        dict(layers=[27, 1], parallel=[12, 96]),
+        dict(layers=[19, 9], parallel=[12]),
+    ]
+    exp.fixed_output_tokens = 32
+    with pytest.raises(ValueError, match="does not match"):
+        exp.comparison(config)
+    rec.update(
+        checkpoint="a" * 64,
+        prefill_from=None,
+        recommendations={"latency": [27, 1], "throughput": [19, 9]},
+    )
+    save()
+    exp.recommendations = {}
+
+    def fresh(mode, baseline):
+        exp.recommendations.update(cuts)
+        exp.checkpoint = "a" * 64
+
+    monkeypatch.setattr(exp, "ttft_runs", fresh)
+    runs = exp.comparison(dict(prefill_from=parent, runs=config["runs"]))
+    assert len(runs) == 4 and exp.comparison_info["prefill_from"] == parent
+    exp.workload["token_budget"] = 8192
+    exp.comparison(dict(prefill_from=parent, runs=config["runs"]))
+    assert exp.comparison_info["prefill_from"] is None
+    exp.workload["token_budget"] = 16384
+    exp.devices = {"pair": {"53": "7", "55": "7"}}
+    with pytest.raises(ValueError, match="does not match"):
+        exp.previous_comparison(parent, prefill=True)

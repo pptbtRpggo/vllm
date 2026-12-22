@@ -357,7 +357,21 @@ def validate_matrix(params):
             or len(widths) != len(set(widths))
         ):
             raise ValueError("Concurrency must fit the 100-request warmup")
-    if params.get("edgeshard"):
+    if "compare_edgeshard" in params and (
+        params["compare_edgeshard"] is not True
+        or "pair_lane" not in params
+        or "ttft_only_new" in params
+        or "source_sha256" in params
+    ):
+        raise ValueError("Expected a pinned, fixed-output PP2 comparison")
+    for key in ("ttft_from", "prefill_from"):
+        if key in params and (
+            not params.get("compare_edgeshard")
+            or not valid_parent(params[key])
+            or not params[key].startswith("job-plan-")
+        ):
+            raise ValueError("Invalid comparison parent")
+    if params.get("edgeshard") or params.get("compare_edgeshard"):
         widths = sorted({c for pair in PAIRS[mode] for c in pair})
         if runs != [{"layers": [14, 14], "parallel": widths}]:
             raise ValueError("EdgeShard needs the full equal-split baseline only")
@@ -394,6 +408,9 @@ def validate_job(job):
                 "token_budget",
                 "extra_input_tokens",
                 "pair_lane",
+                "compare_edgeshard",
+                "ttft_from",
+                "prefill_from",
             }
         )
     if params.get("stage") == "resume":
@@ -628,7 +645,9 @@ def layers(raw):
     return ",".join(map(str, counts))
 
 
-def read_profile(path, mode, digest, fractions=DEFAULT_CORES, head="53"):
+def read_profile(
+    path, mode, digest, fractions=DEFAULT_CORES, head="53", *, settings=None
+):
     """Read a verified head archive without extracting files or running old code."""
     raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != digest:
@@ -644,13 +663,29 @@ def read_profile(path, mode, digest, fractions=DEFAULT_CORES, head="53"):
         plan = read("recommended_hetero_plan.json")
     hosts = [head, "55" if mode == "pair" else head]
     workload = manifest["workload"]
+    dataset = HASHES["train_600.jsonl"]
+    if settings:
+        dataset = settings["train_sha256"]
+        config = manifest["engine_config"]
+        if (
+            config["max_num_batched_tokens"] != settings["token_budget"]
+            or config["max_model_len"] != settings["max_model_len"]
+            or config["num_gpu_blocks_override"] != settings["kv_blocks"]
+            or config["max_num_seqs"] != 96
+            or config["block_size"] != 128
+            or config["enable_prefix_caching"] is not False
+            or workload["ttft_calibration"]
+            or sum(map(len, workload["iteration_prompts"])) != 64
+            or sum(map(len, workload["warmup_iteration_prompts"])) != 32
+        ):
+            raise ValueError("Incompatible pure prefill calibration")
     if (
         receipt["role"] != "head"
         or receipt["returncode"] != 0
         or receipt["profile_and_planning_completed"] is not True
         or manifest["complete"] is not True
         or manifest["transport"] != "native_hccl"
-        or workload["dataset_sha256"] != HASHES["train_600.jsonl"]
+        or workload["dataset_sha256"] != dataset
         or workload["max_tokens"] != 1
         or [s["node_ip"] for s in plan["stages"]]
         != [f"141.147.135.{host}" for host in hosts]
@@ -661,6 +696,33 @@ def read_profile(path, mode, digest, fractions=DEFAULT_CORES, head="53"):
     if len(digests) != 2 or len(set(digests)) != 1 or not lower_hex(digests[0]):
         raise ValueError("Inconsistent checkpoint in profile")
     return layers(json.dumps(plan)), digests[0]
+
+
+def comparison_runs(recommendations, covered):
+    """Merge identical (split, concurrency) cells, never pool different loads."""
+    seen = {(tuple(r["layers"]), w) for r in covered for w in r["parallel"]}
+    pending: dict[tuple[int, int], list[int]] = {}
+
+    def add(cut, width):
+        if (
+            not isinstance(cut, list)
+            or len(cut) != 2
+            or any(type(i) is not int or i < 1 for i in cut)
+            or sum(cut) != 28
+        ):
+            raise ValueError("Invalid PP2 comparison partition")
+        key = (cut[0], cut[1])
+        if (key, width) not in seen:
+            pending.setdefault(key, []).append(width)
+            seen.add((key, width))
+
+    for base, high in PAIRS["pair"]:
+        add([14, 14], base)
+        add([14, 14], high)
+    for width, metric in ((12, "p99"), (96, "p90")):
+        for goal in (f"{metric}-{width}", "latency", "throughput"):
+            add(recommendations[goal], width)
+    return [dict(layers=list(k), parallel=sorted(v)) for k, v in pending.items()]
 
 
 def cases(mode, plan):
@@ -702,6 +764,7 @@ class Experiment:
         self.recommendations = {}
         self.workload = {}
         self.pair_lane = None
+        self.comparison_info = {}
 
     def publish(self, key, data):
         path = self.out / (self.run + "-" + key)
@@ -1148,13 +1211,17 @@ class Experiment:
         for host in self.devices[mode]:
             digest = self.archive(host, key, f"results/{mode}/profile-14-14")
             if host == self.head:
-                latency, self.checkpoint = read_profile(
+                latency, checkpoint = read_profile(
                     self.out / f"{self.run}-{key}-{host}.tar.gz",
                     mode,
                     digest,
                     self.core_fractions,
                     head=host,
+                    **({"settings": self.workload} if self.workload else {}),
                 )
+                if self.checkpoint not in (None, checkpoint):
+                    raise ValueError("EdgeShard and TTFT checkpoints differ")
+                self.checkpoint = checkpoint
         data = self.node(self.head, mode, "policies", timeout=180)
         self.publish(mode + "-policies.json", data)
         policies = json.loads(data)
@@ -1243,6 +1310,87 @@ class Experiment:
             self.archive(host, mode + "-ttft", f"results/{mode}/ttft-14-14")
         return runs
 
+    def previous_comparison(self, name, *, prefill=False):
+        """Use only completed local runs matching the pinned hardware and inputs."""
+        parent = self.out.parent / name
+        state = json.loads((parent / "status.json").read_bytes())
+        rec = state["experiment"]
+        run = rec["run"]
+        if (
+            state["id"] != name
+            or state["status"] != "passed"
+            or rec["job_id"] != name
+            or rec["phase"] != "finished"
+            or rec["unverified"]
+            or not run.startswith("vlm-")
+            or not lower_hex(run[4:], 12)
+            or rec["source"] != self.source
+            or rec.get("source_sha256") is not None
+            or rec["data"] != DATA
+            or rec["head"] != self.head
+            or rec["npus"] != self.devices
+            or rec["core_fractions"] != self.core_fractions
+            or rec["eval_count"] != 150
+            or rec["ignore_eos"] is not True
+            or any(rec[k] != v for k, v in self.workload.items())
+            or (not prefill and rec["fixed_output_tokens"] != self.fixed_output_tokens)
+        ):
+            raise ValueError("Previous measurement does not match this comparison")
+        return rec
+
+    def comparison(self, params):
+        """Profile both objectives once and measure only missing cells."""
+        mode = "pair"
+        controls = []
+        ttft_from = params.get("ttft_from")
+        if ttft_from:
+            previous = self.previous_comparison(ttft_from)
+            ranking = json.loads(
+                (self.out / (previous["run"] + "-ttft-ranking.json")).read_bytes()
+            )
+            self.checkpoint = ranking["checkpoint"]
+            if (
+                not lower_hex(self.checkpoint)
+                or ranking["cap"] != self.fixed_output_tokens
+                or ranking["sample_sha256"] != self.workload["eval_sha256"]
+                or ranking["token_budget"] != self.workload["token_budget"]
+                or ranking["fractions"] != self.core_fractions.split(",")
+            ):
+                raise ValueError("Wrong TTFT parent ranking")
+            for key in ("p99-12", "p90-96"):
+                cut = ranking["rankings"][key][0]["partition"]
+                if previous["recommendations"][key] != cut:
+                    raise ValueError("Parent TTFT partition mismatch")
+                self.recommendations[key] = cut
+            controls = previous["runs"]
+        else:
+            self.ttft_runs(mode, params["runs"])
+        prefill_from = params.get("prefill_from")
+        if prefill_from:
+            try:
+                cached = self.previous_comparison(prefill_from, prefill=True)
+                if cached["checkpoint"] != self.checkpoint or cached["prefill_from"]:
+                    raise ValueError("Wrong prefill profile source")
+                goals = {
+                    k: cached["recommendations"][k] for k in ("latency", "throughput")
+                }
+            except (OSError, KeyError, ValueError, TypeError) as exc:
+                print("Collecting fresh prefill profile:", exc, flush=True)
+                prefill_from = None
+            else:
+                self.recommendations.update(goals)
+        if not prefill_from:
+            self.profiled_runs(mode, params["runs"][0])
+        runs = comparison_runs(self.recommendations, controls)
+        self.comparison_info = dict(
+            checkpoint=self.checkpoint,
+            ttft_from=ttft_from,
+            prefill_from=prefill_from,
+            controls=controls,
+        )
+        self.status("comparison-plan", runs=runs, **self.comparison_info)
+        return runs
+
     def wait_pair_cards(self, devices):
         """Wait for the two pinned physical cards without touching busy devices."""
         deadline = time.monotonic() + 1800
@@ -1281,7 +1429,12 @@ class Experiment:
             self.devices[mode][host] = self.select_devices(host, mode, cards)
         if params.get("edgeshard"):
             runs = self.profiled_runs(mode, runs[0])
-        if params.get("ttft"):
+        if params.get("compare_edgeshard"):
+            runs = self.comparison(params)
+            if not runs:
+                self.status("finished", unverified=[], runs=[], **self.comparison_info)
+                return
+        elif params.get("ttft"):
             runs = self.ttft_runs(mode, runs, params.get("ttft_only_new", False))
             if not runs:
                 self.status("finished", unverified=[], runs=[])
@@ -1305,6 +1458,7 @@ class Experiment:
             "needs-review" if self.unverified else "finished",
             unverified=self.unverified,
             runs=runs,
+            **self.comparison_info,
         )
 
     def execute(
