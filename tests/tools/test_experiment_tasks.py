@@ -452,6 +452,75 @@ def test_selected_inventory_only(tmp_path, host):
     assert len(trace.read_text().splitlines()) == 1
 
 
+@pytest.mark.parametrize("cards", [[], [0, 0], [-1], [8], [True], ["2;exit"], "4"])
+def test_link_query_requires_unique_physical_ids(cards):
+    with pytest.raises(app.ApiError):
+        ctl.job(ID, {"action": "hccn_links", "host": "53", "cards": cards})
+
+
+def test_link_query_waits_for_compatible_worker(monkeypatch):
+    job = ctl.job(ID, {"action": "hccn_links", "host": "53", "cards": [2, 4, 7]})
+    monkeypatch.setattr(ctl, "read_status", lambda repo: {"project_tasks": 1})
+    with pytest.raises(ValueError, match="link query worker"):
+        ctl.change("unused", item=job)
+
+
+@pytest.mark.skipif(not shutil.which("pwsh"), reason="PowerShell unavailable")
+def test_read_link_output_even_when_one_card_fails(tmp_path):
+    job = ctl.job(ID, {"action": "hccn_links", "host": "53", "cards": [2, 4, 7]})
+    request = tmp_path / "request.json"
+    app.worker.write_json(request, job)
+    for name, body in {
+        "ssh.exe": """
+if [ "$1" = -G ]; then echo 'hostname 141.147.135.53'; exit; fi
+case "$*" in
+  *"experiment-head tr "*"bash -s -- links 53 2,4,7") ;;
+  *) exit 10 ;;
+esac
+tr -d '\\015' | bash -s -- links 53 2,4,7
+""",
+        "timeout": 'shift 3; exec "$@"',
+        "hccn_tool": """
+echo "$@" >> calls
+case "$2" in
+  2) echo "link status: DOWN" ;;
+  4) echo "device error" >&2; exit 13 ;;
+  7) echo "link status: UP" ;;
+esac
+""",
+    }.items():
+        path = tmp_path / name
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o700)
+    handler = Path(app.__file__).with_name("experiment_worker_handler.ps1")
+    proc = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(handler),
+            str(tmp_path),
+            str(request),
+            str(tmp_path),
+        ],
+        cwd=tmp_path,
+        env=dict(os.environ, PATH=str(tmp_path) + os.pathsep + os.environ["PATH"]),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 1, proc.stderr
+    assert (tmp_path / "calls").read_text().splitlines() == [
+        f"-i {n} -link -g" for n in (2, 4, 7)
+    ]
+    assert "link status: DOWN" in proc.stdout
+    assert "device error" in proc.stdout
+    assert "card=4 rc=13" in proc.stdout
+    assert "link status: UP" in proc.stdout
+    assert "card=7 rc=0" in proc.stdout
+
+
 def test_local_ttft_55_no_second_host_or_duplicate_cases(tmp_path, monkeypatch):
     params = dict(
         MATRIX,
@@ -770,6 +839,10 @@ class DualProject(Project):
         self.parallel: dict = {"jobs": [], "cancel": []}
 
     def contents(self, branch, path, etag=""):
+        if branch == app.QUEUE and path == app.LINK_TASKS:
+            spec = getattr(self, "links", {"jobs": [], "cancel": []})
+            obj = response(json.dumps(spec).encode())
+            return (None if etag == obj["sha"] else obj), obj["sha"]
         if branch == app.QUEUE and path in (app.PAIR_TASKS, app.COMPARISONS):
             spec = (
                 self.parallel
@@ -779,6 +852,23 @@ class DualProject(Project):
             obj = response(json.dumps(spec).encode())
             return (None if etag == obj["sha"] else obj), obj["sha"]
         return super().contents(branch, path, etag)
+
+
+def test_staged_link_probe_preserves_experiments_and_cannot_cancel():
+    api = DualProject()
+    experiment = pair_job("a", 1, 0, 3)
+    api.parallel["jobs"] = [experiment]
+    link = ctl.job(ID, {"action": "hccn_links", "host": "53", "cards": [2, 4, 7]})
+    api.links = {"jobs": [link], "cancel": []}
+    data, tag = app.read_managed_tasks(api, "")
+    assert data == ([experiment, link], set())
+    assert app.read_managed_tasks(api, tag)[0] is None
+    api.links["cancel"] = [experiment["id"]]
+    with pytest.raises(ValueError, match="read-only link probes"):
+        app.read_managed_tasks(api, tag)
+    api.links = {"jobs": [ctl.job(ID, MATRIX)], "cancel": []}
+    with pytest.raises(ValueError, match="read-only link probes"):
+        app.read_managed_tasks(api, tag)
 
 
 def test_parallel_queue_validation():

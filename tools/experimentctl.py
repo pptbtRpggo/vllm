@@ -71,6 +71,12 @@ def change(repo, *, item=None, cancel=None):
     status = read_status(repo)
     if status.get("project_tasks") != 1:
         raise ValueError("Waiting for a compatible worker heartbeat")
+    if (
+        item
+        and item["parameters"].get("action") == "hccn_links"
+        and status.get("hccn_links") != 1
+    ):
+        raise ValueError("Wait for the link query worker before submitting")
     if item and "source_sha256" in item["parameters"]:
         if status.get("source_updates") != 1:
             raise ValueError("Wait for the versioned source worker before submitting")
@@ -133,8 +139,9 @@ def main():
     submit.add_argument("plan", help="JSON file or - for a generated plan from stdin")
     query = commands.add_parser("query")
     query.add_argument("id")
-    query.add_argument("probe", choices=["inventory", "live_status"])
+    query.add_argument("probe", choices=["inventory", "live_status", "hccn_links"])
     query.add_argument("host", choices=["53", "55", "63"])
+    query.add_argument("--cards", type=int, nargs="+")
     commands.add_parser("cancel").add_argument("id")
     args = parser.parse_args()
     if (args.action == "status" or args.apply) and (
@@ -151,6 +158,8 @@ def main():
     else:
         if args.action == "query":
             params = {"action": args.probe, "host": args.host}
+            if args.cards is not None:
+                params["cards"] = args.cards
         else:
             params = json.loads(
                 sys.stdin.read() if args.plan == "-" else Path(args.plan).read_bytes()

@@ -58,8 +58,9 @@ WORKERS = QUERY_LIMIT + len(vlm.PAIR_PORTS) + 4
 TASKS = "tasks/current.json"
 PAIR_TASKS = "tasks/parallel.json"
 COMPARISONS = "tasks/comparisons.json"
+LINK_TASKS = "tasks/hccn_links.json"
 LOG = worker.logger
-ACTIONS = {"smoke", "inventory", "recent_experiments", "live_status"}
+ACTIONS = {"smoke", "inventory", "recent_experiments", "live_status", "hccn_links"}
 
 
 def protect(value, decrypt=False):
@@ -120,13 +121,13 @@ def read_tasks(api, tag, path=TASKS):
 
 
 def read_managed_tasks(api, cache):
-    """Keep staged comparisons hidden from older, incompatible workers."""
+    """Keep staged comparisons and link probes invisible to older workers."""
     previous = cache if isinstance(cache, dict) else {}
     fresh = {}
     changed = False
     jobs = []
     cancelled = set()
-    for path in (TASKS, PAIR_TASKS, COMPARISONS):
+    for path in (TASKS, PAIR_TASKS, COMPARISONS, LINK_TASKS):
         prior, etag = previous.get(path, (None, ""))
         data, tag = read_tasks(api, etag, path)
         if data is None:
@@ -136,6 +137,10 @@ def read_managed_tasks(api, cache):
         elif data != prior:
             changed = True
         entries, stops = data
+        if path == LINK_TASKS and (
+            stops or any(j["parameters"]["action"] != "hccn_links" for j in entries)
+        ):
+            raise ValueError("Link queue accepts only read-only link probes")
         if path == COMPARISONS and any(
             not j["parameters"].get("compare_edgeshard") for j in entries
         ):
@@ -169,6 +174,18 @@ def compatible(params, reserved):
 
 def validate_query(params):
     action = params.get("action")
+    if action == "hccn_links":
+        cards = params.get("cards")
+        if (
+            set(params) != {"action", "host", "cards"}
+            or params["host"] not in ("53", "55")
+            or not isinstance(cards, list)
+            or not 1 <= len(cards) <= 8
+            or any(type(n) is not int or not 0 <= n <= 7 for n in cards)
+            or len(set(cards)) != len(cards)
+        ):
+            raise ApiError("Expected a PP host and distinct NPU IDs from 0 to 7")
+        return
     if action == "inventory" and set(params) == {"action", "host"}:
         if params["host"] not in ("53", "55", "63"):
             raise ApiError("Unknown inventory host")
@@ -336,6 +353,9 @@ def run_job(folder, job, experiment=None):
             code = 0
         else:
             # This is a fixed local script, never a path or command from GitHub.
+            if job["parameters"]["action"] == "hccn_links":
+                validate_query(job["parameters"])
+                status["parameters"] = job["parameters"]
             if job["parameters"]["action"] == "live_status":
                 status["host"] = job["parameters"]["host"]
                 live = live_snapshot(folder.parent, experiment)
@@ -971,6 +991,7 @@ class Monitor:
             "project_tasks": 1,
             "worker_build": "pp-edge-core-2",
             "source_updates": 1,
+            "hccn_links": 1,
             "plans_waiting": [
                 j["id"]
                 for j in self.plan_jobs

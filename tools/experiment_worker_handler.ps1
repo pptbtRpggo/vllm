@@ -87,6 +87,20 @@ if ($EdgeShard) {
 
 $Job = Get-Content -LiteralPath $Request -Raw -Encoding UTF8 | ConvertFrom-Json
 switch ($Job.parameters.action) {
+    "hccn_links" {
+        $Node = $Job.parameters.host
+        if ($Node -ceq "53") { $TargetAlias = "experiment-head" }
+        elseif ($Node -ceq "55") { $TargetAlias = "experiment-55" }
+        else { throw "Unknown link host" }
+        $Cards = $Job.parameters.cards -join ","
+        if ($Cards -cnotmatch '\A[0-7](,[0-7]){0,7}\z') { throw "Invalid NPU IDs" }
+        $Ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
+        $Login = Find-ExperimentSshTarget $Ssh $TargetAlias "141.147.135.$Node"
+        if (!$Login) { throw "Missing SSH login for $Node" }
+        $Probe = Get-Content -LiteralPath (Join-Path $PSScriptRoot "experiment_status.sh") -Encoding ASCII
+        $Probe | & $Ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 $Login "tr -d '\015' | timeout 75s bash -s -- links $Node $Cards"
+        exit $LASTEXITCODE
+    }
     "live_status" {
         $Node = $Job.parameters.host
         $RunId = (Get-Content -LiteralPath (Join-Path $ResultDir "live.json") -Raw -Encoding UTF8 | ConvertFrom-Json).run

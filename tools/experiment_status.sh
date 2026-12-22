@@ -1,10 +1,26 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# This installed probe accepts only the active run ID and one known host.
+# Installed read-only probes for a selected PP host.
 set -euo pipefail
 export LC_ALL=C
 run=$1 node=$2
+if [[ $run == links ]]; then
+    [[ $node =~ ^(53|55)$ && $# == 3 && $3 =~ ^[0-7](,[0-7]){0,7}$ ]] || exit 2
+    tool=$(command -v hccn_tool || true)
+    if [[ -z $tool ]]; then tool=/usr/local/Ascend/driver/tools/hccn_tool; fi
+    printf 'node=%s host=%s time=%s\n' "$node" "$(hostname)" "$(date -u +%FT%TZ)"
+    failed=0
+    IFS=, read -r -a cards <<< "$3"
+    for card in "${cards[@]}"; do
+        printf '>>> hccn_tool -i %s -link -g\n' "$card"
+        rc=0
+        timeout -k 2s 6s "$tool" -i "$card" -link -g </dev/null 2>&1 || rc=$?
+        printf '\n<<< card=%s rc=%s\n' "$card" "$rc"
+        if ((rc)); then failed=1; fi
+    done
+    exit "$failed"
+fi
 [[ $run =~ ^vlm-[0-9a-f]{12}$ && $node =~ ^(53|55)$ ]] || exit 2
 printf 'node=%s run=%s time=%s\n' "$node" "$run" "$(date -u +%FT%TZ)"
 names=("$run-pair-$node")
