@@ -108,8 +108,10 @@ print("NPU_OPEN_OK")' 2>&1; then
           --seed 7 --api-port "$api" --master-port 29687 --startup-timeout 900)
     if [[ $mode == pair ]]; then args+=(--peer 141.147.135.55); fi
     if [[ $action == ttft ]]; then
-      [[ $mode == local && $layers == 14,14 && ($6 == 32 || $6 == 1024) ]]
-      args+=(--profile-ttft 24 --ttft-metric p90 --profile-requests 150
+      [[ $layers == 14,14 && ($6 == 32 || $6 == 1024) ]]
+      width=24
+      if [[ $mode == pair ]]; then width=96; fi
+      args+=(--profile-ttft "$width" --ttft-metric p90 --profile-requests 150
              --output-tokens "$6" --profile-dataset "$data/train_600.jsonl")
     elif [[ -n "${6:-}" ]]; then
       [[ $action == serve && $6 =~ ^[a-f0-9]{64}$ ]] || exit 2
@@ -121,12 +123,12 @@ print("NPU_OPEN_OK")' 2>&1; then
     timeout -k 90s 6h bash "$entry/start_hetero_pp_docker.sh" "${args[@]}" 2>&1 | tee "$dir/launch.log"
     ;;
   rank)
-    [[ $mode == local && ($4 == 32 || $4 == 1024) ]]
-    dest="$PWD/results/local/ttft-14-14"
+    [[ $host == "$head" && ($4 == 32 || $4 == 1024) ]]
+    dest="$PWD/results/$mode/ttft-14-14"
     [[ -d "$dest" && ! -L "$dest" ]]
     # Read the trace without remounting any NPU or starting another model.
     timeout 600s docker run -i --rm --network none \
-      -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -e HF_HUB_OFFLINE=1 \
+      -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -e HF_HUB_OFFLINE=1 -e PP_TOPOLOGY="$mode" \
       --mount "type=bind,src=$dest,dst=/logs,readonly" \
       --mount "type=bind,src=$model,dst=/model,readonly" \
       --mount "type=bind,src=$PWD/vllm,dst=/work/vllm,readonly" \
@@ -136,11 +138,14 @@ print("NPU_OPEN_OK")' 2>&1; then
 import contextlib
 import hashlib
 import json
+import os
 import sys
 import types
 from pathlib import Path
 
 host, cap = sys.argv[1], int(sys.argv[2])
+pair = os.environ["PP_TOPOLOGY"] == "pair"
+nodes = [host, "55"] if pair else [host, host]
 root = Path("/logs")
 manifest, = root.glob("*/profiles/*/profile_manifest.json")
 trace = manifest.parent
@@ -155,7 +160,7 @@ if (not meta["complete"] or not work["ttft_calibration"]
         or meta["transport"] != "native_hccl" or work["max_tokens"] != cap
         or work["dataset_sha256"] != "ed0892a24dced589001e29201679dfd188c0f31468ed07d3f020d3a6dbcdc3da"
         or [s["layers"] for s in stages] != [14, 14]
-        or [s["node_ip"] for s in stages] != ["141.147.135." + host] * 2
+        or [s["node_ip"] for s in stages] != ["141.147.135." + n for n in nodes]
         or len(meta["startup_reports"]) != 2 or len(digests) != 1):
     raise ValueError("Wrong TTFT capture or incomplete run")
 
@@ -190,7 +195,8 @@ with contextlib.redirect_stdout(sys.stderr):
                 [{"role": "user", "content": json.loads(line)["question"]}],
                 add_generation_prompt=True, tokenize=True, return_dict=False)
             sizes.append(RequestSize(len(ids), cap))
-    for width, metric in ((8, "p99"), (12, "p99"), (16, "p90"), (24, "p90")):
+    lo, hi = (64, 96) if pair else (16, 24)
+    for width, metric in ((8, "p99"), (12, "p99"), (lo, "p90"), (hi, "p90")):
         path = Path(f"/tmp/ttft-{width}.json")
         plan(trace, path, width, 150, metric, request_sizes=sizes)
         result = json.loads(path.read_bytes())

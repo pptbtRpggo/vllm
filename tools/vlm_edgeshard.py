@@ -214,10 +214,14 @@ def validate_matrix(params):
         raise ValueError("Select a single installed host for local PP2")
     if "ttft" in params and (
         params["ttft"] is not True
-        or mode != "local"
+        or params.get("edgeshard", False)
         or params.get("fixed_output_tokens", 32) != 32
     ):
-        raise ValueError("Project TTFT expects local PP2 and fixed 32 or natural EOS")
+        raise ValueError("Project TTFT expects PP2 and fixed 32 or natural EOS")
+    if "ttft_only_new" in params and (
+        params["ttft_only_new"] is not True or not params.get("ttft")
+    ):
+        raise ValueError("Only TTFT replay can skip the supplied control runs")
     if params.get("core_fractions", DEFAULT_CORES) not in CORE_PAIRS:
         raise ValueError("Unsupported PP2 core fractions")
     if type(params.get("edgeshard", False)) is not bool:
@@ -301,6 +305,7 @@ def validate_job(job):
                 "edgeshard",
                 "local_host",
                 "ttft",
+                "ttft_only_new",
             }
         )
     if params.get("stage") == "resume":
@@ -1069,9 +1074,8 @@ class Experiment:
         self.status(mode + "-recommendations", runs=runs)
         return runs
 
-    def ttft_runs(self, baseline):
+    def ttft_runs(self, mode, baseline, only_new=False):
         """Replay one capture, then measure each distinct target cut once."""
-        mode = "local"
         self.node(self.head, mode, "wait-ports", timeout=160)
         with self.running(mode, "ttft"):
             self.check_cancel()
@@ -1089,9 +1093,19 @@ class Experiment:
         ):
             raise ValueError("Inconsistent TTFT calibration")
         self.checkpoint = checkpoint
-        runs = [dict(layers=r["layers"], parallel=r["parallel"][:]) for r in baseline]
+        # A control can only cover the same partition AND tested concurrency.
+        prior = {(tuple(r["layers"]), c) for r in baseline for c in r["parallel"]}
+        runs = (
+            []
+            if only_new
+            else [dict(layers=r["layers"], parallel=r["parallel"][:]) for r in baseline]
+        )
         targets = []
-        for width, metric in ((8, "p99"), (12, "p99"), (16, "p90"), (24, "p90")):
+        metrics = {
+            c: metric for pair, metric in zip(PAIRS[mode], ("p99", "p90")) for c in pair
+        }
+        high = {c for _, c in PAIRS[mode]}
+        for width, metric in metrics.items():
             label = f"{metric}-{width}"
             rows = result["rankings"][label]
             cut = rows[0]["partition"]
@@ -1104,7 +1118,7 @@ class Experiment:
             ):
                 raise ValueError("Invalid TTFT recommendation")
             self.recommendations[label] = cut
-            if width in (12, 24):
+            if width in high and (tuple(cut), width) not in prior:
                 targets.append((cut, width))
         for cut, width in targets:
             existing = next((r for r in runs if r["layers"] == cut), None)
@@ -1112,8 +1126,11 @@ class Experiment:
                 runs.append(dict(layers=cut, parallel=[width]))
             elif width not in existing["parallel"]:
                 existing["parallel"].append(width)
-        self.status("ttft-recommendations", runs=runs)
-        self.archive(self.head, "local-ttft", "results/local/ttft-14-14")
+        self.status(
+            "ttft-recommendations", runs=runs, controls=baseline if only_new else []
+        )
+        for host in self.devices[mode]:
+            self.archive(host, mode + "-ttft", f"results/{mode}/ttft-14-14")
         return runs
 
     def matrix(self, params):
@@ -1134,7 +1151,10 @@ class Experiment:
         if params.get("edgeshard"):
             runs = self.profiled_runs(mode, runs[0])
         if params.get("ttft"):
-            runs = self.ttft_runs(runs)
+            runs = self.ttft_runs(mode, runs, params.get("ttft_only_new", False))
+            if not runs:
+                self.status("finished", unverified=[], runs=[])
+                return
         with self.running("local", "client"):
             for run in runs:
                 split = ",".join(map(str, run["layers"]))

@@ -552,9 +552,10 @@ def test_local_ttft_55_no_second_host_or_duplicate_cases(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("cap", ["32", "1024"])
-def test_rank_55_does_not_autoload_torch_npu(tmp_path, cap):
+@pytest.mark.parametrize(("host", "mode"), [("55", "local"), ("53", "pair")])
+def test_cpu_rank_does_not_autoload_torch_npu(tmp_path, cap, host, mode):
     root = tmp_path / "vlm-abcdef012345"
-    (root / "results/local/ttft-14-14").mkdir(parents=True)
+    (root / f"results/{mode}/ttft-14-14").mkdir(parents=True)
     for name, body in {
         "timeout": 'shift; exec "$@"',
         "docker": 'printf "%s\\n" "$@" > args; cat > rank.py',
@@ -564,15 +565,79 @@ def test_rank_55_does_not_autoload_torch_npu(tmp_path, cap):
         script.chmod(0o755)
     node = Path(vlm.__file__).with_name("vlm_edge_node.sh")
     subprocess.run(
-        ["bash", str(node), "rank", "55", "local", cap],
+        ["bash", str(node), "rank", host, mode, cap],
         cwd=root,
         env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}"),
         timeout=5,
         check=True,
     )
     args = (root / "args").read_text().splitlines()
-    assert args[-2:] == ["55", cap]
+    assert args[-2:] == [host, cap]
+    assert f"PP_TOPOLOGY={mode}" in args
     assert "TORCH_DEVICE_BACKEND_AUTOLOAD=0" in args
     assert "HF_HUB_OFFLINE=1" in args
     assert "--device" not in args and args[args.index("--network") + 1] == "none"
     compile((root / "rank.py").read_text(), "rank.py", "exec")
+
+
+@pytest.mark.parametrize("new_cut", [False, True])
+def test_pair_ttft_profiles_both_hosts_and_skips_controls(
+    tmp_path, monkeypatch, new_cut
+):
+    params = dict(MATRIX, ttft=True, ttft_only_new=True)
+    ctl.job(ID, params)
+    for wrong in (
+        {"ttft_only_new": 1},
+        {"edgeshard": True},
+        {"fixed_output_tokens": 5},
+    ):
+        with pytest.raises(ValueError):
+            ctl.job(ID, {**params, **wrong})
+    with pytest.raises(ValueError):
+        ctl.job(ID, dict(MATRIX, ttft_only_new=True))
+    run = vlm.Experiment(tmp_path, "53", "55")
+    launches, groups, archives = [], [], []
+    other = [21, 7] if new_cut else [14, 14]
+
+    def node(host, mode, action, *args, **kwargs):
+        assert host == "53" and mode == "pair"
+        if action == "wait-ports":
+            return
+        assert action == "rank" and args[0] == "1024"
+        return json.dumps(
+            dict(
+                checkpoint="a" * 64,
+                fractions=["1/7", "1/14"],
+                cap=1024,
+                rankings={
+                    "p99-8": [dict(partition=[22, 6], p99=2)],
+                    "p99-12": [dict(partition=[27, 1], p99=1)],
+                    "p90-64": [dict(partition=[23, 5], p90=1)],
+                    "p90-96": [dict(partition=other, p90=1)],
+                },
+            )
+        ).encode()
+
+    @contextmanager
+    def launch(mode, action, split=vlm.EQUAL):
+        launches.append((mode, action, split))
+        yield
+
+    monkeypatch.setattr(run, "node", node)
+    monkeypatch.setattr(run, "running", launch)
+    monkeypatch.setattr(run, "select_devices", lambda host, mode, device: device)
+    monkeypatch.setattr(run, "bench", lambda *args: groups.append(args))
+    monkeypatch.setattr(run, "archive", lambda *args: archives.append(args))
+    run.eval_count = 150
+    run.matrix(params)
+    assert run.phase == "finished"
+    assert run.devices == {"pair": {"53": "3", "55": "3"}}
+    assert launches[0] == ("pair", "ttft", "14,14")
+    assert archives[:2] == [
+        (host, "pair-ttft", "results/pair/ttft-14-14") for host in ("53", "55")
+    ]
+    assert run.recommendations["p90-96"] == other
+    if new_cut:
+        assert groups == [("pair", "split-21-7", 96)]
+    else:
+        assert not groups and len(launches) == 1
