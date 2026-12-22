@@ -286,9 +286,20 @@ def validate_matrix(params):
     head = params.get("local_host", "53")
     if head not in ("53", "55") or ("local_host" in params and mode != "local"):
         raise ValueError("Select a single installed host for local PP2")
+    # Replay an already profiled plan without adding newly ranked partitions.
+    if "measure_only" in params and (
+        params["measure_only"] is not True
+        or "pair_lane" not in params
+        or "token_budget" not in params
+        or any(
+            key in params
+            for key in ("ttft", "edgeshard", "compare_edgeshard", "source_sha256")
+        )
+    ):
+        raise ValueError("Measurement-only runs require a pinned PP2 matrix")
     if ("token_budget" in params or "extra_input_tokens" in params) and (
         mode != "pair"
-        or not params.get("ttft")
+        or not (params.get("ttft") or params.get("measure_only"))
         or params.get("fixed_output_tokens") not in (16, 32)
         or type(params.get("token_budget")) is not int
         or params["token_budget"] not in (8192, 16384)
@@ -432,6 +443,7 @@ def validate_job(job):
                 "token_budget",
                 "extra_input_tokens",
                 "pair_lane",
+                "measure_only",
                 "compare_edgeshard",
                 "link_candidates",
                 "ttft_from",

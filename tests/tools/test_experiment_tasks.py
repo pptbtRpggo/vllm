@@ -675,6 +675,49 @@ def test_fixed_pp2_factorial_plans():
             ctl.job(ID, {**params, **update})
 
 
+def test_measure_only_replays_exact_cells(tmp_path, monkeypatch):
+    params = dict(
+        MATRIX,
+        measure_only=True,
+        token_budget=8192,
+        extra_input_tokens=2048,
+        fixed_output_tokens=16,
+        pair_lane=1,
+        runs=[dict(layers=[19, 9], parallel=[12, 96])],
+    )
+    assert ctl.job(ID, params)["parameters"] == params
+    for change in (
+        dict(measure_only=1),
+        dict(ttft=True),
+        dict(edgeshard=True),
+        dict(compare_edgeshard=True),
+        dict(pair_lane=0),
+        dict(extra_input_tokens=1),
+        dict(fixed_output_tokens=15),
+    ):
+        with pytest.raises(ValueError):
+            ctl.job(ID, {**params, **change})
+    for key in ("pair_lane", "token_budget", "extra_input_tokens", "devices"):
+        with pytest.raises(ValueError):
+            ctl.job(ID, {k: v for k, v in params.items() if k != key})
+
+    exp = vlm.Experiment(tmp_path, "53", "55")
+    measured, launches = [], []
+
+    @contextmanager
+    def launch(mode, action, split=vlm.EQUAL):
+        launches.append((mode, action, split))
+        yield
+
+    monkeypatch.setattr(exp, "running", launch)
+    monkeypatch.setattr(exp, "select_devices", lambda host, mode, device: device)
+    monkeypatch.setattr(exp, "bench", lambda *args: measured.append(args))
+    monkeypatch.setattr(exp, "archive", lambda *args: None)
+    exp.run_matrix(params, "pair", ("53", "55"), params["devices"])
+    assert measured == [("pair", "split-19-9", w) for w in (12, 96)]
+    assert launches == [("local", "client", vlm.EQUAL), ("pair", "serve", "19,9")]
+
+
 def test_extended_input_keeps_question_and_order():
     questions = [
         dict(id=i, split="train", question="原问题", source="text", prompt_sha256="old")
