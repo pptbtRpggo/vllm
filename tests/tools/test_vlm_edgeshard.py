@@ -7,6 +7,7 @@ import os
 import subprocess
 import tarfile
 from contextlib import contextmanager
+from itertools import product
 from pathlib import Path
 
 import pytest
@@ -107,12 +108,13 @@ def test_profile_entry(tmp_path, host, mode, devices):
             (work / f"{name}_bench.jsonl").write_bytes(b"data")
         digest = hashlib.sha256(b"data").hexdigest()
         (work / "bench.conf").write_text(f"16384 2048 {digest} {digest}\n")
-        (work / "pair.ports").write_text("18187 29787\n")
-        for action in ("ttft", "profile", "serve"):
+        for lane, action in product((2, 4), ("ttft", "profile", "serve")):
+            api, master = v.PAIR_PORTS[lane]
+            (work / "pair.ports").write_text(f"{api} {master}\n")
             cmd[2] = action
             args = cmd + (["16"] if action == "ttft" else [])
             call = subprocess.check_output(args, cwd=work, env=env, text=True)
-            assert "--api-port 18187 --master-port 29787" in call
+            assert f"--api-port {api} --master-port {master}" in call
             assert "--max-num-batched-tokens 16384" in call
             assert "--num-gpu-blocks-override 3456" in call
             assert "--max-model-len 4608" in call
@@ -121,6 +123,9 @@ def test_profile_entry(tmp_path, host, mode, devices):
                 assert "train_bench.jsonl" in call and "--output-tokens" not in call
             if action == "ttft":
                 assert "--output-tokens 16" in call and "train_bench.jsonl" in call
+        (work / "pair.ports").write_text("18387 29687\n")
+        assert subprocess.run(cmd, cwd=work, env=env).returncode == 2
+        (work / "pair.ports").write_text("18387 29987\n")
         (work / "eval_bench.jsonl").write_bytes(b"wrong")
         with pytest.raises(subprocess.CalledProcessError):
             subprocess.check_call(cmd, cwd=work, env=env)

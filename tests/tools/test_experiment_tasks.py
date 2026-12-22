@@ -783,7 +783,7 @@ class DualProject(Project):
 
 def test_parallel_queue_validation():
     api = DualProject()
-    for i in (0, 4, False, 1.0, "2"):
+    for i in (0, 5, False, 1.0, "2"):
         with pytest.raises(ValueError):
             pair_job("bad", i, 0, 3)
     a = pair_job("a", 1, 0, 3)
@@ -818,16 +818,20 @@ def test_parallel_queue_reserves_ports_and_cards(tmp_path, second):
     assert m.ready_jobs(0, True, (a["parameters"],)) == [c]
 
 
-def test_two_real_threads_keep_separate_receipts_and_refill(tmp_path, monkeypatch):
+@pytest.mark.parametrize("n", [2, 4])
+def test_pair_threads_keep_separate_receipts_and_refill(tmp_path, monkeypatch, n):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
     api = DualProject()
-    jobs = [pair_job("g", 1, 0, 3), pair_job("a", 2, 7, 7), pair_job("b", 2, 7, 7)]
+    jobs = [pair_job(str(i), i, i - 1, 8 - i) for i in range(1, n + 1)]
+    jobs.append(pair_job("next", n, 6, 1))
     api.parallel["jobs"] = jobs
-    a, b, c = [j["id"] for j in jobs]
-    entered = {k: Event() for k in (a, b, c)}
-    finish = {k: Event() for k in (a, b, c)}
+    ids = [j["id"] for j in jobs]
+    active = ids[:n]
+    a, b, c = active[0], active[-1], ids[-1]
+    entered = {k: Event() for k in ids}
+    finish = {k: Event() for k in ids}
 
     def handle(cmd, folder, log):
         key = folder.name
@@ -856,16 +860,18 @@ def test_two_real_threads_keep_separate_receipts_and_refill(tmp_path, monkeypatc
         try:
             run(m.process_control, "control")
             run(m.poll, "checking")
-            assert entered[a].wait(5) and entered[b].wait(5)
+            assert all(entered[key].wait(5) for key in active)
             snap = m.snapshot()
-            assert snap["active_experiments"] == [a, b]
+            assert snap["pair_lanes"] == 4
+            assert snap["active_experiments"] == active
             assert snap["plans_waiting"] == [c]
             assert not m.can_switch()
             assert not entered[c].is_set()
             lives = snap["live_experiments"]
-            assert lives[a]["run"] != lives[b]["run"]
-            assert {r["api_port"] for r in lives.values()} == {18087, 18187}
-            assert {r["master_port"] for r in lives.values()} == {29687, 29787}
+            assert len({r["run"] for r in lives.values()}) == n
+            assert [
+                (lives[k]["api_port"], lives[k]["master_port"]) for k in active
+            ] == [vlm.PAIR_PORTS[i] for i in range(1, n + 1)]
             with (
                 (tmp_path / "vlm.lock").open("a+b") as lock,
                 pytest.raises(OSError),
@@ -881,9 +887,9 @@ def test_two_real_threads_keep_separate_receipts_and_refill(tmp_path, monkeypatc
             if not m.paired.get(c):
                 run(m.poll, "checking")
             assert entered[c].wait(5) and not m.paired[a][1].done()
-            assert list(m.paired) == [a, c]
+            assert list(m.paired) == active[:-1] + [c]
             m.plan_jobs = []
-            for key in (a, c):
+            for key in active[:-1] + [c]:
                 finish[key].set()
                 assert m.paired[key][1].result(timeout=5)["status"] == "passed"
             m.tick()
@@ -1084,7 +1090,7 @@ def test_third_pair_needs_distinct_ports_and_available_physical_cards(tmp_path):
     m.release = {"protocol": 2}
     m.process_control()
     assert m.ready_jobs(0, True) == jobs
-    assert len({p for pair in vlm.PAIR_PORTS.values() for p in pair}) == 6
+    assert len({p for pair in vlm.PAIR_PORTS.values() for p in pair}) == 8
     second, third = (vlm.Experiment(tmp_path, "53", "55") for _ in range(2))
     args = {"link_candidates": {"53": [2, 4, 0], "55": [6, 7, 3]}}
     for exp in (second, third):

@@ -21,7 +21,7 @@ api=18087 master=29687
 if [[ -f pair.ports ]]; then
   read -r api master <pair.ports
   case "$api $master" in
-    '18087 29687'|'18187 29787'|'18287 29887') ;;
+    '18087 29687'|'18187 29787'|'18287 29887'|'18387 29987') ;;
     *) exit 2 ;;
   esac
 fi

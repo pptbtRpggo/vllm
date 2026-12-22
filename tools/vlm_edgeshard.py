@@ -217,7 +217,12 @@ def extended_rows(raw):
     return ("\n".join(result) + "\n").encode()
 
 
-PAIR_PORTS = {1: (18087, 29687), 2: (18187, 29787), 3: (18287, 29887)}
+PAIR_PORTS = {
+    1: (18087, 29687),
+    2: (18187, 29787),
+    3: (18287, 29887),
+    4: (18387, 29987),
+}
 
 
 def workload_bundle(blob, budget, extra, lane=None):
@@ -1449,7 +1454,7 @@ class Experiment:
 
     @contextmanager
     def paired_cards(self, params):
-        """Lock actual physical cards across both lanes until all services exit."""
+        """Lock actual physical cards across all lanes until all services exit."""
         while True:
             self.check_cancel()
             for devices in self.pair_options(params):
@@ -1699,7 +1704,7 @@ def main():
             load = plan_bundle if params["stage"] == "matrix" else installed
             options["bundle"] = load(Path(__file__).parent)
     state.mkdir(parents=True, exist_ok=True)
-    # For parallel jobs the dispatcher holds vlm.lock across both children,
+    # For parallel jobs the dispatcher holds vlm.lock across all children,
     # excluding legacy and manual launches. Each child also owns its slot.
     lock_name = "vlm.lock"
     if args.queued and "pair_lane" in params:
