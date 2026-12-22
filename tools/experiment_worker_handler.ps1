@@ -66,9 +66,16 @@ if ($ProgressRun) {
 # Resolve SSH targets locally for both manual and installed EdgeShard runs.
 if ($EdgeShard) {
     $Ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
-    $HeadLogin = Find-ExperimentSshTarget $Ssh "experiment-head" "141.147.135.53"
+    $Plan = $null
+    if ($QueuedRequest) {
+        $Plan = (Get-Content -LiteralPath $QueuedRequest -Raw -Encoding UTF8 | ConvertFrom-Json).parameters
+    }
+    $HeadLogin = "unused"
     $PeerLogin = "unused"
-    if (!$QueuedRequest -or (Get-Content -LiteralPath $QueuedRequest -Raw -Encoding UTF8 | ConvertFrom-Json).parameters.topology -ne "local") {
+    if (!$Plan -or $Plan.local_host -ne "55") {
+        $HeadLogin = Find-ExperimentSshTarget $Ssh "experiment-head" "141.147.135.53"
+    }
+    if (!$Plan -or $Plan.topology -ne "local" -or $Plan.local_host -eq "55") {
         $PeerLogin = Find-ExperimentSshTarget $Ssh "experiment-55" "141.147.135.55"
     }
     if (!$HeadLogin -or !$PeerLogin) { throw "Missing SSH login for 53 or 55" }

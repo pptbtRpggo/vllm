@@ -8,8 +8,11 @@ run=$1 node=$2
 [[ $run =~ ^vlm-[0-9a-f]{12}$ && $node =~ ^(53|55)$ ]] || exit 2
 printf 'node=%s run=%s time=%s\n' "$node" "$run" "$(date -u +%FT%TZ)"
 names=("$run-pair-$node")
-if [[ $node == 53 ]]; then names+=("$run-local-53" "$run-eval"); fi
+names+=("$run-local-$node")
 running=$(timeout 5s docker ps --format '{{.Names}}')
+if [[ $node == 53 ]] || grep -Fxq "$run-local-$node" <<< "$running"; then
+    names+=("$run-eval")
+fi
 found=0
 for name in "${names[@]}"; do
     if ! grep -Fxq "$name" <<< "$running"; then continue; fi

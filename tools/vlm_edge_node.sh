@@ -8,7 +8,8 @@ export LC_ALL=C
 action=$1 host=$2 mode=$3
 run=$(basename "$PWD")
 [[ $run =~ ^vlm-[a-f0-9]{12}$ && $host =~ ^(53|55)$ && $mode =~ ^(local|pair)$ ]] || exit 2
-[[ $mode == pair || $host == 53 ]] || exit 2
+head=53
+if [[ $mode == local ]]; then head=$host; fi
 entry=examples/online_serving/hetero_pp
 data="$PWD/$entry/data/mixed_v2"
 name="$run-$mode-$host"
@@ -21,7 +22,7 @@ case "$action" in
   wait-ports)
     # The launcher probes with bind() without SO_REUSEADDR. A listener-only
     # check misses TIME_WAIT left behind by the previous service.
-    [[ $host == 53 ]] || exit 2
+    [[ $host == "$head" ]] || exit 2
     filter="sport = :$api"
     if [[ $mode == pair ]]; then filter+=" or sport = :29687"; fi
     for ((i=0; i<=40; i++)); do
@@ -82,12 +83,12 @@ print("NPU_OPEN_OK")' 2>&1; then
       exit 4
     fi
     ;;
-  profile|serve)
+  profile|ttft|serve)
     cards=$4 layers=$5
     fractions=${NPU_CORE_FRACTIONS:-1/7,1/14}
     [[ $fractions == 1/7,1/14 || $fractions == 1/4,1/14 ]] || exit 2
     [[ $cards =~ ^[0-7](,[0-7])?$ && $layers =~ ^[0-9]+,[0-9]+$ ]]
-    if [[ $host == 53 ]]; then
+    if [[ $host == "$head" ]]; then
       listeners=$(ss -H -ltn "sport = :$api or sport = :29687")
       [[ -z "$listeners" ]] || { echo "Experiment port in use" >&2; exit 5; }
     fi
@@ -100,13 +101,17 @@ print("NPU_OPEN_OK")' 2>&1; then
     dir="$PWD/results/$mode/$action-${layers//,/-}"
     mkdir -p "$dir"
     args=(--pp-size 2 --transport hccl --model "$model" --devices "$cards"
-          --name "$name" --layers "$layers" --log-dir "$dir" --head 141.147.135.53
+          --name "$name" --layers "$layers" --log-dir "$dir" --head "141.147.135.$head"
           --npu-core-fractions "$fractions" --gpu-memory-utilization 0.9
           --max-model-len 4096 --max-num-batched-tokens 8192 --max-num-seqs 96
           --block-size 128 --num-gpu-blocks-override 3072
           --seed 7 --api-port "$api" --master-port 29687 --startup-timeout 900)
     if [[ $mode == pair ]]; then args+=(--peer 141.147.135.55); fi
-    if [[ -n "${6:-}" ]]; then
+    if [[ $action == ttft ]]; then
+      [[ $mode == local && $layers == 14,14 && ($6 == 32 || $6 == 1024) ]]
+      args+=(--profile-ttft 24 --ttft-metric p90 --profile-requests 150
+             --output-tokens "$6" --profile-dataset "$data/train_600.jsonl")
+    elif [[ -n "${6:-}" ]]; then
       [[ $action == serve && $6 =~ ^[a-f0-9]{64}$ ]] || exit 2
       args+=(--expected-checkpoint-sha256 "$6")
     fi
@@ -114,6 +119,90 @@ print("NPU_OPEN_OK")' 2>&1; then
       args+=(--profile --profile-dataset "$data/train_600.jsonl")
     fi
     timeout -k 90s 6h bash "$entry/start_hetero_pp_docker.sh" "${args[@]}" 2>&1 | tee "$dir/launch.log"
+    ;;
+  rank)
+    [[ $mode == local && ($4 == 32 || $4 == 1024) ]]
+    dest="$PWD/results/local/ttft-14-14"
+    [[ -d "$dest" && ! -L "$dest" ]]
+    # Read the trace without remounting any NPU or starting another model.
+    timeout 600s docker run -i --rm --network none \
+      --mount "type=bind,src=$dest,dst=/logs,readonly" \
+      --mount "type=bind,src=$model,dst=/model,readonly" \
+      --mount "type=bind,src=$PWD/vllm,dst=/work/vllm,readonly" \
+      --mount "type=bind,src=$PWD/examples,dst=/work/examples,readonly" \
+      --mount "type=bind,src=$PWD/eval_150.jsonl,dst=/eval.jsonl,readonly" \
+      --workdir /work --entrypoint python "$image" - "$host" "$4" <<'PY'
+import contextlib
+import hashlib
+import json
+import sys
+import types
+from pathlib import Path
+
+host, cap = sys.argv[1], int(sys.argv[2])
+root = Path("/logs")
+manifest, = root.glob("*/profiles/*/profile_manifest.json")
+trace = manifest.parent
+meta = json.loads(manifest.read_bytes())
+stages = meta["hetero_plan"]["stages"]
+work = meta["workload"]
+exit_file, = root.glob("*/start/profile_exit.json")
+receipt = json.loads(exit_file.read_bytes())
+digests = {s["checkpoint_sha256"] for s in meta["startup_reports"]}
+if (not meta["complete"] or not work["ttft_calibration"]
+        or not receipt["profile_and_planning_completed"] or receipt["returncode"]
+        or meta["transport"] != "native_hccl" or work["max_tokens"] != cap
+        or work["dataset_sha256"] != "ed0892a24dced589001e29201679dfd188c0f31468ed07d3f020d3a6dbcdc3da"
+        or [s["layers"] for s in stages] != [14, 14]
+        or [s["node_ip"] for s in stages] != ["141.147.135." + host] * 2
+        or len(meta["startup_reports"]) != 2 or len(digests) != 1):
+    raise ValueError("Wrong TTFT capture or incomplete run")
+
+out = dict(checkpoint=digests.pop(), cap=cap, rankings={},
+           fractions=[s["npu_core_fraction"] for s in stages],
+           manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest())
+with contextlib.redirect_stdout(sys.stderr):
+    for name in ("vllm", "vllm.distributed"):
+        pkg = types.ModuleType(name)
+        pkg.__path__ = [str(Path.cwd() / name.replace(".", "/"))]
+        sys.modules[name] = pkg
+    from examples.online_serving.hetero_pp.profile_ttft import plan, RequestSize
+
+    sizes = None
+    if cap == 32:
+        # Only input lengths are used. Never read latencies or generated answers.
+        from transformers import AutoTokenizer
+        tokenizer = AutoTokenizer.from_pretrained("/model", local_files_only=True)
+        if not tokenizer.chat_template:
+            from transformers import AutoProcessor
+            tokenizer.chat_template = AutoProcessor.from_pretrained(
+                "/model", local_files_only=True
+            ).chat_template
+        raw = Path("/eval.jsonl").read_bytes()
+        out["sample_sha256"] = hashlib.sha256(raw).hexdigest()
+        if out["sample_sha256"] != "a5144ae3562c1b0ff1351bb5c2c68002b392a69b49e375dbc5e77fd7b9e21bb8":
+            raise ValueError("Wrong frozen question list")
+        sizes = []
+        for line in raw.splitlines():
+            ids = tokenizer.apply_chat_template(
+                [{"role": "user", "content": json.loads(line)["question"]}],
+                add_generation_prompt=True, tokenize=True, return_dict=False)
+            sizes.append(RequestSize(len(ids), cap))
+    for width, metric in ((8, "p99"), (12, "p99"), (16, "p90"), (24, "p90")):
+        path = Path(f"/tmp/ttft-{width}.json")
+        plan(trace, path, width, 150, metric, request_sizes=sizes)
+        result = json.loads(path.read_bytes())
+        rows = result["ranking_ms"]
+        if (not result["model_optimality_certified"]
+                or result["evaluated_count"] != len(rows)
+                or result["feasible_count"] != len(rows)
+                or rows[0]["partition"] != result["optimum"]["partition"]):
+            raise ValueError("Incomplete cut search")
+        out["rankings"][f"{metric}-{width}"] = rows
+        out["prompt_lengths"] = result["target_prompt_lengths"]
+        out["output_lengths"] = result["target_output_lengths"]
+print(json.dumps(out, allow_nan=False))
+PY
     ;;
   plan|policies|export)
     # mktemp inside Docker can create 0700 paths. Use the original image
@@ -123,7 +212,7 @@ print("NPU_OPEN_OK")' 2>&1; then
     reader=(docker run --rm --network none --mount "type=bind,src=$dest,dst=/logs,readonly"
             --workdir /logs --entrypoint /bin/bash "$image")
     if [[ $action == policies ]]; then
-      [[ $host == 53 ]] || exit 2
+      [[ $host == "$head" ]] || exit 2
       timeout 120s docker run -i --rm --network none \
         --mount "type=bind,src=$dest,dst=/logs,readonly" \
         --mount "type=bind,src=$PWD/vllm,dst=/work/vllm,readonly" \
@@ -162,7 +251,7 @@ PY
         [[ ${#plans[@]} == 1 ]]
         cat "${plans[0]}"'
     else
-      [[ $4 =~ ^(profile-14-14|serve-[0-9]+-[0-9]+|\.)$ ]]
+      [[ $4 =~ ^(ttft-14-14|profile-14-14|serve-[0-9]+-[0-9]+|\.)$ ]]
       # shellcheck disable=SC2016
       timeout 480s "${reader[@]}" -ec 'tar czf - "$1"' bash "$4"
     fi
@@ -201,7 +290,7 @@ PY
     exit 8
     ;;
   bench)
-    [[ $host == 53 && $4 =~ ^(equal|edge|split-[1-9][0-9]?-[1-9][0-9]?)$ ]] || exit 2
+    [[ $host == "$head" && $4 =~ ^(equal|edge|split-[1-9][0-9]?-[1-9][0-9]?)$ ]] || exit 2
     [[ $5 =~ ^([1-9][0-9]?|100)$ ]] || exit 2
     if [[ $4 == split-* && $6 == eval && ${7:-} != 150 ]]; then exit 2; fi
     target="$mode-$4-$5"

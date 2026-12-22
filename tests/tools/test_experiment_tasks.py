@@ -275,7 +275,8 @@ def test_profiled_matrix(tmp_path, monkeypatch, mode):
         launches.append((action, split))
         yield
 
-    def profile(path, topology, digest, fractions):
+    def profile(path, topology, digest, fractions, head):
+        assert head == "53"
         assert fractions == "1/4,1/14" and topology == mode
         return "27,1", "a" * 64
 
@@ -449,3 +450,102 @@ def test_selected_inventory_only(tmp_path, host):
     )
     assert proc.stdout.strip() == f"=== 141.147.135.{host} ==="
     assert len(trace.read_text().splitlines()) == 1
+
+
+def test_local_ttft_55_no_second_host_or_duplicate_cases(tmp_path, monkeypatch):
+    params = dict(
+        MATRIX,
+        topology="local",
+        local_host="55",
+        devices={"55": [3, 5]},
+        fixed_output_tokens=32,
+        ttft=True,
+        runs=[
+            {"layers": [27, 1], "parallel": [12, 24]},
+            {"layers": [18, 10], "parallel": [12, 24]},
+        ],
+    )
+    ctl.job(ID, params)
+    for wrong in (
+        {"devices": {"53": [1, 2]}},
+        {"local_host": "63"},
+        {"topology": "pair"},
+        {"ttft": 1},
+    ):
+        with pytest.raises(ValueError):
+            ctl.job(ID, {**params, **wrong})
+    exp = vlm.Experiment(tmp_path, "unused", "peer")
+    calls, groups = [], []
+
+    def node(host, mode, action, *args, **kwargs):
+        assert host == "55" and mode == "local"
+        calls.append(action)
+        if action == "rank":
+            assert args[0] == "32"
+            return json.dumps(
+                dict(
+                    checkpoint="a" * 64,
+                    fractions=["1/7", "1/14"],
+                    cap=32,
+                    rankings={
+                        label: [dict(partition=cut, p90=1, p99=1)]
+                        for label, cut in zip(
+                            ["p99-8", "p99-12", "p90-16", "p90-24"],
+                            [[23, 5], [27, 1], [22, 6], [24, 4]],
+                            strict=True,
+                        )
+                    },
+                )
+            ).encode()
+
+    @contextmanager
+    def launch(mode, action, split=vlm.EQUAL):
+        assert exp.head == "55" and mode == "local"
+        calls.append(action)
+        yield
+
+    def upload(host, data):
+        assert host == "55"
+        calls.append("upload")
+
+    def archive(host, *args):
+        assert host == "55"
+
+    def select(host, mode, cards):
+        assert host == "55" and cards == "3,5"
+        return cards
+
+    monkeypatch.setattr(exp, "running", launch)
+    monkeypatch.setattr(exp, "upload", upload)
+    monkeypatch.setattr(exp, "node", node)
+    monkeypatch.setattr(exp, "archive", archive)
+    monkeypatch.setattr(exp, "select_devices", select)
+    monkeypatch.setattr(exp, "bench", lambda mode, name, c: groups.append((name, c)))
+    monkeypatch.setattr(vlm, "SAMPLE_SHA", vlm.hashlib.sha256(b"sample").hexdigest())
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as pkg:
+        for name, raw in [("eval_150.jsonl", b"sample"), ("sample_ids.json", b"[]")]:
+            item = tarfile.TarInfo(name)
+            item.size = len(raw)
+            pkg.addfile(item, io.BytesIO(raw))
+    exp.execute("local", "matrix", buffer.getvalue(), params)
+    assert calls == [
+        "upload",
+        "wait-ports",
+        "ttft",
+        "rank",
+        "client",
+        "serve",
+        "serve",
+        "serve",
+    ]
+    assert groups == [
+        ("split-27-1", 12),
+        ("split-27-1", 24),
+        ("split-18-10", 12),
+        ("split-18-10", 24),
+        ("split-24-4", 24),
+    ]
+    assert exp.recommendations["p99-12"] == [27, 1]
+    assert exp.recommendations["p90-24"] == [24, 4]
+    assert exp.phase == "finished"

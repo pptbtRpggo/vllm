@@ -314,8 +314,7 @@ def run_job(folder, job, experiment=None):
             code = worker.stream_handler(cmd, folder, log)
             if job["parameters"]["action"] == "live_status":
                 suffixes = [f"pair-{status['host']}"]
-                if status["host"] == "53":
-                    suffixes.extend(("local-53", "eval"))
+                suffixes.extend((f"local-{status['host']}", "eval"))
                 lines = log.read_text("utf-8", errors="replace").splitlines()
                 status["containers"] = [
                     f"{live['run']}-{suffix}"
@@ -395,7 +394,15 @@ def live_snapshot(state, name):
         "sampled_at": worker.now(),
         "logs": {},
     }
-    for key in ("plans", "npus", "layers", "expected", "counts_verified", "progress"):
+    for key in (
+        "plans",
+        "npus",
+        "layers",
+        "expected",
+        "counts_verified",
+        "progress",
+        "recommendations",
+    ):
         if key in receipt:
             result[key] = receipt[key]
     for filename in receipt.get("logs", [])[:3]:

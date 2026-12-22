@@ -209,6 +209,15 @@ def validate_matrix(params):
     """Check the PP2 workload before allocating a server or contacting SSH."""
     mode = params.get("topology")
     runs = params.get("runs")
+    head = params.get("local_host", "53")
+    if head not in ("53", "55") or ("local_host" in params and mode != "local"):
+        raise ValueError("Select a single installed host for local PP2")
+    if "ttft" in params and (
+        params["ttft"] is not True
+        or mode != "local"
+        or params.get("fixed_output_tokens", 32) != 32
+    ):
+        raise ValueError("Project TTFT expects local PP2 and fixed 32 or natural EOS")
     if params.get("core_fractions", DEFAULT_CORES) not in CORE_PAIRS:
         raise ValueError("Unsupported PP2 core fractions")
     if type(params.get("edgeshard", False)) is not bool:
@@ -227,7 +236,7 @@ def validate_matrix(params):
         raise ValueError("Expected a local or paired 150-sample experiment")
     if "devices" in params:
         devices = params["devices"]
-        sizes = {"53": 2} if mode == "local" else {"53": 1, "55": 1}
+        sizes = {head: 2} if mode == "local" else {"53": 1, "55": 1}
         if not isinstance(devices, dict) or devices.keys() != sizes.keys():
             raise ValueError("Devices do not match the topology")
         for host, ids in devices.items():
@@ -285,7 +294,14 @@ def validate_job(job):
         keys.update(("runs", "eval_count"))
         keys.update(
             params.keys()
-            & {"devices", "fixed_output_tokens", "core_fractions", "edgeshard"}
+            & {
+                "devices",
+                "fixed_output_tokens",
+                "core_fractions",
+                "edgeshard",
+                "local_host",
+                "ttft",
+            }
         )
     if params.get("stage") == "resume":
         keys.update(("resume_from", "archives"))
@@ -519,7 +535,7 @@ def layers(raw):
     return ",".join(map(str, counts))
 
 
-def read_profile(path, mode, digest, fractions=DEFAULT_CORES):
+def read_profile(path, mode, digest, fractions=DEFAULT_CORES, head="53"):
     """Read a verified head archive without extracting files or running old code."""
     raw = path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != digest:
@@ -533,7 +549,7 @@ def read_profile(path, mode, digest, fractions=DEFAULT_CORES):
         receipt = read("profile_exit.json")
         manifest = read("profile_manifest.json")
         plan = read("recommended_hetero_plan.json")
-    hosts = ["53", "55" if mode == "pair" else "53"]
+    hosts = [head, "55" if mode == "pair" else head]
     workload = manifest["workload"]
     if (
         receipt["role"] != "head"
@@ -576,6 +592,7 @@ class Experiment:
         self.source = SOURCE
         self.source_sha256 = None
         self.targets = {"53": head, "55": peer}
+        self.head = "53"
         self.run = "vlm-" + secrets.token_hex(6)
         self.out = state / "outbox"
         self.out.mkdir(parents=True, exist_ok=True)
@@ -610,6 +627,7 @@ class Experiment:
             core_fractions=self.core_fractions,
             recommendations=self.recommendations,
             npus=self.devices,
+            head=self.head,
             eval_count=self.eval_count,
             eval_sha256=SAMPLE_SHA
             if self.eval_count == 150
@@ -740,19 +758,20 @@ class Experiment:
         self.check_cancel()
         procs = {}
         key = mode + "-" + action + "-" + split.replace(",", "-")
-        hosts = ["53", "55"] if mode == "pair" and action != "client" else ["53"]
+        hosts = ["53", "55"] if mode == "pair" and action != "client" else [self.head]
         stop = "stopclient" if action == "client" else "stop"
         clean = True
         logs = [f"{key}-{host}.log" for host in hosts]
-        if action == "profile":
-            self.status(mode + "-profiling", logs=logs)
+        profiling = action in ("profile", "ttft")
+        if profiling:
+            self.status(key + "-profiling", logs=logs)
         elif action == "client":
             self.status("client-preparing", logs=logs)
         else:
             self.status(key + "-starting", layers=split, logs=logs)
             # Wait before starting either host. Otherwise the ready probe may
             # time out while the head waits for the old TCP sockets to close.
-            self.node("53", mode, "wait-ports", timeout=160)
+            self.node(self.head, mode, "wait-ports", timeout=160)
         try:
             for host in hosts:
                 args = (
@@ -761,10 +780,12 @@ class Experiment:
                 if action == "serve" and self.checkpoint:
                     args += " " + self.checkpoint
                 env = ""
-                if action in ("serve", "profile"):
+                if action == "serve" or profiling:
                     if self.core_fractions not in CORE_PAIRS:
                         raise ValueError("Unsupported PP2 core fractions")
                     env = f"NPU_CORE_FRACTIONS={self.core_fractions} "
+                    if action == "ttft":
+                        args += " " + str(self.fixed_output_tokens or 1024)
                 cmd = (
                     f"cd {self.run} && {env}bash node.sh {action} {host} {mode} {args}"
                 )
@@ -777,16 +798,16 @@ class Experiment:
                         stderr=subprocess.STDOUT,
                     )
                     procs[host] = (proc, log)
-            if action == "profile":
+            if profiling:
                 # Only the head writes the plan. The headless MP peer can wait
                 # forever for another RPC until we stop our own container.
-                head = procs["53"][0]
+                head = procs[self.head][0]
                 deadline = time.monotonic() + 3900
                 next_update = 0
                 last = {}
                 while head.poll() is None:
                     self.check_cancel()
-                    if "55" in procs and procs["55"][0].poll() not in (None, 0):
+                    if mode == "pair" and procs["55"][0].poll() not in (None, 0):
                         raise RuntimeError(key + " peer failed")
                     if time.monotonic() >= next_update:
                         for host, (_, log) in procs.items():
@@ -808,7 +829,7 @@ class Experiment:
                         raise RuntimeError(key + " failed on " + host)
             else:
                 self.node(
-                    "53",
+                    self.head,
                     mode,
                     "prepare" if action == "client" else "ready",
                     timeout=1650,
@@ -984,7 +1005,7 @@ class Experiment:
                 suffix = f" {expected} {self.fixed_output_tokens}"
             try:
                 log = self.node(
-                    "53",
+                    self.head,
                     mode,
                     "bench",
                     f"{label} {width} {part}{suffix}",
@@ -1002,28 +1023,29 @@ class Experiment:
             ok &= verified
             self.status(phase + "-done", counts_verified=verified, progress=progress)
         self.publish(key + ".log", b"\n".join(parts))
-        self.archive("53", key, f"client/{key}-warmup client/{key}-eval")
+        self.archive(self.head, key, f"client/{key}-warmup client/{key}-eval")
         if not ok:
             self.unverified.append(key)
         self.status(key + "-recorded", counts_verified=ok)
 
     def profiled_runs(self, mode, baseline):
         """Compute both objectives from one trace under the selected core limits."""
-        self.node("53", mode, "wait-ports", timeout=160)
+        self.node(self.head, mode, "wait-ports", timeout=160)
         with self.running(mode, "profile"):
             self.check_cancel()
         self.status(mode + "-planning")
         key = mode + "-profile"
         for host in self.devices[mode]:
             digest = self.archive(host, key, f"results/{mode}/profile-14-14")
-            if host == "53":
+            if host == self.head:
                 latency, self.checkpoint = read_profile(
-                    self.out / f"{self.run}-{key}-53.tar.gz",
+                    self.out / f"{self.run}-{key}-{host}.tar.gz",
                     mode,
                     digest,
                     self.core_fractions,
+                    head=host,
                 )
-        data = self.node("53", mode, "policies", timeout=180)
+        data = self.node(self.head, mode, "policies", timeout=180)
         self.publish(mode + "-policies.json", data)
         policies = json.loads(data)
         runs = [baseline]
@@ -1047,12 +1069,60 @@ class Experiment:
         self.status(mode + "-recommendations", runs=runs)
         return runs
 
+    def ttft_runs(self, baseline):
+        """Replay one capture, then measure each distinct target cut once."""
+        mode = "local"
+        self.node(self.head, mode, "wait-ports", timeout=160)
+        with self.running(mode, "ttft"):
+            self.check_cancel()
+        self.status("ttft-ranking")
+        cap = self.fixed_output_tokens or 1024
+        data = self.node(self.head, mode, "rank", str(cap), timeout=700)
+        result = json.loads(data)
+        self.publish("ttft-ranking.json", data)
+        checkpoint = result["checkpoint"]
+        if (
+            not lower_hex(checkpoint, 64)
+            or self.checkpoint not in (None, checkpoint)
+            or result["fractions"] != self.core_fractions.split(",")
+            or result["cap"] != cap
+        ):
+            raise ValueError("Inconsistent TTFT calibration")
+        self.checkpoint = checkpoint
+        runs = [dict(layers=r["layers"], parallel=r["parallel"][:]) for r in baseline]
+        targets = []
+        for width, metric in ((8, "p99"), (12, "p99"), (16, "p90"), (24, "p90")):
+            label = f"{metric}-{width}"
+            rows = result["rankings"][label]
+            cut = rows[0]["partition"]
+            if (
+                not isinstance(cut, list)
+                or len(cut) != 2
+                or any(type(n) is not int or n < 1 for n in cut)
+                or sum(cut) != 28
+                or rows[0][metric] != min(row[metric] for row in rows)
+            ):
+                raise ValueError("Invalid TTFT recommendation")
+            self.recommendations[label] = cut
+            if width in (12, 24):
+                targets.append((cut, width))
+        for cut, width in targets:
+            existing = next((r for r in runs if r["layers"] == cut), None)
+            if existing is None:
+                runs.append(dict(layers=cut, parallel=[width]))
+            elif width not in existing["parallel"]:
+                existing["parallel"].append(width)
+        self.status("ttft-recommendations", runs=runs)
+        self.archive(self.head, "local-ttft", "results/local/ttft-14-14")
+        return runs
+
     def matrix(self, params):
         """Use the same installed model, dataset and measurement path as resume."""
         mode = params["topology"]
-        hosts = ("53", "55") if mode == "pair" else ("53",)
-        devices = params.get("devices")
         validate_matrix(params)
+        self.head = params.get("local_host", "53")
+        hosts = ("53", "55") if mode == "pair" else (self.head,)
+        devices = params.get("devices")
         self.core_fractions = params.get("core_fractions", DEFAULT_CORES)
         runs = params["runs"]
         self.status("matrix-checking", runs=runs)
@@ -1063,6 +1133,8 @@ class Experiment:
             self.devices[mode][host] = self.select_devices(host, mode, cards)
         if params.get("edgeshard"):
             runs = self.profiled_runs(mode, runs[0])
+        if params.get("ttft"):
+            runs = self.ttft_runs(runs)
         with self.running("local", "client"):
             for run in runs:
                 split = ",".join(map(str, run["layers"]))
@@ -1102,6 +1174,7 @@ class Experiment:
                 raise ValueError("Source request does not match execution")
         self.eval_count = (resume or {}).get("eval_count", 400)
         if stage == "matrix":
+            self.head = resume.get("local_host", "53")
             self.fixed_output_tokens = resume.get("fixed_output_tokens")
             self.core_fractions = resume.get("core_fractions", DEFAULT_CORES)
         modes = tuple(PAIRS) if topology == "both" else (topology,)
@@ -1139,7 +1212,7 @@ class Experiment:
                         seed=42,
                         ids=json.load(pkg.extractfile("sample_ids.json")),
                     )
-            for host in ("53", "55") if "pair" in modes else ("53",):
+            for host in ("53", "55") if "pair" in modes else (self.head,):
                 self.check_cancel()
                 self.status("deploy-" + host)
                 self.upload(host, blob)
