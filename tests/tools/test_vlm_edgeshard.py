@@ -107,10 +107,12 @@ def test_profile_entry(tmp_path, host, mode, devices):
             (work / f"{name}_bench.jsonl").write_bytes(b"data")
         digest = hashlib.sha256(b"data").hexdigest()
         (work / "bench.conf").write_text(f"16384 2048 {digest} {digest}\n")
+        (work / "pair.ports").write_text("18187 29787\n")
         for action in ("ttft", "serve"):
             cmd[2] = action
             args = cmd + (["16"] if action == "ttft" else [])
             call = subprocess.check_output(args, cwd=work, env=env, text=True)
+            assert "--api-port 18187 --master-port 29787" in call
             assert "--max-num-batched-tokens 16384" in call
             assert "--num-gpu-blocks-override 3456" in call
             assert "--max-model-len 4608" in call

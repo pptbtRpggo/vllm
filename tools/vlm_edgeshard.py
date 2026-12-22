@@ -211,7 +211,10 @@ def extended_rows(raw):
     return ("\n".join(result) + "\n").encode()
 
 
-def workload_bundle(blob, budget, extra):
+PAIR_PORTS = {1: (18087, 29687), 2: (18187, 29787)}
+
+
+def workload_bundle(blob, budget, extra, lane=None):
     """Prepare identical training, warmup and evaluation inputs for both hosts."""
     with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as pkg:
         files = {
@@ -235,6 +238,9 @@ def workload_bundle(blob, budget, extra):
     files["train_bench.jsonl"] = train
     files["eval_bench.jsonl"] = sample
     files["bench.conf"] = f"{budget} {extra} {train_sha} {eval_sha}\n".encode()
+    if lane is not None:
+        api, master = PAIR_PORTS[lane]
+        files["pair.ports"] = f"{api} {master}\n".encode()
     return pack_files(files), dict(
         token_budget=budget,
         extra_input_tokens=extra,
@@ -284,6 +290,13 @@ def validate_matrix(params):
         or params["extra_input_tokens"] not in (0, 2048)
     ):
         raise ValueError("Invalid fixed-output PP2 input or budget")
+    if "pair_lane" in params and (
+        type(params["pair_lane"]) is not int
+        or params["pair_lane"] not in PAIR_PORTS
+        or "devices" not in params
+        or "token_budget" not in params
+    ):
+        raise ValueError("Parallel PP2 requires a lane and explicit devices")
     if "ttft" in params and (
         params["ttft"] is not True
         or params.get("edgeshard", False)
@@ -380,6 +393,7 @@ def validate_job(job):
                 "ttft_only_new",
                 "token_budget",
                 "extra_input_tokens",
+                "pair_lane",
             }
         )
     if params.get("stage") == "resume":
@@ -687,6 +701,7 @@ class Experiment:
         self.core_fractions = DEFAULT_CORES
         self.recommendations = {}
         self.workload = {}
+        self.pair_lane = None
 
     def publish(self, key, data):
         path = self.out / (self.run + "-" + key)
@@ -726,6 +741,9 @@ class Experiment:
             **details,
         )
         record.update(self.workload)
+        if self.pair_lane is not None:
+            api, master = PAIR_PORTS[self.pair_lane]
+            record.update(pair_lane=self.pair_lane, api_port=api, master_port=master)
         if self.source_sha256:
             record["source_sha256"] = self.source_sha256
         if self.fixed_output_tokens is not None:
@@ -1225,6 +1243,25 @@ class Experiment:
             self.archive(host, mode + "-ttft", f"results/{mode}/ttft-14-14")
         return runs
 
+    def wait_pair_cards(self, devices):
+        """Wait for the two pinned physical cards without touching busy devices."""
+        deadline = time.monotonic() + 1800
+        while True:
+            self.check_cancel()
+            busy = [
+                host
+                for host, ids in devices.items()
+                if str(ids[0]) not in idle_cards(self.node(host, "pair", "check"))
+            ]
+            if not busy:
+                return
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Selected devices are busy on {busy}")
+            self.status("waiting-for-devices", busy_hosts=busy, devices=devices)
+            for _ in range(10):
+                self.check_cancel()
+                time.sleep(3)
+
     def matrix(self, params):
         """Use the same installed model, dataset and measurement path as resume."""
         mode = params["topology"]
@@ -1232,6 +1269,8 @@ class Experiment:
         self.head = params.get("local_host", "53")
         hosts = ("53", "55") if mode == "pair" else (self.head,)
         devices = params.get("devices")
+        if params.get("pair_lane"):
+            self.wait_pair_cards(devices)
         self.core_fractions = params.get("core_fractions", DEFAULT_CORES)
         runs = params["runs"]
         self.status("matrix-checking", runs=runs)
@@ -1287,6 +1326,7 @@ class Experiment:
         self.eval_count = (resume or {}).get("eval_count", 400)
         if stage == "matrix":
             self.head = resume.get("local_host", "53")
+            self.pair_lane = resume.get("pair_lane")
             self.fixed_output_tokens = resume.get("fixed_output_tokens")
             self.core_fractions = resume.get("core_fractions", DEFAULT_CORES)
         modes = tuple(PAIRS) if topology == "both" else (topology,)
@@ -1326,7 +1366,10 @@ class Experiment:
                     )
             if stage == "matrix" and "token_budget" in resume:
                 blob, self.workload = workload_bundle(
-                    blob, resume["token_budget"], resume["extra_input_tokens"]
+                    blob,
+                    resume["token_budget"],
+                    resume["extra_input_tokens"],
+                    self.pair_lane,
                 )
                 self.status("workload-ready")
             for host in ("53", "55") if "pair" in modes else (self.head,):
@@ -1420,8 +1463,12 @@ def main():
             load = plan_bundle if params["stage"] == "matrix" else installed
             options["bundle"] = load(Path(__file__).parent)
     state.mkdir(parents=True, exist_ok=True)
-    # Manual and queued experiments share the same OS lock.
-    with (state / "vlm.lock").open("a+b") as lock:
+    # For parallel jobs the dispatcher holds vlm.lock across both children,
+    # excluding legacy and manual launches. Each child also owns its slot.
+    lock_name = "vlm.lock"
+    if args.queued and "pair_lane" in params:
+        lock_name = f"vlm-pair-{params['pair_lane']}.lock"
+    with (state / lock_name).open("a+b") as lock:
         lock.seek(0)
         try:
             msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)

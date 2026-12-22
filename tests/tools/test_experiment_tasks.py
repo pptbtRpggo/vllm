@@ -703,3 +703,164 @@ def test_locked_log_preview_cannot_abort_experiment(tmp_path, monkeypatch):
     exp.publish("preview-tail.log", b"partial")
     with pytest.raises(PermissionError):
         exp.publish("final.json", b"important")
+
+
+def pair_job(key, lane, head, peer):
+    return ctl.job(
+        f"job-plan-pair-{key}",
+        dict(
+            MATRIX,
+            devices={"53": [head], "55": [peer]},
+            pair_lane=lane,
+            ttft=True,
+            token_budget=8192,
+            extra_input_tokens=2048,
+            fixed_output_tokens=16,
+        ),
+    )
+
+
+class DualProject(Project):
+    def __init__(self):
+        super().__init__()
+        self.spec["jobs"] = []
+        self.parallel: dict = {"jobs": [], "cancel": []}
+
+    def contents(self, branch, path, etag=""):
+        if branch == app.QUEUE and path == app.PAIR_TASKS:
+            obj = response(json.dumps(self.parallel).encode())
+            return (None if etag == obj["sha"] else obj), obj["sha"]
+        return super().contents(branch, path, etag)
+
+
+def test_parallel_queue_validation():
+    api = DualProject()
+    for i in (0, 3, False, 1.0, "2"):
+        with pytest.raises(ValueError):
+            pair_job("bad", i, 0, 3)
+    a = pair_job("a", 1, 0, 3)
+    api.parallel["jobs"] = [a]
+    data, tag = app.read_managed_tasks(api, "")
+    assert data == ([a], set())
+    assert app.read_managed_tasks(api, tag)[0] is None
+    api.spec["cancel"].append(a["id"])
+    assert app.read_managed_tasks(api, tag)[0] == ([a], {a["id"]})
+    api.spec["jobs"] = [a]
+    with pytest.raises(ValueError, match="Duplicate"):
+        app.read_managed_tasks(api, tag)
+    api.parallel["jobs"] = [ctl.job(ID, MATRIX)]
+    with pytest.raises(ValueError, match="explicit"):
+        app.read_managed_tasks(api, tag)
+
+
+@pytest.mark.parametrize("second", [(1, 7, 7), (2, 0, 7), (2, 7, 3)])
+def test_parallel_queue_reserves_ports_and_cards(tmp_path, second):
+    api = DualProject()
+    a = pair_job("a", 1, 0, 3)
+    b = pair_job("b", *second)
+    c = pair_job("c", 2, 7, 7)
+    api.parallel["jobs"] = [a, b, c]
+    m = app.Monitor(api, tmp_path, Immediate())
+    m.release = {"protocol": 2}
+    m.process_control()
+    assert m.ready_jobs(0, True) == [a, c]
+    assert m.ready_jobs(0, True, (a["parameters"],)) == [c]
+    m.plan_jobs = [ctl.job(ID, MATRIX), c]
+    assert m.ready_jobs(0, True) == [m.plan_jobs[0]]
+    assert m.ready_jobs(0, True, (a["parameters"],)) == [c]
+
+
+def test_two_real_threads_keep_separate_receipts_and_refill(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    api = DualProject()
+    jobs = [pair_job("g", 1, 0, 3), pair_job("a", 2, 7, 7), pair_job("b", 2, 7, 7)]
+    api.parallel["jobs"] = jobs
+    a, b, c = [j["id"] for j in jobs]
+    entered = {k: Event() for k in (a, b, c)}
+    finish = {k: Event() for k in (a, b, c)}
+
+    def handle(cmd, folder, log):
+        key = folder.name
+        lane = json.loads((folder / "request.json").read_bytes())["parameters"][
+            "pair_lane"
+        ]
+        exp = vlm.Experiment(tmp_path, "53", "55", job_dir=folder)
+        exp.pair_lane = lane
+        exp.status("pair-ttft-14-14-profiling")
+        entered[key].set()
+        assert finish[key].wait(15)
+        exp.status("finished")
+        return 0
+
+    monkeypatch.setattr(app.worker, "stream_handler", handle)
+    with ThreadPoolExecutor(max_workers=app.WORKERS) as pool:
+        m = app.Monitor(api, tmp_path, pool)
+        m.release = {"protocol": 2}
+        m.due = dict.fromkeys(m.due, float("inf"))
+
+        def run(fn, key):
+            if not fn():
+                getattr(m, key).result(timeout=5)
+                assert fn()
+
+        try:
+            run(m.process_control, "control")
+            run(m.poll, "checking")
+            assert entered[a].wait(5) and entered[b].wait(5)
+            snap = m.snapshot()
+            assert snap["active_experiments"] == [a, b]
+            assert snap["plans_waiting"] == [c]
+            assert not m.can_switch()
+            assert not entered[c].is_set()
+            lives = snap["live_experiments"]
+            assert lives[a]["run"] != lives[b]["run"]
+            assert {r["api_port"] for r in lives.values()} == {18087, 18187}
+            assert {r["master_port"] for r in lives.values()} == {29687, 29787}
+            with (
+                (tmp_path / "vlm.lock").open("a+b") as lock,
+                pytest.raises(OSError),
+            ):
+                app.worker.lock_worker(lock)
+            api.parallel["cancel"].append(b)
+            run(m.process_control, "control")
+            assert (tmp_path / b / "cancel.json").exists()
+            assert not (tmp_path / a / "cancel.json").exists()
+            finish[b].set()
+            assert m.paired[b][1].result(timeout=5)["status"] == "passed"
+            m.tick()
+            if not m.paired.get(c):
+                run(m.poll, "checking")
+            assert entered[c].wait(5) and not m.paired[a][1].done()
+            assert list(m.paired) == [a, c]
+            m.plan_jobs = []
+            for key in (a, c):
+                finish[key].set()
+                assert m.paired[key][1].result(timeout=5)["status"] == "passed"
+            m.tick()
+            assert m.pair_lock is None and not m.paired
+            with (tmp_path / "vlm.lock").open("a+b") as lock:
+                app.worker.lock_worker(lock)
+        finally:
+            for marker in finish.values():
+                marker.set()
+
+
+def test_paired_device_wait_only_reads_inventory(tmp_path, monkeypatch):
+    exp = vlm.Experiment(tmp_path, "53", "55")
+    calls = []
+
+    def check(host, mode, action):
+        assert mode == "pair" and action == "check"
+        calls.append(host)
+        if len(calls) == 2:
+            return b"No running processes found in NPU 6"
+        return b"No running processes found in NPU 7"
+
+    monkeypatch.setattr(exp, "node", check)
+    monkeypatch.setattr(vlm.time, "sleep", lambda _: None)
+    exp.wait_pair_cards({"53": [7], "55": [7]})
+    assert calls == ["53", "55", "53", "55"]
+    receipt = next(exp.out.glob("*-waiting-for-devices.json"))
+    assert json.loads(receipt.read_bytes())["busy_hosts"] == ["55"]

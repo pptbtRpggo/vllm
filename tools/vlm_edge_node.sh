@@ -17,7 +17,11 @@ client="$run-eval"
 image=quay.io/ascend/vllm-ascend:v0.23.0-openeuler
 model=/ssd1/models/Qwen2-VL-7B-Instruct
 if [[ $host == 55 ]]; then model=/home/models/Qwen2-VL-7B-Instruct; fi
-api=18087
+api=18087 master=29687
+if [[ -f pair.ports ]]; then
+  read -r api master <pair.ports
+  [[ "$api $master" == '18087 29687' || "$api $master" == '18187 29787' ]] || exit 2
+fi
 context=4096 budget=8192 blocks=3072 extra=0
 training="$data/train_600.jsonl"
 sample="$PWD/eval_150.jsonl"
@@ -38,7 +42,7 @@ case "$action" in
     # check misses TIME_WAIT left behind by the previous service.
     [[ $host == "$head" ]] || exit 2
     filter="sport = :$api"
-    if [[ $mode == pair ]]; then filter+=" or sport = :29687"; fi
+    if [[ $mode == pair ]]; then filter+=" or sport = :$master"; fi
     for ((i=0; i<=40; i++)); do
       sockets=$(ss -H -tan "$filter")
       [[ -n "$sockets" ]] || exit 0
@@ -103,7 +107,7 @@ print("NPU_OPEN_OK")' 2>&1; then
     [[ $fractions == 1/7,1/14 || $fractions == 1/4,1/14 ]] || exit 2
     [[ $cards =~ ^[0-7](,[0-7])?$ && $layers =~ ^[0-9]+,[0-9]+$ ]]
     if [[ $host == "$head" ]]; then
-      listeners=$(ss -H -ltn "sport = :$api or sport = :29687")
+      listeners=$(ss -H -ltn "sport = :$api or sport = :$master")
       [[ -z "$listeners" ]] || { echo "Experiment port in use" >&2; exit 5; }
     fi
     info=$(timeout 15s npu-smi info)
@@ -119,7 +123,7 @@ print("NPU_OPEN_OK")' 2>&1; then
           --npu-core-fractions "$fractions" --gpu-memory-utilization 0.9
           --max-model-len "$context" --max-num-batched-tokens "$budget" --max-num-seqs 96
           --block-size 128 --num-gpu-blocks-override "$blocks"
-          --seed 7 --api-port "$api" --master-port 29687 --startup-timeout 900)
+          --seed 7 --api-port "$api" --master-port "$master" --startup-timeout 900)
     if [[ $mode == pair ]]; then args+=(--peer 141.147.135.55); fi
     if [[ $action == ttft ]]; then
       [[ $layers == 14,14 && ($6 == 16 || $6 == 32 || $6 == 1024) ]]

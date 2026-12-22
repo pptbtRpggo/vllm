@@ -90,8 +90,11 @@ def change(repo, *, item=None, cancel=None):
     if cancel:
         if cancel in spec["cancel"]:
             return "Cancellation already requested"
-        if cancel != status.get("experiment") and not any(
-            j["id"] == cancel for j in spec["jobs"]
+        if (
+            cancel != status.get("experiment")
+            and cancel not in status.get("active_experiments", [])
+            and cancel not in status.get("plans_waiting", [])
+            and not any(j["id"] == cancel for j in spec["jobs"])
         ):
             raise ValueError("Expected the active experiment or a queued plan ID")
         spec["cancel"].append(cancel)

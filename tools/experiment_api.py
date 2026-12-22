@@ -53,9 +53,10 @@ POLL = 15
 HEARTBEAT = 60
 LIVE_INTERVAL = 30
 QUERY_LIMIT = 2
-# One experiment, two read-only queries, uploader, queue, control and heartbeat.
-WORKERS = QUERY_LIMIT + 5
+# Two PP2 experiments, read-only queries, uploader, queue, control and heartbeat.
+WORKERS = QUERY_LIMIT + 6
 TASKS = "tasks/current.json"
+PAIR_TASKS = "tasks/parallel.json"
 LOG = worker.logger
 ACTIONS = {"smoke", "inventory", "recent_experiments", "live_status"}
 
@@ -104,9 +105,9 @@ def parse_tasks(raw):
     return jobs, frozenset(cancel)
 
 
-def read_tasks(api, tag):
+def read_tasks(api, tag, path=TASKS):
     try:
-        obj, new_tag = api.contents(QUEUE, TASKS, tag)
+        obj, new_tag = api.contents(QUEUE, path, tag)
     except ApiError as exc:
         if exc.status == 404:
             return ([], frozenset()), ""
@@ -115,6 +116,50 @@ def read_tasks(api, tag):
         return None, tag
     api.check_private()
     return parse_tasks(decode_blob(obj)), new_tag
+
+
+def read_managed_tasks(api, cache):
+    """Merge the regular queue and the queue staged for dual-capable workers."""
+    previous = cache if isinstance(cache, dict) else {}
+    fresh = {}
+    changed = False
+    jobs = []
+    cancelled = set()
+    for path in (TASKS, PAIR_TASKS):
+        prior, etag = previous.get(path, (None, ""))
+        data, tag = read_tasks(api, etag, path)
+        if data is None:
+            if prior is None:
+                raise ValueError("Missing experiment queue snapshot")
+            data = prior
+        elif data != prior:
+            changed = True
+        entries, stops = data
+        if path == PAIR_TASKS and any(
+            "pair_lane" not in j["parameters"] for j in entries
+        ):
+            raise ValueError("Parallel queue requires explicit PP2 lanes")
+        jobs.extend(entries)
+        cancelled.update(stops)
+        fresh[path] = data, tag
+    if len({job["id"] for job in jobs}) != len(jobs):
+        raise ValueError("Duplicate ID across experiment queues")
+    result = (jobs, frozenset(cancelled)) if changed else None
+    return result, fresh
+
+
+def compatible(params, reserved):
+    """Serial jobs run alone. PP2 lanes require disjoint cards on each host."""
+    if not reserved:
+        return True
+    lane = params.get("pair_lane")
+    return bool(lane) and all(
+        lane != other["pair_lane"]
+        and all(
+            params["devices"][host] != other["devices"][host] for host in ("53", "55")
+        )
+        for other in reserved
+    )
 
 
 def validate_query(params):
@@ -397,6 +442,9 @@ def live_snapshot(state, name):
     for key in (
         "plans",
         "npus",
+        "pair_lane",
+        "api_port",
+        "master_port",
         "layers",
         "expected",
         "counts_verified",
@@ -640,6 +688,8 @@ class Monitor:
         self.seen = {}
         self.running = self.upload = None
         self.current = self.sending = None
+        self.paired = {}
+        self.pair_lock = None
         self.queries = {}
         self.last_queries = []
         self.checking = self.beating = None
@@ -675,10 +725,14 @@ class Monitor:
             LOG.info("%s recovered.", lane)
             self.dirty = True
 
+    def experiments(self):
+        return [self.current] if self.current else list(self.paired)
+
     def process_control(self):
         """Never block an existing experiment or its heartbeat on a new task."""
         if self.control is None:
-            self.control = self.pool.submit(read_tasks, self.api, self.task_tag)
+            reader = read_managed_tasks if self.release.get("protocol") else read_tasks
+            self.control = self.pool.submit(reader, self.api, self.task_tag)
         if not self.control.done():
             return False
         future, self.control = self.control, None
@@ -694,16 +748,17 @@ class Monitor:
             self.task_tag = tag
             if self.plan_jobs and not self.errors.get("queue"):
                 self.due["queue"] = 0
-        if self.current in self.cancelled:
-            folder = self.state / self.current
-            marker = folder / "cancel.json"
+        for name in self.experiments():
+            if name not in self.cancelled:
+                continue
+            marker = self.state / name / "cancel.json"
             if not marker.exists():
-                worker.write_json(marker, {"id": self.current, "at": worker.now()})
-                LOG.info("Requested cleanup for %s.", self.current)
+                worker.write_json(marker, {"id": name, "at": worker.now()})
+                LOG.info("Requested cleanup for %s.", name)
                 self.dirty = True
         return True
 
-    def ready_jobs(self, free_queries, free_experiment):
+    def ready_jobs(self, free_queries, free_experiment, active=()):
         """Fetch and validate, but never claim a job from a background thread."""
         jobs, tag = load_queue(self.api, self.etag)
         if jobs is not None:
@@ -723,6 +778,7 @@ class Monitor:
                 self.continue_jobs = jobs
                 self.continue_tag = tag
         ready = []
+        reserved = list(active)
         for job in (
             self.local_jobs
             + self.jobs
@@ -733,6 +789,8 @@ class Monitor:
         ):
             query = job["parameters"]["action"] in ACTIONS
             if not (free_queries if query else free_experiment):
+                continue
+            if not query and not compatible(job["parameters"], reserved):
                 continue
             name = job["id"]
             folder = self.state / name
@@ -748,7 +806,7 @@ class Monitor:
             else:
                 self.done.add(name)
                 continue
-            if job["parameters"]["action"] == "vlm_edgeshard":
+            if not query and not active:
                 # Leave the job unclaimed while a manually launched run is active.
                 with (self.state / "vlm.lock").open("a+b") as lock:
                     try:
@@ -759,14 +817,33 @@ class Monitor:
             ready.append(job)
             if query:
                 free_queries -= 1
+            elif "pair_lane" in job["parameters"]:
+                reserved.append(job["parameters"])
+                free_experiment = len(reserved) < len(vlm.PAIR_PORTS)
             else:
                 free_experiment = False
         return ready
 
+    def reserve_pair(self, params):
+        if self.running or not compatible(params, [p for p, _ in self.paired.values()]):
+            return False
+        if self.pair_lock is None:
+            lock = (self.state / "vlm.lock").open("a+b")
+            try:
+                worker.lock_worker(lock)
+            except (PermissionError, BlockingIOError):
+                lock.close()
+                return False
+            self.pair_lock = lock
+        return True
+
     def poll(self):
         if self.checking is None:
             self.checking = self.pool.submit(
-                self.ready_jobs, QUERY_LIMIT - len(self.queries), self.running is None
+                self.ready_jobs,
+                QUERY_LIMIT - len(self.queries),
+                self.running is None and len(self.paired) < len(vlm.PAIR_PORTS),
+                tuple(p for p, _ in self.paired.values()),
             )
         if not self.checking.done():
             return False
@@ -783,6 +860,11 @@ class Monitor:
             if name.startswith("job-plan-") and job not in self.plan_jobs:
                 continue
             query = job["parameters"]["action"] in ACTIONS
+            paired = "pair_lane" in job["parameters"]
+            if paired and not self.reserve_pair(job["parameters"]):
+                continue
+            if not query and not paired and (self.running or self.paired):
+                continue
             folder.mkdir()
             worker.write_json(folder / "request.json", job)
             worker.write_json(
@@ -799,7 +881,12 @@ class Monitor:
             self.dirty = True
             if query:
                 self.queries[name] = self.pool.submit(
-                    run_job, folder, job, self.current
+                    run_job, folder, job, next(iter(self.experiments()), None)
+                )
+            elif paired:
+                self.paired[name] = (
+                    job["parameters"],
+                    self.pool.submit(run_job, folder, job),
                 )
             else:
                 self.current = name
@@ -825,7 +912,7 @@ class Monitor:
             self.deferred_markers.pop(key)
         for folder in pending_jobs(self.state):
             if (
-                folder.name == self.current
+                folder.name in self.experiments()
                 or folder.name in self.queries
                 or now < self.deferred.get(folder.name, 0)
             ):
@@ -868,7 +955,10 @@ class Monitor:
         return True
 
     def snapshot(self):
-        active = self.current or next(iter(self.queries), None)
+        experiments = self.experiments()
+        first = next(iter(experiments), None)
+        live = {name: live_snapshot(self.state, name) for name in experiments}
+        active = first or next(iter(self.queries), None)
         phase = "running" if active else "uploading" if self.sending else "idle"
         payload = {
             "worker_version": VERSION,
@@ -883,16 +973,19 @@ class Monitor:
                 and j["id"] not in self.done
                 and not (self.state / j["id"]).exists()
             ][:20],
-            "cancel_requested": self.current in self.cancelled,
+            "cancel_requested": any(n in self.cancelled for n in experiments),
             "vlm_source": vlm.SOURCE,
             "state": phase,
             "updated_at": worker.now(),
             "last_poll_ok": self.last_poll,
             "current_task": active,
-            "experiment": self.current,
+            "experiment": first,
+            "pair_lanes": len(vlm.PAIR_PORTS),
+            "active_experiments": experiments,
+            "live_experiments": live,
             "active_queries": list(self.queries),
             "last_queries": list(self.last_queries),
-            "live": live_snapshot(self.state, self.current),
+            "live": live.get(first),
             "uploading": self.sending,
             "last_task": self.last,
             "last_verified": self.last_upload,
@@ -908,6 +1001,8 @@ class Monitor:
         """Only the dispatch thread may decide to leave between jobs."""
         if (
             self.current
+            or self.paired
+            or self.pair_lock
             or self.running
             or self.queries
             or self.checking
@@ -955,6 +1050,15 @@ class Monitor:
             return result
 
     def tick(self):
+        for name, (_, future) in list(self.paired.items()):
+            if future.done():
+                self.last = self.finish(name, future)
+                del self.paired[name]
+                self.dirty = True
+                self.due["queue"] = 0
+        if self.pair_lock is not None and not self.paired:
+            self.pair_lock.close()
+            self.pair_lock = None
         if self.running and self.running.done():
             self.last = self.finish(self.current, self.running)
             self.running = self.current = None
@@ -963,7 +1067,7 @@ class Monitor:
             if future.done():
                 result = self.finish(name, future)
                 self.last_queries = [result, *self.last_queries[: QUERY_LIMIT - 1]]
-                if not self.current and (
+                if not self.experiments() and (
                     not self.last or self.last.get("lane") != "experiment"
                 ):
                     self.last = result
@@ -999,10 +1103,14 @@ class Monitor:
             self.upload = self.sending = None
             self.dirty = True
         for lane, action, interval in (
-            ("control", self.process_control, 10 if self.current else 30),
+            ("control", self.process_control, 10 if self.experiments() else 30),
             ("queue", self.poll, POLL),
             ("upload", self.send, POLL),
-            ("status", self.heartbeat, LIVE_INTERVAL if self.current else HEARTBEAT),
+            (
+                "status",
+                self.heartbeat,
+                LIVE_INTERVAL if self.experiments() else HEARTBEAT,
+            ),
         ):
             if self.upload_only and lane != "upload":
                 continue
