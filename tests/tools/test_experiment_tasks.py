@@ -551,7 +551,7 @@ def test_local_ttft_55_no_second_host_or_duplicate_cases(tmp_path, monkeypatch):
     assert exp.phase == "finished"
 
 
-@pytest.mark.parametrize("cap", ["32", "1024"])
+@pytest.mark.parametrize("cap", ["16", "32", "1024"])
 @pytest.mark.parametrize(("host", "mode"), [("55", "local"), ("53", "pair")])
 def test_cpu_rank_does_not_autoload_torch_npu(tmp_path, cap, host, mode):
     root = tmp_path / "vlm-abcdef012345"
@@ -641,3 +641,65 @@ def test_pair_ttft_profiles_both_hosts_and_skips_controls(
         assert groups == [("pair", "split-21-7", 96)]
     else:
         assert not groups and len(launches) == 1
+
+
+def test_fixed_pp2_factorial_plans():
+    params = dict(
+        MATRIX,
+        ttft=True,
+        token_budget=8192,
+        extra_input_tokens=0,
+        fixed_output_tokens=16,
+    )
+    for budget in (8192, 16384):
+        for extra in (0, 2048):
+            for cap in (16, 32):
+                ctl.job(
+                    ID,
+                    dict(
+                        params,
+                        token_budget=budget,
+                        extra_input_tokens=extra,
+                        fixed_output_tokens=cap,
+                    ),
+                )
+    for update in (
+        {"extra_input_tokens": False},
+        {"extra_input_tokens": 1536},
+        {"token_budget": "8192"},
+        {"token_budget": 0},
+        {"fixed_output_tokens": 15},
+        {"ttft": False},
+    ):
+        with pytest.raises(ValueError):
+            ctl.job(ID, {**params, **update})
+
+
+def test_extended_input_keeps_question_and_order():
+    questions = [
+        dict(id=i, split="train", question="原问题", source="text", prompt_sha256="old")
+        for i in ("one", "two")
+    ]
+    raw = "\n".join(map(json.dumps, questions)).encode()
+    extended = vlm.extended_rows(raw)
+    assert extended == vlm.extended_rows(raw)
+    rows = list(map(json.loads, extended.splitlines()))
+    assert [r["id"] for r in rows] == ["one", "two"]
+    assert rows[0]["question"] != rows[1]["question"]
+    for row in rows:
+        assert row["question"].endswith("原问题")
+        assert row["question"].count("Station ") == 32
+        assert "prompt_sha256" not in row
+
+
+def test_locked_log_preview_cannot_abort_experiment(tmp_path, monkeypatch):
+    exp = vlm.Experiment(tmp_path, "53", "55")
+
+    def locked(*args):
+        raise PermissionError
+
+    monkeypatch.setattr(Path, "replace", locked)
+    monkeypatch.setattr(vlm.time, "sleep", lambda _: None)
+    exp.publish("preview-tail.log", b"partial")
+    with pytest.raises(PermissionError):
+        exp.publish("final.json", b"important")

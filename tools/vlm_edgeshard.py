@@ -184,6 +184,68 @@ def pack_files(files):
     return result.getvalue()
 
 
+def extended_rows(raw):
+    """Prepend 32 distinct 64-token records, keeping the original question intact."""
+    result = []
+    for line in raw.splitlines():
+        row = json.loads(line)
+        records = []
+        for i in range(32):
+            key = hashlib.sha256(f"{row['id']}:{i}".encode()).digest()
+            numbers = [
+                100 + int.from_bytes(key[j : j + 2], "big") % 900
+                for j in range(0, 16, 2)
+            ]
+            station, count, zone, interval, *readings, archive = numbers
+            low, mid, high = sorted(readings)
+            records.append(
+                f"Station {station} recorded {count} samples in zone {zone} "
+                f"during interval {interval}. The minimum reading was {low} "
+                f"units, the median was {mid} units and the peak was {high} "
+                f"units. The station sent the report to archive {archive}.\n"
+            )
+        # Do not retain stale token counts or hashes from the original JSONL.
+        entry = {k: row[k] for k in ("id", "source", "split")}
+        entry["question"] = "".join(records) + row["question"]
+        result.append(json.dumps(entry, ensure_ascii=False, sort_keys=True))
+    return ("\n".join(result) + "\n").encode()
+
+
+def workload_bundle(blob, budget, extra):
+    """Prepare identical training, warmup and evaluation inputs for both hosts."""
+    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as pkg:
+        files = {
+            name: pkg.extractfile(name).read()
+            for name in ("source.tar", "node.sh", "sample_ids.json", "eval_150.jsonl")
+        }
+    with tarfile.open(fileobj=io.BytesIO(files["source.tar"]), mode="r:") as src:
+        train = src.extractfile(f"{ENTRY}/data/mixed_v2/train_600.jsonl").read()
+    sample = files["eval_150.jsonl"]
+    if (
+        hashlib.sha256(train).hexdigest() != HASHES["train_600.jsonl"]
+        or hashlib.sha256(sample).hexdigest() != SAMPLE_SHA
+    ):
+        raise ValueError("Unexpected base dataset")
+    if extra == 2048:
+        train, sample = extended_rows(train), extended_rows(sample)
+    elif extra != 0:
+        raise ValueError("Unsupported input extension")
+    train_sha = hashlib.sha256(train).hexdigest()
+    eval_sha = hashlib.sha256(sample).hexdigest()
+    files["train_bench.jsonl"] = train
+    files["eval_bench.jsonl"] = sample
+    files["bench.conf"] = f"{budget} {extra} {train_sha} {eval_sha}\n".encode()
+    return pack_files(files), dict(
+        token_budget=budget,
+        extra_input_tokens=extra,
+        max_model_len=4608,
+        kv_blocks=3456,
+        train_sha256=train_sha,
+        base_eval_sha256=SAMPLE_SHA,
+        eval_sha256=eval_sha,
+    )
+
+
 def lower_hex(value, length=64):
     return (
         isinstance(value, str)
@@ -212,12 +274,22 @@ def validate_matrix(params):
     head = params.get("local_host", "53")
     if head not in ("53", "55") or ("local_host" in params and mode != "local"):
         raise ValueError("Select a single installed host for local PP2")
+    if ("token_budget" in params or "extra_input_tokens" in params) and (
+        mode != "pair"
+        or not params.get("ttft")
+        or params.get("fixed_output_tokens") not in (16, 32)
+        or type(params.get("token_budget")) is not int
+        or params["token_budget"] not in (8192, 16384)
+        or type(params.get("extra_input_tokens")) is not int
+        or params["extra_input_tokens"] not in (0, 2048)
+    ):
+        raise ValueError("Invalid fixed-output PP2 input or budget")
     if "ttft" in params and (
         params["ttft"] is not True
         or params.get("edgeshard", False)
-        or params.get("fixed_output_tokens", 32) != 32
+        or params.get("fixed_output_tokens", 32) not in (16, 32)
     ):
-        raise ValueError("Project TTFT expects PP2 and fixed 32 or natural EOS")
+        raise ValueError("Project TTFT expects PP2 and fixed 16/32 or natural EOS")
     if "ttft_only_new" in params and (
         params["ttft_only_new"] is not True or not params.get("ttft")
     ):
@@ -306,6 +378,8 @@ def validate_job(job):
                 "local_host",
                 "ttft",
                 "ttft_only_new",
+                "token_budget",
+                "extra_input_tokens",
             }
         )
     if params.get("stage") == "resume":
@@ -612,12 +686,24 @@ class Experiment:
         self.fixed_output_tokens = None
         self.core_fractions = DEFAULT_CORES
         self.recommendations = {}
+        self.workload = {}
 
     def publish(self, key, data):
         path = self.out / (self.run + "-" + key)
         tmp = path.with_suffix(path.suffix + ".part")
-        tmp.write_bytes(data)
-        tmp.replace(path)
+        # The concurrent Windows uploader may briefly have this file open.
+        for attempt in range(8):
+            try:
+                tmp.write_bytes(data)
+                tmp.replace(path)
+                return
+            except PermissionError:
+                if attempt == 7:
+                    if key.endswith("-tail.log"):
+                        print("Skipped locked log preview", key, flush=True)
+                        return
+                    raise
+                time.sleep(0.1)
 
     def status(self, phase, **details):
         self.phase = phase
@@ -639,6 +725,7 @@ class Experiment:
             else HASHES["eval_400.jsonl"],
             **details,
         )
+        record.update(self.workload)
         if self.source_sha256:
             record["source_sha256"] = self.source_sha256
         if self.fixed_output_tokens is not None:
@@ -1083,6 +1170,11 @@ class Experiment:
         cap = self.fixed_output_tokens or 1024
         data = self.node(self.head, mode, "rank", str(cap), timeout=700)
         result = json.loads(data)
+        if self.workload and (
+            result["sample_sha256"] != self.workload["eval_sha256"]
+            or result["token_budget"] != self.workload["token_budget"]
+        ):
+            raise ValueError("TTFT replay does not match the benchmark workload")
         self.publish("ttft-ranking.json", data)
         checkpoint = result["checkpoint"]
         if (
@@ -1232,6 +1324,11 @@ class Experiment:
                         seed=42,
                         ids=json.load(pkg.extractfile("sample_ids.json")),
                     )
+            if stage == "matrix" and "token_budget" in resume:
+                blob, self.workload = workload_bundle(
+                    blob, resume["token_budget"], resume["extra_input_tokens"]
+                )
+                self.status("workload-ready")
             for host in ("53", "55") if "pair" in modes else (self.head,):
                 self.check_cancel()
                 self.status("deploy-" + host)

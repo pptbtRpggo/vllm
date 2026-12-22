@@ -102,6 +102,24 @@ def test_profile_entry(tmp_path, host, mode, devices):
     assert "--npu-core-fractions 1/4,1/14" in call
     assert "--profile" not in call
 
+    if mode == "pair":
+        for name in ("train", "eval"):
+            (work / f"{name}_bench.jsonl").write_bytes(b"data")
+        digest = hashlib.sha256(b"data").hexdigest()
+        (work / "bench.conf").write_text(f"16384 2048 {digest} {digest}\n")
+        for action in ("ttft", "serve"):
+            cmd[2] = action
+            args = cmd + (["16"] if action == "ttft" else [])
+            call = subprocess.check_output(args, cwd=work, env=env, text=True)
+            assert "--max-num-batched-tokens 16384" in call
+            assert "--num-gpu-blocks-override 3456" in call
+            assert "--max-model-len 4608" in call
+            if action == "ttft":
+                assert "--output-tokens 16" in call and "train_bench.jsonl" in call
+        (work / "eval_bench.jsonl").write_bytes(b"wrong")
+        with pytest.raises(subprocess.CalledProcessError):
+            subprocess.check_call(cmd, cwd=work, env=env)
+
 
 def test_bundled_data_integrity_without_network(monkeypatch):
     import hashlib

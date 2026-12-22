@@ -18,6 +18,20 @@ image=quay.io/ascend/vllm-ascend:v0.23.0-openeuler
 model=/ssd1/models/Qwen2-VL-7B-Instruct
 if [[ $host == 55 ]]; then model=/home/models/Qwen2-VL-7B-Instruct; fi
 api=18087
+context=4096 budget=8192 blocks=3072 extra=0
+training="$data/train_600.jsonl"
+sample="$PWD/eval_150.jsonl"
+train_sha=ed0892a24dced589001e29201679dfd188c0f31468ed07d3f020d3a6dbcdc3da
+eval_sha=a5144ae3562c1b0ff1351bb5c2c68002b392a69b49e375dbc5e77fd7b9e21bb8
+if [[ -f bench.conf && $action =~ ^(serve|ttft|prepare|rank|bench)$ ]]; then
+  read -r budget extra train_sha eval_sha <bench.conf
+  [[ $budget =~ ^(8192|16384)$ && $extra =~ ^(0|2048)$ ]] || exit 2
+  [[ $train_sha =~ ^[0-9a-f]{64}$ && $eval_sha =~ ^[0-9a-f]{64}$ ]] || exit 2
+  context=4608 blocks=3456
+  training="$PWD/train_bench.jsonl"
+  sample="$PWD/eval_bench.jsonl"
+  printf '%s  %s\n' "$train_sha" "$training" "$eval_sha" "$sample" | sha256sum -c --status -
+fi
 case "$action" in
   wait-ports)
     # The launcher probes with bind() without SO_REUSEADDR. A listener-only
@@ -103,27 +117,27 @@ print("NPU_OPEN_OK")' 2>&1; then
     args=(--pp-size 2 --transport hccl --model "$model" --devices "$cards"
           --name "$name" --layers "$layers" --log-dir "$dir" --head "141.147.135.$head"
           --npu-core-fractions "$fractions" --gpu-memory-utilization 0.9
-          --max-model-len 4096 --max-num-batched-tokens 8192 --max-num-seqs 96
-          --block-size 128 --num-gpu-blocks-override 3072
+          --max-model-len "$context" --max-num-batched-tokens "$budget" --max-num-seqs 96
+          --block-size 128 --num-gpu-blocks-override "$blocks"
           --seed 7 --api-port "$api" --master-port 29687 --startup-timeout 900)
     if [[ $mode == pair ]]; then args+=(--peer 141.147.135.55); fi
     if [[ $action == ttft ]]; then
-      [[ $layers == 14,14 && ($6 == 32 || $6 == 1024) ]]
+      [[ $layers == 14,14 && ($6 == 16 || $6 == 32 || $6 == 1024) ]]
       width=24
       if [[ $mode == pair ]]; then width=96; fi
       args+=(--profile-ttft "$width" --ttft-metric p90 --profile-requests 150
-             --output-tokens "$6" --profile-dataset "$data/train_600.jsonl")
+             --output-tokens "$6" --profile-dataset "$training")
     elif [[ -n "${6:-}" ]]; then
       [[ $action == serve && $6 =~ ^[a-f0-9]{64}$ ]] || exit 2
       args+=(--expected-checkpoint-sha256 "$6")
     fi
     if [[ $action == profile ]]; then
-      args+=(--profile --profile-dataset "$data/train_600.jsonl")
+      args+=(--profile --profile-dataset "$training")
     fi
     timeout -k 90s 6h bash "$entry/start_hetero_pp_docker.sh" "${args[@]}" 2>&1 | tee "$dir/launch.log"
     ;;
   rank)
-    [[ $host == "$head" && ($4 == 32 || $4 == 1024) ]]
+    [[ $host == "$head" && ($4 == 16 || $4 == 32 || $4 == 1024) ]]
     dest="$PWD/results/$mode/ttft-14-14"
     [[ -d "$dest" && ! -L "$dest" ]]
     # Read the trace without remounting any NPU or starting another model.
@@ -133,7 +147,8 @@ print("NPU_OPEN_OK")' 2>&1; then
       --mount "type=bind,src=$model,dst=/model,readonly" \
       --mount "type=bind,src=$PWD/vllm,dst=/work/vllm,readonly" \
       --mount "type=bind,src=$PWD/examples,dst=/work/examples,readonly" \
-      --mount "type=bind,src=$PWD/eval_150.jsonl,dst=/eval.jsonl,readonly" \
+      -e TRAIN_SHA="$train_sha" -e EVAL_SHA="$eval_sha" -e BUDGET="$budget" \
+      --mount "type=bind,src=$sample,dst=/eval.jsonl,readonly" \
       --workdir /work --entrypoint python "$image" - "$host" "$4" <<'PY'
 import contextlib
 import hashlib
@@ -158,17 +173,18 @@ digests = {s["checkpoint_sha256"] for s in meta["startup_reports"]}
 if (not meta["complete"] or not work["ttft_calibration"]
         or not receipt["profile_and_planning_completed"] or receipt["returncode"]
         or meta["transport"] != "native_hccl" or work["max_tokens"] != cap
-        or work["dataset_sha256"] != "ed0892a24dced589001e29201679dfd188c0f31468ed07d3f020d3a6dbcdc3da"
+        or work["dataset_sha256"] != os.environ["TRAIN_SHA"]
         or [s["layers"] for s in stages] != [14, 14]
         or [s["node_ip"] for s in stages] != ["141.147.135." + n for n in nodes]
         or len(meta["startup_reports"]) != 2 or len(digests) != 1):
     raise ValueError("Wrong TTFT capture or incomplete run")
 
 out = dict(checkpoint=digests.pop(), cap=cap, rankings={},
+           token_budget=int(os.environ["BUDGET"]),
            fractions=[s["npu_core_fraction"] for s in stages],
            manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest())
 with contextlib.redirect_stdout(sys.stderr):
-    if cap == 32:
+    if cap in (16, 32):
         from transformers import AutoTokenizer
     for name in ("vllm", "vllm.distributed"):
         pkg = types.ModuleType(name)
@@ -177,7 +193,7 @@ with contextlib.redirect_stdout(sys.stderr):
     from examples.online_serving.hetero_pp.profile_ttft import plan, RequestSize
 
     sizes = None
-    if cap == 32:
+    if cap in (16, 32):
         # Only input lengths are used. Never read latencies or generated answers.
         tokenizer = AutoTokenizer.from_pretrained("/model", local_files_only=True)
         if not tokenizer.chat_template:
@@ -187,7 +203,7 @@ with contextlib.redirect_stdout(sys.stderr):
             ).chat_template
         raw = Path("/eval.jsonl").read_bytes()
         out["sample_sha256"] = hashlib.sha256(raw).hexdigest()
-        if out["sample_sha256"] != "a5144ae3562c1b0ff1351bb5c2c68002b392a69b49e375dbc5e77fd7b9e21bb8":
+        if out["sample_sha256"] != os.environ["EVAL_SHA"]:
             raise ValueError("Wrong frozen question list")
         sizes = []
         for line in raw.splitlines():
@@ -200,6 +216,8 @@ with contextlib.redirect_stdout(sys.stderr):
         path = Path(f"/tmp/ttft-{width}.json")
         plan(trace, path, width, 150, metric, request_sizes=sizes)
         result = json.loads(path.read_bytes())
+        if result["limits"]["token_budget"] != out["token_budget"]:
+            raise ValueError("Wrong replay token budget")
         rows = result["ranking_ms"]
         if (not result["model_optimality_certified"]
                 or result["evaluated_count"] != len(rows)
@@ -288,8 +306,8 @@ PY
     for ((i=0; i<180; i++)); do
       if docker exec "$client" test -f /tmp/evalscope-client/.evalscope-ready 2>/dev/null; then
         cp "$data/eval_400.jsonl" client/eval.jsonl
-        if [[ -f eval_150.jsonl ]]; then cp eval_150.jsonl client/eval_150.jsonl; fi
-        tail -n 100 "$data/train_600.jsonl" >client/warmup.jsonl
+        if [[ -f "$sample" ]]; then cp "$sample" client/eval_150.jsonl; fi
+        tail -n 100 "$training" >client/warmup.jsonl
         exit 0
       fi
       if ((i>6)) && ! docker inspect --format '{{.State.Running}}' "$client" 2>/dev/null | grep -x true >/dev/null; then exit 7; fi
@@ -317,7 +335,7 @@ PY
       [[ $part == eval && $7 == 150 ]] || exit 2
       count=150
       dataset=eval_150.jsonl
-      echo "a5144ae3562c1b0ff1351bb5c2c68002b392a69b49e375dbc5e77fd7b9e21bb8  client/$dataset" | sha256sum -c -
+      echo "$eval_sha  client/$dataset" | sha256sum -c -
     fi
     if [[ $part == warmup ]]; then count=100; fi
     dest="/results/$target-$part"
