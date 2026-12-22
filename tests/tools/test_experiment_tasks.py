@@ -549,3 +549,30 @@ def test_local_ttft_55_no_second_host_or_duplicate_cases(tmp_path, monkeypatch):
     assert exp.recommendations["p99-12"] == [27, 1]
     assert exp.recommendations["p90-24"] == [24, 4]
     assert exp.phase == "finished"
+
+
+@pytest.mark.parametrize("cap", ["32", "1024"])
+def test_rank_55_does_not_autoload_torch_npu(tmp_path, cap):
+    root = tmp_path / "vlm-abcdef012345"
+    (root / "results/local/ttft-14-14").mkdir(parents=True)
+    for name, body in {
+        "timeout": 'shift; exec "$@"',
+        "docker": 'printf "%s\\n" "$@" > args; cat > rank.py',
+    }.items():
+        script = root / name
+        script.write_text("#!/bin/sh\n" + body)
+        script.chmod(0o755)
+    node = Path(vlm.__file__).with_name("vlm_edge_node.sh")
+    subprocess.run(
+        ["bash", str(node), "rank", "55", "local", cap],
+        cwd=root,
+        env=dict(os.environ, PATH=f"{root}:{os.environ['PATH']}"),
+        timeout=5,
+        check=True,
+    )
+    args = (root / "args").read_text().splitlines()
+    assert args[-2:] == ["55", cap]
+    assert "TORCH_DEVICE_BACKEND_AUTOLOAD=0" in args
+    assert "HF_HUB_OFFLINE=1" in args
+    assert "--device" not in args and args[args.index("--network") + 1] == "none"
+    compile((root / "rank.py").read_text(), "rank.py", "exec")

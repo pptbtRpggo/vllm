@@ -1075,7 +1075,7 @@ class Experiment:
         self.node(self.head, mode, "wait-ports", timeout=160)
         with self.running(mode, "ttft"):
             self.check_cancel()
-        self.status("ttft-ranking")
+        self.status("ttft-replaying")
         cap = self.fixed_output_tokens or 1024
         data = self.node(self.head, mode, "rank", str(cap), timeout=700)
         result = json.loads(data)

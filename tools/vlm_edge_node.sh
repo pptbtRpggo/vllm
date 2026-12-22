@@ -126,6 +126,7 @@ print("NPU_OPEN_OK")' 2>&1; then
     [[ -d "$dest" && ! -L "$dest" ]]
     # Read the trace without remounting any NPU or starting another model.
     timeout 600s docker run -i --rm --network none \
+      -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -e HF_HUB_OFFLINE=1 \
       --mount "type=bind,src=$dest,dst=/logs,readonly" \
       --mount "type=bind,src=$model,dst=/model,readonly" \
       --mount "type=bind,src=$PWD/vllm,dst=/work/vllm,readonly" \
@@ -162,6 +163,8 @@ out = dict(checkpoint=digests.pop(), cap=cap, rankings={},
            fractions=[s["npu_core_fraction"] for s in stages],
            manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest())
 with contextlib.redirect_stdout(sys.stderr):
+    if cap == 32:
+        from transformers import AutoTokenizer
     for name in ("vllm", "vllm.distributed"):
         pkg = types.ModuleType(name)
         pkg.__path__ = [str(Path.cwd() / name.replace(".", "/"))]
@@ -171,7 +174,6 @@ with contextlib.redirect_stdout(sys.stderr):
     sizes = None
     if cap == 32:
         # Only input lengths are used. Never read latencies or generated answers.
-        from transformers import AutoTokenizer
         tokenizer = AutoTokenizer.from_pretrained("/model", local_files_only=True)
         if not tokenizer.chat_template:
             from transformers import AutoProcessor
