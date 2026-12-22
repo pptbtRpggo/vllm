@@ -572,3 +572,66 @@ def test_port_failure_does_not_launch_or_stop_any_service(tmp_path, monkeypatch)
         run.running("pair", "serve", "27,1"),
     ):
         pytest.fail("unexpected service")
+
+
+def test_spare_links_require_healthy_idle_cards(tmp_path):
+    work = tmp_path / "vlm-0123456789ab"
+    work.mkdir()
+    smi = work / "npu-smi"
+    links = work / "hccn_tool"
+    smi.write_text(
+        "#!/bin/sh\ncat <<'INFO'\n"
+        + "".join(
+            f"| {card}  910B4-1   | OK  | 10 |\n"
+            f"| 0  | 0000 | 0   0 / 0     {used} / 65536 |\n"
+            for card, used in enumerate([3200, 3300, 3100, 30000, 3550])
+        )
+        + "".join(f"No running processes found in NPU {n}\n" for n in (0, 2, 3, 4))
+        + "INFO\n"
+    )
+    links.write_text(
+        '#!/bin/sh\necho "$*" >> probes\n'
+        'if [ "$2" = 2 ]; then echo "link status: DOWN"; '
+        'elif [ "$2" = 4 ]; then exit 1; else echo "link status: UP"; fi\n'
+    )
+    timeout = work / "timeout"
+    timeout.write_text('#!/bin/sh\nshift\nexec "$@"\n')
+    for p in (smi, links, timeout):
+        p.chmod(0o755)
+    script = Path(v.__file__).with_name("vlm_edge_node.sh")
+    raw = subprocess.check_output(
+        ["bash", str(script), "links", "53", "pair", "0,1,2,3,4"],
+        cwd=work,
+        env=dict(os.environ, PATH=f"{work}:{os.environ['PATH']}"),
+    )
+    assert [x for x in raw.splitlines() if x.startswith(b"AVAILABLE")] == [
+        b"AVAILABLE 0"
+    ]
+    assert (work / "probes").read_text().splitlines() == [
+        f"-i {n} -link -g" for n in (0, 2, 4)
+    ]
+
+
+def test_pair_reservation_rechecks_spares_and_releases_on_failure(
+    tmp_path, monkeypatch
+):
+    first = v.Experiment(tmp_path, "53", "55")
+    second = v.Experiment(tmp_path, "53", "55")
+    main = {"53": [0], "55": [3]}
+    args = {"link_candidates": {"53": [2, 4, 0], "55": [6, 7, 3]}}
+    links = {"53": b"AVAILABLE 4", "55": b"No confirmed link on 6"}
+    second.node = lambda host, *args: links[host]
+    monkeypatch.setattr(v.time, "sleep", lambda _: links.update({"55": b"AVAILABLE 6"}))
+    with first.paired_cards({"devices": main}):
+        with second.paired_cards(args) as actual:
+            assert actual == {"53": [4], "55": [6]}
+        assert second.phase == "waiting-for-devices"
+    links["53"] = b""
+    with (
+        pytest.raises(RuntimeError, match="test abort"),
+        second.paired_cards(args) as p,
+    ):
+        assert p == main
+        raise RuntimeError("test abort")
+    with first.paired_cards({"devices": main}) as obtained:
+        assert obtained == main

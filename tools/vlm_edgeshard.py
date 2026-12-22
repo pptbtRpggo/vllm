@@ -12,8 +12,14 @@ import secrets
 import subprocess
 import tarfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from itertools import product
 from pathlib import Path
+
+if __package__:
+    from .run_experiment_queue import lock_worker
+else:
+    from run_experiment_queue import lock_worker
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = "4640839f3975e935d1e3b2eddf5de58252c0f65f"
@@ -211,7 +217,7 @@ def extended_rows(raw):
     return ("\n".join(result) + "\n").encode()
 
 
-PAIR_PORTS = {1: (18087, 29687), 2: (18187, 29787)}
+PAIR_PORTS = {1: (18087, 29687), 2: (18187, 29787), 3: (18287, 29887)}
 
 
 def workload_bundle(blob, budget, extra, lane=None):
@@ -364,6 +370,24 @@ def validate_matrix(params):
         or "source_sha256" in params
     ):
         raise ValueError("Expected a pinned, fixed-output PP2 comparison")
+    if "link_candidates" in params:
+        candidates = params["link_candidates"]
+        if (
+            not params.get("compare_edgeshard")
+            or "ttft_from" in params
+            or not isinstance(candidates, dict)
+            or candidates.keys() != {"53", "55"}
+        ):
+            raise ValueError("Link selection requires a fresh paired comparison")
+        for host, ids in candidates.items():
+            if (
+                not isinstance(ids, list)
+                or not 2 <= len(ids) <= 8
+                or any(type(i) is not int or i not in range(8) for i in ids)
+                or len(ids) != len(set(ids))
+                or ids[:1] != params["devices"][host]
+            ):
+                raise ValueError("Expected ordered spare cards and a fallback pair")
     for key in ("ttft_from", "prefill_from"):
         if key in params and (
             not params.get("compare_edgeshard")
@@ -409,6 +433,7 @@ def validate_job(job):
                 "extra_input_tokens",
                 "pair_lane",
                 "compare_edgeshard",
+                "link_candidates",
                 "ttft_from",
                 "prefill_from",
             }
@@ -1391,6 +1416,46 @@ class Experiment:
         self.status("comparison-plan", runs=runs, **self.comparison_info)
         return runs
 
+    def pair_options(self, params):
+        """Prefer idle spares with link up. Keep the known pair as a unit."""
+        candidates = params.get("link_candidates")
+        if not candidates:
+            yield params["devices"]
+            return
+        spare = {}
+        for host, ids in candidates.items():
+            raw = self.node(host, "pair", "links", ",".join(map(str, ids[:-1])))
+            self.publish(f"pair-links-{host}.log", raw)
+            spare[host] = [
+                card
+                for card in ids[:-1]
+                if f"AVAILABLE {card}".encode() in raw.splitlines()
+            ]
+        for head, peer in product(spare["53"], spare["55"]):
+            yield {"53": [head], "55": [peer]}
+        yield {host: ids[-1:] for host, ids in candidates.items()}
+
+    @contextmanager
+    def paired_cards(self, params):
+        """Lock actual physical cards across both lanes until all services exit."""
+        while True:
+            self.check_cancel()
+            for devices in self.pair_options(params):
+                with ExitStack() as stack:
+                    try:
+                        for host in ("53", "55"):
+                            name = f"pp-{host}-{devices[host][0]}.lock"
+                            path = self.work.parent / name
+                            lock_worker(stack.enter_context(path.open("a+b")))
+                    except (PermissionError, BlockingIOError):
+                        continue
+                    yield devices
+                    return
+            self.status("waiting-for-devices", reason="pair reserved by other lane")
+            for _ in range(10):
+                self.check_cancel()
+                time.sleep(3)
+
     def wait_pair_cards(self, devices):
         """Wait for the two pinned physical cards without touching busy devices."""
         deadline = time.monotonic() + 1800
@@ -1418,7 +1483,12 @@ class Experiment:
         hosts = ("53", "55") if mode == "pair" else (self.head,)
         devices = params.get("devices")
         if params.get("pair_lane"):
-            self.wait_pair_cards(devices)
+            with self.paired_cards(params) as selected:
+                self.wait_pair_cards(selected)
+                return self.run_matrix(params, mode, hosts, selected)
+        return self.run_matrix(params, mode, hosts, devices)
+
+    def run_matrix(self, params, mode, hosts, devices):
         self.core_fractions = params.get("core_fractions", DEFAULT_CORES)
         runs = params["runs"]
         self.status("matrix-checking", runs=runs)

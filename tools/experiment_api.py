@@ -53,8 +53,8 @@ POLL = 15
 HEARTBEAT = 60
 LIVE_INTERVAL = 30
 QUERY_LIMIT = 2
-# Two PP2 experiments, read-only queries, uploader, queue, control and heartbeat.
-WORKERS = QUERY_LIMIT + 6
+# PP2 experiments, read-only queries, uploader, queue, control and heartbeat.
+WORKERS = QUERY_LIMIT + len(vlm.PAIR_PORTS) + 4
 TASKS = "tasks/current.json"
 PAIR_TASKS = "tasks/parallel.json"
 COMPARISONS = "tasks/comparisons.json"

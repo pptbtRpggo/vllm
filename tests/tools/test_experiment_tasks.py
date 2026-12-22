@@ -740,7 +740,7 @@ class DualProject(Project):
 
 def test_parallel_queue_validation():
     api = DualProject()
-    for i in (0, 3, False, 1.0, "2"):
+    for i in (0, 4, False, 1.0, "2"):
         with pytest.raises(ValueError):
             pair_job("bad", i, 0, 3)
     a = pair_job("a", 1, 0, 3)
@@ -1010,3 +1010,45 @@ def test_parent_uses_matching_cards_cap_and_trace(tmp_path, monkeypatch):
     exp.devices = {"pair": {"53": "7", "55": "7"}}
     with pytest.raises(ValueError, match="does not match"):
         exp.previous_comparison(parent, prefill=True)
+
+
+def test_spares_require_an_explicit_fresh_comparison():
+    p = dict(
+        pair_job("fresh", 2, 2, 6)["parameters"],
+        runs=MATRIX["runs"][:1],
+        compare_edgeshard=True,
+        link_candidates={"53": [2, 0], "55": [6, 3]},
+    )
+    assert ctl.job(ID, p)["parameters"] == p
+    for delta in (
+        dict(ttft_from="job-plan-pair-parent"),
+        dict(link_candidates={"53": [2], "55": [6, 3]}),
+        dict(link_candidates={"53": [2, 2], "55": [6, 3]}),
+        dict(link_candidates={"53": [2, 0], "55": [6, 9]}),
+        dict(link_candidates={"53": [3, 0], "55": [6, 3]}),
+    ):
+        with pytest.raises(ValueError):
+            ctl.job(ID, p | delta)
+
+
+def test_third_pair_needs_distinct_ports_and_available_physical_cards(tmp_path):
+    api = DualProject()
+    jobs = [
+        pair_job(f"lane-{i}", i, h, p) for i, h, p in [(1, 0, 3), (2, 2, 6), (3, 4, 7)]
+    ]
+    api.parallel["jobs"] = jobs
+    m = app.Monitor(api, tmp_path, Immediate())
+    m.release = {"protocol": 2}
+    m.process_control()
+    assert m.ready_jobs(0, True) == jobs
+    assert len({p for pair in vlm.PAIR_PORTS.values() for p in pair}) == 6
+    second, third = (vlm.Experiment(tmp_path, "53", "55") for _ in range(2))
+    args = {"link_candidates": {"53": [2, 4, 0], "55": [6, 7, 3]}}
+    for exp in (second, third):
+        exp.node = lambda h, *a: {
+            "53": b"AVAILABLE 2\nAVAILABLE 4",
+            "55": b"AVAILABLE 6\nAVAILABLE 7",
+        }[h]
+    with second.paired_cards(args) as a, third.paired_cards(args) as b:
+        assert a == {"53": [2], "55": [6]}
+        assert b == {"53": [4], "55": [7]}

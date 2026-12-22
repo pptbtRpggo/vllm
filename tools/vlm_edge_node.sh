@@ -20,7 +20,10 @@ if [[ $host == 55 ]]; then model=/home/models/Qwen2-VL-7B-Instruct; fi
 api=18087 master=29687
 if [[ -f pair.ports ]]; then
   read -r api master <pair.ports
-  [[ "$api $master" == '18087 29687' || "$api $master" == '18187 29787' ]] || exit 2
+  case "$api $master" in
+    '18087 29687'|'18187 29787'|'18287 29887') ;;
+    *) exit 2 ;;
+  esac
 fi
 context=4096 budget=8192 blocks=3072 extra=0
 training="$data/train_600.jsonl"
@@ -60,6 +63,33 @@ case "$action" in
     [[ -r "$model/config.json" ]] && grep -q Qwen2VLForConditionalGeneration "$model/config.json" || exit 3
     docker image inspect --format '{{.Id}}' "$image"
     timeout 15s npu-smi info
+    ;;
+  links)
+    # Read-only. Reject a missing process table, unknown status, or residual HBM.
+    [[ $mode == pair && $4 =~ ^[0-7](,[0-7])*$ ]] || exit 2
+    info=$(timeout 15s npu-smi info)
+    tool=$(command -v hccn_tool || true)
+    if [[ -z $tool ]]; then tool=/usr/local/Ascend/driver/tools/hccn_tool; fi
+    if [[ ! -x $tool ]]; then echo "No link query tool"; exit 0; fi
+    for card in ${4//,/ }; do
+      grep -Eq "No running processes found in NPU $card([^0-9]|$)" <<< "$info" || continue
+      awk -F'|' -v card="$card" '
+        $2 ~ "^[[:space:]]*" card "[[:space:]]+910B" && $3 ~ /OK/ {
+          if (getline > 0 && match($0, /[0-9]+ *\/ *[0-9]+ *[|] *$/)) {
+            split(substr($0,RSTART), hbm, "/")
+            if (hbm[1]+0 < 8192 && hbm[2]+0 >= 60000) found = 1
+          }
+        }
+        END { exit !found }
+      ' <<< "$info" || continue
+      if line=$(timeout 6s "$tool" -i "$card" -link -g 2>&1); then
+        if grep -Eiq '^[[:space:]]*link[[:space:]_]*status[[:space:]]*[:=][[:space:]]*up[[:space:]]*$' <<< "$line"; then
+          echo "AVAILABLE $card"
+          continue
+        fi
+      fi
+      echo "No confirmed link on $card"
+    done
     ;;
   probe)
     card=$4
