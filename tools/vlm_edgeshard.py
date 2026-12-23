@@ -190,13 +190,19 @@ def pack_files(files):
     return result.getvalue()
 
 
-def extended_rows(raw):
-    """Prepend 32 distinct 64-token records, keeping the original question intact."""
+def extended_rows(raw, counts=None):
+    """Prepend the specified number of 64-token records per input."""
+    lines = raw.splitlines()
+    if counts is None:
+        counts = [32] * len(lines)
     result = []
-    for line in raw.splitlines():
+    for line, count in zip(lines, counts, strict=True):
+        if not count:
+            result.append(line.decode("utf-8"))
+            continue
         row = json.loads(line)
         records = []
-        for i in range(32):
+        for i in range(count):
             key = hashlib.sha256(f"{row['id']}:{i}".encode()).digest()
             numbers = [
                 100 + int.from_bytes(key[j : j + 2], "big") % 900
@@ -225,7 +231,20 @@ PAIR_PORTS = {
 }
 
 
-def workload_bundle(blob, budget, extra, lane=None):
+def length_trial_source(raw, chunk):
+    """Set the same prefill cap in both native MP commands in a private copy."""
+    entries = source_entries(raw)
+    key = f"{ENTRY}/start_hetero_pp.py"
+    mode, launcher = entries[key]
+    marker = b'    peer_profile_command = [*command, "--headless", "--seed", "7"]'
+    if launcher.count(marker) != 1:
+        raise ValueError("Unknown MP launcher")
+    option = f'    command += ["--long-prefill-token-threshold", "{chunk}"]\n'
+    entries[key] = (mode, launcher.replace(marker, option.encode() + marker))
+    return canonical_source(entries), source_digest(entries)
+
+
+def workload_bundle(blob, budget, extra, lane=None, length_trial=None):
     """Prepare identical training, warmup and evaluation inputs for both hosts."""
     with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as pkg:
         files = {
@@ -240,7 +259,15 @@ def workload_bundle(blob, budget, extra, lane=None):
         or hashlib.sha256(sample).hexdigest() != SAMPLE_SHA
     ):
         raise ValueError("Unexpected base dataset")
-    if extra == 2048:
+    metadata = {}
+    if length_trial is not None:
+        chunk = length_trial["chunk"]
+        warm = length_trial["warmup"]
+        train = extended_rows(train, [0] * 500 + warm)
+        sample = extended_rows(sample, length_trial["eval"])
+        files["source.tar"], sha = length_trial_source(files["source.tar"], chunk)
+        metadata.update(long_prefill_token_threshold=chunk, trial_source_sha256=sha)
+    elif extra == 2048:
         train, sample = extended_rows(train), extended_rows(sample)
     elif extra != 0:
         raise ValueError("Unsupported input extension")
@@ -253,8 +280,9 @@ def workload_bundle(blob, budget, extra, lane=None):
         api, master = PAIR_PORTS[lane]
         files["pair.ports"] = f"{api} {master}\n".encode()
     return pack_files(files), dict(
+        **metadata,
         token_budget=budget,
-        extra_input_tokens=extra,
+        extra_input_tokens=None if length_trial else extra,
         max_model_len=4608,
         kv_blocks=3456,
         train_sha256=train_sha,
@@ -302,7 +330,44 @@ def validate_matrix(params):
         )
     ):
         raise ValueError("Measurement-only runs require a pinned PP2 matrix")
-    if ("token_budget" in params or "extra_input_tokens" in params) and (
+    if "length_trial" in params:
+        trial = params["length_trial"]
+        budget = params.get("token_budget")
+        if (
+            not params.get("measure_only")
+            or type(budget) is not int
+            or budget
+            not in (
+                512,
+                768,
+                1024,
+                1536,
+                2048,
+                2304,
+                2560,
+                3072,
+                3584,
+                4096,
+                8192,
+                16384,
+            )
+            or params.get("extra_input_tokens") != 0
+            or type(params.get("extra_input_tokens")) is not int
+            or mode != "pair"
+            or params.get("fixed_output_tokens") not in (1, 2, 4, 8, 16, 32)
+            or not isinstance(trial, dict)
+            or set(trial) != {"chunk", "warmup", "eval"}
+            or type(trial["chunk"]) is not int
+            or not 0 <= trial["chunk"] < budget
+            or any(
+                not isinstance(trial[part], list)
+                or len(trial[part]) != size
+                or any(type(v) is not int or not 0 <= v <= 70 for v in trial[part])
+                for part, size in (("warmup", 100), ("eval", 150))
+            )
+        ):
+            raise ValueError("Invalid PP2 input length trial")
+    elif ("token_budget" in params or "extra_input_tokens" in params) and (
         mode != "pair"
         or not (params.get("ttft") or params.get("measure_only"))
         or params.get("fixed_output_tokens") not in (16, 32)
@@ -449,6 +514,7 @@ def validate_job(job):
                 "extra_input_tokens",
                 "pair_lane",
                 "measure_only",
+                "length_trial",
                 "compare_edgeshard",
                 "link_candidates",
                 "ttft_from",
@@ -1611,6 +1677,7 @@ class Experiment:
                     resume["token_budget"],
                     resume["extra_input_tokens"],
                     self.pair_lane,
+                    resume.get("length_trial"),
                 )
                 self.status("workload-ready")
             for host in ("53", "55") if "pair" in modes else (self.head,):

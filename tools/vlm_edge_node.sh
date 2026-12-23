@@ -32,7 +32,7 @@ train_sha=ed0892a24dced589001e29201679dfd188c0f31468ed07d3f020d3a6dbcdc3da
 eval_sha=a5144ae3562c1b0ff1351bb5c2c68002b392a69b49e375dbc5e77fd7b9e21bb8
 if [[ -f bench.conf && $action =~ ^(serve|profile|ttft|prepare|rank|bench)$ ]]; then
   read -r budget extra train_sha eval_sha <bench.conf
-  [[ $budget =~ ^(8192|16384)$ && $extra =~ ^(0|2048)$ ]] || exit 2
+  [[ $budget =~ ^(512|768|1024|1536|2048|2304|2560|3072|3584|4096|8192|16384)$ && $extra =~ ^(0|2048)$ ]] || exit 2
   [[ $train_sha =~ ^[0-9a-f]{64}$ && $eval_sha =~ ^[0-9a-f]{64}$ ]] || exit 2
   context=4608 blocks=3456
   training="$PWD/train_bench.jsonl"

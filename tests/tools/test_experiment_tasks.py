@@ -1191,3 +1191,51 @@ def test_third_pair_needs_distinct_ports_and_available_physical_cards(tmp_path):
     with second.paired_cards(args) as a, third.paired_cards(args) as b:
         assert a == {"53": [2], "55": [6]}
         assert b == {"53": [4], "55": [7]}
+
+
+def test_measure_length_trial():
+    trial = dict(chunk=320, eval=[12] * 150, warmup=[8] * 100)
+    params = dict(
+        MATRIX,
+        measure_only=True,
+        token_budget=2048,
+        length_trial=trial,
+        pair_lane=1,
+        fixed_output_tokens=1,
+        extra_input_tokens=0,
+    )
+    assert ctl.job(ID, params)["parameters"] == params
+    for bad in (
+        dict(chunk=2048),
+        dict(chunk=-1),
+        dict(eval=[False] * 150),
+        dict(eval=[71] * 150),
+        dict(warmup=[0] * 150),
+    ):
+        with pytest.raises(ValueError):
+            ctl.job(ID, params | {"length_trial": trial | bad})
+    for invalid in (
+        dict(extra_input_tokens=2048),
+        dict(token_budget=1234),
+        dict(fixed_output_tokens=1024),
+        dict(ttft=True),
+    ):
+        with pytest.raises(ValueError):
+            ctl.job(ID, params | invalid)
+    with pytest.raises(ValueError):
+        ctl.job(ID, {k: v for k, v in params.items() if k != "measure_only"})
+    rows = [dict(id=i, split="x", source="text", question="q") for i in range(2)]
+    raw = "\n".join(map(json.dumps, rows)).encode()
+    a, b = map(json.loads, vlm.extended_rows(raw, [0, 3]).splitlines())
+    assert a == rows[0] and b["question"].count("Station ") == 3
+    with pytest.raises(ValueError):
+        vlm.extended_rows(raw, [1])
+    path = f"{vlm.ENTRY}/start_hetero_pp.py"
+    cmd = b'    peer_profile_command = [*command, "--headless", "--seed", "7"]'
+    source = vlm.canonical_source({path: ("100644", cmd)})
+    changed, digest = vlm.length_trial_source(source, 320)
+    entries = vlm.source_entries(changed)
+    assert digest == vlm.source_digest(entries)
+    assert b'"--long-prefill-token-threshold", "320"' in entries[path][1]
+    with pytest.raises(ValueError):
+        vlm.length_trial_source(vlm.canonical_source({path: ("100644", b"x")}), 320)
