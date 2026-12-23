@@ -555,6 +555,7 @@ esac
         "-i 3 -link -g",
         "-i 3 -speed -g",
     ]
+    assert "driver." in out
     assert "npu-smi=" in out
     assert "Speed:100000 Mb/s" in out
     assert "<<< speed_card=1 rc=0" in out

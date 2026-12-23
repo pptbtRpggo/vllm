@@ -12,12 +12,48 @@ if [[ $run == links ]]; then
     printf 'node=%s host=%s time=%s\n' "$node" "$(hostname)" "$(date -u +%FT%TZ)"
     # The driver can still be installed when npu-smi is absent from SSH's PATH.
     driver=/usr/local/Ascend/driver/version.info
-    if [[ -r $driver ]]; then
+    if [[ -f $driver && -r $driver ]]; then
         awk -F= 'tolower($1) ~ /^(version|package_version|ascendhal_version)$/ {
             print "driver." $0
         }' "$driver" || echo 'driver.version.info=read_failed'
     else
-        echo 'driver.version.info=missing_or_unreadable'
+        if [[ -d $driver ]]; then
+            echo 'driver.version.info=directory'
+        else
+            echo 'driver.version.info=missing_or_unreadable'
+        fi
+        # Only use these read-only fallbacks when the regular manifest is gone.
+        ls -ld /usr/local/bin/npu-smi /etc/ascend_install.info "$driver" "$tool" || :
+        install=/etc/ascend_install.info
+        prefix=/usr/local/Ascend
+        if [[ -f $install && -r $install ]]; then
+            awk -F= 'tolower($1) ~ /^driver_(install_path_param|version|package_version)$/ {
+                print "install." $0
+            }' "$install" || :
+            path=$(awk -F= 'tolower($1)=="driver_install_path_param" {print $2; exit}' "$install" || :)
+            if [[ $path =~ ^/[a-zA-Z0-9_/-]+$ ]]; then prefix=$path; fi
+        fi
+        for file in "$prefix"/driver/version.info "$prefix"/version.info \
+            /usr/local/Ascend/*/driver/version.info /usr/local/Ascend/driver*/version.info \
+            /usr/local/Ascend/driver/version.info/version.info /opt/Ascend/driver/version.info; do
+            if [[ -f $file && -r $file ]]; then
+                awk -F= 'tolower($1) ~ /^(version|package_version)$/ {print FILENAME, $0}' "$file" || :
+            fi
+        done
+        if command -v rpm >/dev/null; then
+            timeout 5s rpm -qa '*scend*river*' '*npu*driver*' 2>/dev/null || :
+        elif command -v dpkg-query >/dev/null; then
+            timeout 5s dpkg-query -W '*ascend*driver*' '*npu*driver*' 2>/dev/null || :
+        fi
+        for file in /var/lib/dkms/*[Aa]scend*/*/source /usr/src/*[Aa]scend*; do
+            if [[ -d $file ]]; then printf 'dkms=%s\n' "$file"; fi
+        done
+        for file in /sys/module/{ascend*,drv_*,devdrv*,davinci*,hisi_hdc*,devmm*,tsdrv*,dms_*,hdcdrv*}; do
+            [[ -d $file ]] || continue
+            printf 'loaded=%s' "$(basename "$file")"
+            if [[ -r $file/version ]]; then printf ' version=%s' "$(cat "$file/version")"; fi
+            printf '\n'
+        done
     fi
     smi=$(command -v npu-smi || true)
     printf 'npu-smi=%s\n' "$smi"
