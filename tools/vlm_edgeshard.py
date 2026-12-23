@@ -319,10 +319,14 @@ def validate_matrix(params):
     head = params.get("local_host", "53")
     if head not in ("53", "55") or ("local_host" in params and mode != "local"):
         raise ValueError("Select a single installed host for local PP2")
+    # A single-host trial uses the serial queue and the two local NPU probes.
+    local_trial = mode == "local" and "length_trial" in params
+    if local_trial and ("pair_lane" in params or "devices" not in params):
+        raise ValueError("Local input trials require two local devices and no lane")
     # Replay an already profiled plan without adding newly ranked partitions.
     if "measure_only" in params and (
         params["measure_only"] is not True
-        or "pair_lane" not in params
+        or (not local_trial and "pair_lane" not in params)
         or "token_budget" not in params
         or any(
             key in params
@@ -353,7 +357,7 @@ def validate_matrix(params):
             )
             or params.get("extra_input_tokens") != 0
             or type(params.get("extra_input_tokens")) is not int
-            or mode != "pair"
+            or mode not in ("pair", "local")
             or params.get("fixed_output_tokens") not in (1, 2, 4, 8, 16, 32)
             or not isinstance(trial, dict)
             or set(trial) != {"chunk", "warmup", "eval"}

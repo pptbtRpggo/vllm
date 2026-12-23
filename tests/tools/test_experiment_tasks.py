@@ -1239,3 +1239,59 @@ def test_measure_length_trial():
     assert b'"--long-prefill-token-threshold", "320"' in entries[path][1]
     with pytest.raises(ValueError):
         vlm.length_trial_source(vlm.canonical_source({path: ("100644", b"x")}), 320)
+
+
+def test_single_host_length_trial(tmp_path, monkeypatch):
+    params = dict(
+        MATRIX,
+        topology="local",
+        local_host="55",
+        devices={"55": [0, 1]},
+        measure_only=True,
+        token_budget=2048,
+        extra_input_tokens=0,
+        fixed_output_tokens=1,
+        core_fractions="1/7,1/14",
+        length_trial=dict(
+            chunk=320, eval=[0] * 120 + [40] * 30, warmup=[0] * 80 + [40] * 20
+        ),
+        runs=[
+            dict(layers=[14, 14], parallel=[64, 8, 16, 32]),
+            dict(layers=[19, 9], parallel=[96, 12, 24, 48]),
+        ],
+    )
+    assert ctl.job(ID, params)["parameters"] == params
+    for change in (
+        dict(pair_lane=1),
+        dict(ttft=True),
+        dict(devices={"55": [0]}),
+        dict(devices={"53": [0, 1]}),
+        dict(devices={"55": [0, 0]}),
+    ):
+        with pytest.raises(ValueError):
+            ctl.job(ID, params | change)
+    for missing in ("devices", "measure_only", "length_trial"):
+        with pytest.raises(ValueError):
+            ctl.job(ID, {k: v for k, v in params.items() if k != missing})
+    exp = vlm.Experiment(tmp_path, "53", "55")
+    selected = []
+    measured = []
+
+    @contextmanager
+    def launch(mode, action, split=vlm.EQUAL):
+        assert mode == "local" and exp.head == "55"
+        yield
+
+    def choose(host, mode, ids):
+        selected.append((host, mode, ids))
+        return ids
+
+    monkeypatch.setattr(exp, "select_devices", choose)
+    monkeypatch.setattr(exp, "running", launch)
+    monkeypatch.setattr(exp, "bench", lambda *args: measured.append(args))
+    monkeypatch.setattr(exp, "archive", lambda *args: None)
+    exp.matrix(params)
+    assert selected == [("55", "local", "0,1")]
+    assert measured == [("local", "split-14-14", x) for x in (64, 8, 16, 32)] + [
+        ("local", "split-19-9", x) for x in (96, 12, 24, 48)
+    ]
