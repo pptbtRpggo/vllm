@@ -134,7 +134,10 @@ print("NPU_OPEN_OK")' 2>&1; then
   profile|ttft|serve)
     cards=$4 layers=$5
     fractions=${NPU_CORE_FRACTIONS:-1/7,1/14}
-    [[ $fractions == 1/7,1/14 || $fractions == 1/4,1/14 ]] || exit 2
+    case "$fractions" in
+      1/7,1/14|1/4,1/14|1/6,1/14) ;;
+      *) exit 2 ;;
+    esac
     [[ $cards =~ ^[0-7](,[0-7])?$ && $layers =~ ^[0-9]+,[0-9]+$ ]]
     if [[ $host == "$head" ]]; then
       listeners=$(ss -H -ltn "sport = :$api or sport = :$master")

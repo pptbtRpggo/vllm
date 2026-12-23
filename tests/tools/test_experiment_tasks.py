@@ -1352,3 +1352,42 @@ def test_single_host_length_trial(tmp_path, monkeypatch):
     assert measured == [("local", "split-14-14", x) for x in (64, 8, 16, 32)] + [
         ("local", "split-19-9", x) for x in (96, 12, 24, 48)
     ]
+    params.update(
+        profile_after=True,
+        core_fractions="1/6,1/14",
+        runs=[
+            dict(layers=[14, 14], parallel=[16]),
+            dict(layers=[27, 1], parallel=[24]),
+        ],
+    )
+    assert ctl.job(ID, params)["parameters"] == params
+    with pytest.raises(ValueError):
+        ctl.job(ID, params | {"profile_after": 1})
+    with pytest.raises(ValueError):
+        ctl.job(ID, MATRIX | {"profile_after": True})
+    measured.clear()
+    sequence = []
+
+    @contextmanager
+    def record(mode, action, split=vlm.EQUAL):
+        sequence.append((action, split))
+        yield
+
+    def read(path, mode, digest, fractions, *, head, settings):
+        assert mode == "local" and head == "55"
+        assert fractions == "1/6,1/14" and exp.plans[mode] == "14,14"
+        assert settings == exp.workload
+        return "27,1", "a" * 64
+
+    monkeypatch.setattr(exp, "running", record)
+    monkeypatch.setattr(exp, "node", lambda *args, **kwargs: None)
+    monkeypatch.setattr(vlm, "read_profile", read)
+    exp.matrix(params)
+    assert sequence == [
+        ("client", vlm.EQUAL),
+        ("serve", "14,14"),
+        ("serve", "27,1"),
+        ("profile", "14,14"),
+    ]
+    assert measured == [("local", "split-14-14", 16), ("local", "split-27-1", 24)]
+    assert exp.recommendations["latency"] == [27, 1]

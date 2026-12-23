@@ -102,6 +102,12 @@ def test_profile_entry(tmp_path, host, mode, devices):
     call = subprocess.check_output(cmd, cwd=work, env=env, text=True, timeout=10)
     assert "--npu-core-fractions 1/4,1/14" in call
     assert "--profile" not in call
+    for action in ("profile", "serve"):
+        cmd[2] = action
+        call = subprocess.check_output(
+            cmd, cwd=work, env=env | {"NPU_CORE_FRACTIONS": "1/6,1/14"}, text=True
+        )
+        assert "--npu-core-fractions 1/6,1/14" in call
 
     if mode == "pair":
         for name in ("train", "eval"):

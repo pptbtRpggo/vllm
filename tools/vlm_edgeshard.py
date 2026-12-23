@@ -40,7 +40,7 @@ HASHES = {
 PAIRS = {"local": [(8, 12), (16, 24)], "pair": [(8, 12), (64, 96)]}
 EQUAL = "14,14"
 DEFAULT_CORES = "1/7,1/14"
-CORE_PAIRS = (DEFAULT_CORES, "1/4,1/14")
+CORE_PAIRS = (DEFAULT_CORES, "1/4,1/14", "1/6,1/14")
 SAMPLE_SHA = "a5144ae3562c1b0ff1351bb5c2c68002b392a69b49e375dbc5e77fd7b9e21bb8"
 
 
@@ -357,6 +357,10 @@ def validate_matrix(params):
     local_trial = mode == "local" and "length_trial" in params
     if local_trial and ("pair_lane" in params or "devices" not in params):
         raise ValueError("Local input trials require two local devices and no lane")
+    if "profile_after" in params and (
+        params["profile_after"] is not True or not local_trial
+    ):
+        raise ValueError("Post-run profiling requires a local length trial")
     # Replay an already profiled plan without adding newly ranked partitions.
     if "measure_only" in params and (
         params["measure_only"] is not True
@@ -558,6 +562,7 @@ def validate_job(job):
                 "extra_input_tokens",
                 "pair_lane",
                 "measure_only",
+                "profile_after",
                 "length_trial",
                 "compare_edgeshard",
                 "link_candidates",
@@ -1651,6 +1656,23 @@ class Experiment:
                         f"{mode}-{label}-service",
                         f"results/{mode}/serve-{suffix}",
                     )
+        if params.get("profile_after"):
+            # Profile separately so instrumentation cannot affect the timed runs.
+            self.plans[mode] = EQUAL
+            self.node(self.head, mode, "wait-ports", timeout=160)
+            with self.running(mode, "profile"):
+                self.check_cancel()
+            key = mode + "-profile"
+            digest = self.archive(self.head, key, f"results/{mode}/profile-14-14")
+            split, _ = read_profile(
+                self.out / f"{self.run}-{key}-{self.head}.tar.gz",
+                mode,
+                digest,
+                self.core_fractions,
+                head=self.head,
+                settings=self.workload,
+            )
+            self.recommendations["latency"] = [int(x) for x in split.split(",")]
         self.status(
             "needs-review" if self.unverified else "finished",
             unverified=self.unverified,
