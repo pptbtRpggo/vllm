@@ -10,6 +10,20 @@ if [[ $run == links ]]; then
     tool=$(command -v hccn_tool || true)
     if [[ -z $tool ]]; then tool=/usr/local/Ascend/driver/tools/hccn_tool; fi
     printf 'node=%s host=%s time=%s\n' "$node" "$(hostname)" "$(date -u +%FT%TZ)"
+    # The driver can still be installed when npu-smi is absent from SSH's PATH.
+    driver=/usr/local/Ascend/driver/version.info
+    if [[ -r $driver ]]; then
+        awk -F= 'tolower($1) ~ /^(version|package_version|ascendhal_version)$/ {
+            print "driver." $0
+        }' "$driver" || echo 'driver.version.info=read_failed'
+    else
+        echo 'driver.version.info=missing_or_unreadable'
+    fi
+    smi=$(command -v npu-smi || true)
+    printf 'npu-smi=%s\n' "$smi"
+    for file in /usr/local/bin/npu-smi /usr/local/Ascend/driver/tools/npu-smi; do
+        if [[ -f $file && -x $file ]]; then printf 'executable=%s\n' "$file"; fi
+    done
     failed=0
     IFS=, read -r -a cards <<< "$3"
     for card in "${cards[@]}"; do
