@@ -5,6 +5,103 @@
 set -euo pipefail
 export LC_ALL=C
 run=$1 node=$2
+if [[ $run == pp4_archive ]]; then
+    [[ $# == 2 && $node == 53 ]] || exit 2
+    # Read only known experiment artifacts. No command lines, prompts or model paths.
+    cd -- "$HOME"
+    shopt -s nullglob
+    roots=()
+    for dir in vllm_hetero_pp_logs vlm-*/results vllm*/output; do
+        [[ -d $dir && ! -L $dir && ! -L ${dir%%/*} ]] || continue
+        [[ $dir =~ ^[a-zA-Z0-9_./-]+$ ]] && roots+=("$dir")
+    done
+    printf 'archive roots=%d default=%s\n' "${#roots[@]}" "$(test -d vllm_hetero_pp_logs && echo yes || echo no)"
+    ((${#roots[@]})) || exit 0
+    # Only numeric timing fields and short schema labels leave the host.
+    find "${roots[@]}" -maxdepth 10 -type f \( -name 'pp_stage_pp?_tp0.jsonl' \
+        -o -name 'pp_manifest_pp?_tp0.json' -o -name 'pp_profile_failure_pp?_tp0.json' \
+        -o -name 'profile_manifest.json' -o -name 'model_config.json' -o -name 'plan.json' \
+        -o -name 'launch.json' -o -name 'recommended_hetero_plan.json' \
+        -o -name 'benchmark*.json' -o -name '*.db' -o -name 'api_ready.json' \
+        -o -name 'profile_exit.json' -o -name 'run.log' -o -name 'server.log' \) \
+        -print0 | (
+        files=0 traces=0 denied=0
+        while IFS= read -r -d '' file; do
+            [[ $file =~ ^[A-Za-z0-9_./:+-]+$ ]] || continue
+            ((files+=1))
+            leaf=${file##*/}
+            if [[ ! -r $file ]]; then
+                ((denied+=1))
+                continue
+            fi
+            case $leaf in
+                pp_stage_pp?_tp0.jsonl)
+                    ((traces+=1))
+                    # Reject two-stage runs on the first row. Keep the sample count
+                    # even if the optional bounded per-batch preview fills up.
+                    awk -v path="$file" '
+                    function field(k, t) {
+                        if (!match($0, "\"" k "\"[ \t]*:[ \t]*\"?[0-9a-zA-Z._/-]+"))
+                            return "-"
+                        t=substr($0,RSTART,RLENGTH)
+                        sub(/^[^:]+:[ \t]*"?/,"",t)
+                        return t
+                    }
+                    NR==1 {
+                        if(field("pp_size")=="2") exit
+                        print "TRACE",path,field("pp_size"),field("transport"),
+                            field("start_layer"),field("end_layer"),substr(field("trace_session"),1,12)
+                        keep=1
+                    }
+                    keep {
+                        if(field("is_warmup")=="true"){warm++;next}
+                        t=field("num_tokens")+0
+                        p=field("num_ctx_tokens")
+                        d=field("num_generation_tokens")
+                        kind=(p=="-"||d=="-")?"unknown":(p+0>0?(d+0>0?"mixed":"prefill"):"decode")
+                        n[kind]++
+                        if(t>big[kind]) big[kind]=t
+                        if ($0 ~ /"batch_shape" *: *\[\{/) shape++
+                        if ($0 ~ /"layer_compute_ms" *: *\{"[0-9]/) layers++
+                        if (field("compute_ms")+0>0) calc++
+                        if (field("send_ms")+0>0) send++
+                        if (n[kind]<=96 && (kind!="decode" || n[kind]<=3))
+                            print "B",field("step"),substr(field("batch_id"),1,14),kind,t,p,d,
+                                field("num_reqs"),field("compute_ms"),field("send_ms"),
+                                field("send_bytes"),field("recv_ms")
+                    }
+                    END {if(keep) {
+                        print "TOTAL",NR,warm+0,shape+0,layers+0,calc+0,send+0
+                        for(k in n) print "PHASE",k,n[k],big[k]+0
+                    }}' "$file" || echo 'unreadable trace'
+                    ;;
+                profile_manifest.json|model_config.json|plan.json|launch.json|recommended_hetero_plan.json|pp_manifest_pp?_tp0.json)
+                    awk -v path="$file" '
+                    /"(pp_size|pipeline_parallel_size|transport|num_hidden_layers|model_type|device_name|npu_core_fraction|max_num_batched_tokens|complete|num_layers|layers|num_layers_per_stage|record_count|measured_records|returncode|profile_and_planning_completed)"/ {
+                        while(match($0,/"(pp_size|pipeline_parallel_size|transport|num_hidden_layers|model_type|device_name|npu_core_fraction|max_num_batched_tokens|complete|num_layers|layers|num_layers_per_stage|record_count|measured_records|returncode|profile_and_planning_completed)" *: *"?[0-9A-Za-z._\/-]+/)) {
+                            s=substr($0,RSTART,RLENGTH)
+                            $0=substr($0,RSTART+RLENGTH)
+                            gsub(/[ "]/,"",s)
+                            if(s~/^(pp_size|pipeline_parallel_size):2$/) {v="";exit}
+                            if(length(s)<60 && (!seen[s]++ || s~/^(npu_core_fraction|layers|num_layers):/))
+                                v=v " " s
+                        }
+                    }
+                    END {if(v!="" && v!~/(pp_size|pipeline_parallel_size):2( |$)/) print "META",path,substr(v,1,450)}' "$file" || :
+                    ;;
+                *) printf 'FILE %s\n' "$file" ;;
+            esac
+        done
+        printf 'FOUND files=%d traces=%d unreadable=%d\n' "$files" "$traces" "$denied"
+    ) | awk '
+        /^FILE / {n=split($2,a,"/");tot[a[n]]++;if(tot[a[n]]>3)next}
+        /^B / {if(++b>1800)next}
+        /^META / && /\/model_config.json/ && !/num_hidden_layers:48/ {next}
+        /^META / && /^META vlm-/ && !/(pp_size:4|pipeline_parallel_size:4|num_hidden_layers:48)/ {next}
+        {print}
+        END {for(k in tot) print "FILES",k,tot[k];print "preview_rows",b+0}'
+    exit 0
+fi
 if [[ $run == links ]]; then
     [[ $node =~ ^(53|55)$ && $# == 3 && $3 =~ ^[0-7](,[0-7]){0,7}$ ]] || exit 2
     tool=$(command -v hccn_tool || true)

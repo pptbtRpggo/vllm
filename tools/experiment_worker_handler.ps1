@@ -87,6 +87,15 @@ if ($EdgeShard) {
 
 $Job = Get-Content -LiteralPath $Request -Raw -Encoding UTF8 | ConvertFrom-Json
 switch ($Job.parameters.action) {
+    "pp4_archive" {
+        if ($Job.parameters.host -cne "53") { throw "Invalid archive host" }
+        $Ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
+        $Login = Find-ExperimentSshTarget $Ssh "experiment-head" "141.147.135.53"
+        if (!$Login) { throw "Missing SSH login for 53" }
+        $Probe = Get-Content -LiteralPath (Join-Path $PSScriptRoot "experiment_status.sh") -Encoding ASCII
+        $Probe | & $Ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 $Login "tr -d '\015' | timeout 110s bash -s -- pp4_archive 53"
+        exit $LASTEXITCODE
+    }
     "hccn_links" {
         $Node = $Job.parameters.host
         if ($Node -ceq "53") { $TargetAlias = "experiment-head" }

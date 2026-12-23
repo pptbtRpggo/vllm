@@ -1504,3 +1504,39 @@ def test_recover_equal_profile_never_repeats_benchmarks(
     old.write_text(json.dumps(record | {"core_fractions": "1/7,1/14"}))
     with pytest.raises(ValueError, match="Mismatched"):
         exp.matrix(params)
+
+
+def test_read_only_pp4_archive(tmp_path):
+    params = {"action": "pp4_archive", "host": "53"}
+    ctl.job(ID, params)
+    for invalid in [dict(params, host="55"), dict(params, path="/")]:
+        with pytest.raises(app.ApiError):
+            ctl.job(ID, invalid)
+    root = tmp_path / "vllm_hetero_pp_logs"
+    root.mkdir()
+    (root / "model_config.json").write_text('{"num_hidden_layers":48,"secret":"XYZ"}')
+    row = {
+        "pp_size": 4,
+        "num_tokens": 4300,
+        "num_ctx_tokens": 4296,
+        "num_generation_tokens": 4,
+        "is_warmup": False,
+        "compute_ms": 40,
+        "send_ms": 7,
+        "batch_shape": [{"secret": "XYZ"}],
+        "layer_compute_ms": {"12": 3},
+    }
+    (root / "pp_stage_pp1_tp0.jsonl").write_text(
+        json.dumps(dict(row, is_warmup=True)) + "\n" + json.dumps(row) + "\n"
+    )
+    (root / "pp_stage_pp0_tp0.jsonl").write_text(json.dumps(dict(row, pp_size=2)))
+    (root / "pp_stage_pp3_tp0.jsonl").symlink_to(root / "pp_stage_pp1_tp0.jsonl")
+    script = Path(app.__file__).with_name("experiment_status.sh")
+    out = subprocess.check_output(
+        ["bash", str(script), "pp4_archive", "53"],
+        env={**os.environ, "HOME": str(tmp_path)},
+        text=True,
+    )
+    assert "num_hidden_layers:48" in out
+    assert "PHASE mixed 1 4300" in out and "TOTAL 2 1 1 1 1 1" in out
+    assert "XYZ" not in out and out.count("TRACE ") == 1

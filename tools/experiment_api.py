@@ -60,7 +60,14 @@ PAIR_TASKS = "tasks/parallel.json"
 COMPARISONS = "tasks/comparisons.json"
 LINK_TASKS = "tasks/hccn_links.json"
 LOG = worker.logger
-ACTIONS = {"smoke", "inventory", "recent_experiments", "live_status", "hccn_links"}
+ACTIONS = {
+    "smoke",
+    "inventory",
+    "recent_experiments",
+    "live_status",
+    "hccn_links",
+    "pp4_archive",
+}
 
 
 def protect(value, decrypt=False):
@@ -174,6 +181,10 @@ def compatible(params, reserved):
 
 def validate_query(params):
     action = params.get("action")
+    if action == "pp4_archive":
+        if params != {"action": "pp4_archive", "host": "53"}:
+            raise ApiError("PP4 archive scan requires host 53 and no options")
+        return
     if action == "hccn_links":
         cards = params.get("cards")
         if (
@@ -992,6 +1003,7 @@ class Monitor:
             "worker_build": "pp-edge-core-2",
             "source_updates": 1,
             "hccn_links": 1,
+            "pp4_archive": 1,
             "plans_waiting": [
                 j["id"]
                 for j in self.plan_jobs
