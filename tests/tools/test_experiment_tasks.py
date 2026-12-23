@@ -1241,6 +1241,35 @@ def test_measure_length_trial():
         vlm.length_trial_source(vlm.canonical_source({path: ("100644", b"x")}), 320)
 
 
+def test_qwen_exact_length_trial():
+    raw = b'{"id":1,"split":"x","source":"text","question":"hi"}\n'
+    assert vlm.extended_rows(raw, [0], tokens=True) == raw
+    assert vlm.extended_rows(raw, [128], tokens=True) == vlm.extended_rows(raw, [2])
+    for n in (1, 2, 63, 64, 65, 127, 128, 129, 3551, 4480):
+        question = json.loads(vlm.extended_rows(raw, [n], tokens=True))["question"]
+        assert question.endswith("hi")
+        assert (
+            len(question)
+            - len(json.loads(vlm.extended_rows(raw, [n // 64]))["question"])
+            == n % 64
+        )
+
+    trial = dict(unit="tokens", chunk=256, warmup=[3000] * 100, eval=[3551] * 150)
+    params = dict(
+        MATRIX,
+        measure_only=True,
+        token_budget=1024,
+        length_trial=trial,
+        pair_lane=1,
+        fixed_output_tokens=32,
+        extra_input_tokens=0,
+    )
+    assert ctl.job(ID, params)["parameters"] == params
+    for invalid in (dict(unit="x"), dict(warmup=[4481] * 100), dict(eval=[True] * 150)):
+        with pytest.raises(ValueError):
+            ctl.job(ID, params | {"length_trial": trial | invalid})
+
+
 def test_single_host_length_trial(tmp_path, monkeypatch):
     params = dict(
         MATRIX,

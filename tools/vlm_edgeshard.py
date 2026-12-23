@@ -190,8 +190,8 @@ def pack_files(files):
     return result.getvalue()
 
 
-def extended_rows(raw, counts=None):
-    """Prepend the specified number of 64-token records per input."""
+def extended_rows(raw, counts=None, *, tokens=False):
+    """Add records measured in 64-token units or exact Qwen2 text tokens."""
     lines = raw.splitlines()
     if counts is None:
         counts = [32] * len(lines)
@@ -202,7 +202,15 @@ def extended_rows(raw, counts=None):
             continue
         row = json.loads(line)
         records = []
-        for i in range(count):
+        # Qwen2 splits decimal digits individually. Pad the numeric station
+        # identifiers evenly, preserving the record values and question.
+        n, tail = divmod(count, 64) if tokens else (count, 0)
+        if not n:
+            # A short numeric header separated from the original question.
+            records.append("0" * (tail - 1) + "\n")
+        zeros, remainder = divmod(tail, n or 1)
+        for i in range(n):
+            width = 3 + zeros + int(i < remainder)
             key = hashlib.sha256(f"{row['id']}:{i}".encode()).digest()
             numbers = [
                 100 + int.from_bytes(key[j : j + 2], "big") % 900
@@ -211,7 +219,7 @@ def extended_rows(raw, counts=None):
             station, count, zone, interval, *readings, archive = numbers
             low, mid, high = sorted(readings)
             records.append(
-                f"Station {station} recorded {count} samples in zone {zone} "
+                f"Station {station:0{width}d} recorded {count} samples in zone {zone} "
                 f"during interval {interval}. The minimum reading was {low} "
                 f"units, the median was {mid} units and the peak was {high} "
                 f"units. The station sent the report to archive {archive}.\n"
@@ -263,8 +271,9 @@ def workload_bundle(blob, budget, extra, lane=None, length_trial=None):
     if length_trial is not None:
         chunk = length_trial["chunk"]
         warm = length_trial["warmup"]
-        train = extended_rows(train, [0] * 500 + warm)
-        sample = extended_rows(sample, length_trial["eval"])
+        exact = length_trial.get("unit") == "tokens"
+        train = extended_rows(train, [0] * 500 + warm, tokens=exact)
+        sample = extended_rows(sample, length_trial["eval"], tokens=exact)
         files["source.tar"], sha = length_trial_source(files["source.tar"], chunk)
         metadata.update(long_prefill_token_threshold=chunk, trial_source_sha256=sha)
     elif extra == 2048:
@@ -336,6 +345,10 @@ def validate_matrix(params):
         raise ValueError("Measurement-only runs require a pinned PP2 matrix")
     if "length_trial" in params:
         trial = params["length_trial"]
+        if not isinstance(trial, dict):
+            raise ValueError("Expected a workload length trial")
+        unit = trial.get("unit", "records")
+        limit = 4480 if unit == "tokens" else 70
         budget = params.get("token_budget")
         if (
             not params.get("measure_only")
@@ -359,14 +372,14 @@ def validate_matrix(params):
             or type(params.get("extra_input_tokens")) is not int
             or mode not in ("pair", "local")
             or params.get("fixed_output_tokens") not in (1, 2, 4, 8, 16, 32)
-            or not isinstance(trial, dict)
-            or set(trial) != {"chunk", "warmup", "eval"}
+            or unit not in ("records", "tokens")
+            or set(trial) - {"unit"} != {"chunk", "warmup", "eval"}
             or type(trial["chunk"]) is not int
             or not 0 <= trial["chunk"] < budget
             or any(
                 not isinstance(trial[part], list)
                 or len(trial[part]) != size
-                or any(type(v) is not int or not 0 <= v <= 70 for v in trial[part])
+                or any(type(v) is not int or not 0 <= v <= limit for v in trial[part])
                 for part, size in (("warmup", 100), ("eval", 150))
             )
         ):
