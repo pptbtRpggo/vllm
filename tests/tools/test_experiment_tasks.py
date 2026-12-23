@@ -3,6 +3,7 @@
 """Offline controller, worker and cleanup checks for project tasks."""
 
 import binascii
+import gzip
 import io
 import json
 import os
@@ -1512,9 +1513,13 @@ def test_read_only_pp4_archive(tmp_path):
     for invalid in [dict(params, host="55"), dict(params, path="/")]:
         with pytest.raises(app.ApiError):
             ctl.job(ID, invalid)
-    root = tmp_path / "vllm_hetero_pp_logs"
-    root.mkdir()
-    (root / "model_config.json").write_text('{"num_hidden_layers":48,"secret":"XYZ"}')
+    root = tmp_path / "hetero_pp_head_20261126_171205_abc123"
+    (root / "start").mkdir(parents=True)
+    plan = {"stages": [{"layers": 12}] * 4}
+    (root / "start/plan.json").write_text(json.dumps(plan))
+    data = root / "profiles/edgeshard_20261126_091303_xx"
+    data.mkdir(parents=True)
+    (data / "model_config.json").write_text('{"num_hidden_layers":48,"secret":"XYZ"}')
     row = {
         "pp_size": 4,
         "num_tokens": 4300,
@@ -1526,17 +1531,18 @@ def test_read_only_pp4_archive(tmp_path):
         "batch_shape": [{"secret": "XYZ"}],
         "layer_compute_ms": {"12": 3},
     }
-    (root / "pp_stage_pp1_tp0.jsonl").write_text(
+    (data / "pp_stage_pp1_tp0.jsonl").write_text(
         json.dumps(dict(row, is_warmup=True)) + "\n" + json.dumps(row) + "\n"
     )
-    (root / "pp_stage_pp0_tp0.jsonl").write_text(json.dumps(dict(row, pp_size=2)))
-    (root / "pp_stage_pp3_tp0.jsonl").symlink_to(root / "pp_stage_pp1_tp0.jsonl")
-    script = Path(app.__file__).with_name("experiment_status.sh")
-    out = subprocess.check_output(
-        ["bash", str(script), "pp4_archive", "53"],
-        env={**os.environ, "HOME": str(tmp_path)},
-        text=True,
-    )
-    assert "num_hidden_layers:48" in out
-    assert "PHASE mixed 1 4300" in out and "TOTAL 2 1 1 1 1 1" in out
-    assert "XYZ" not in out and out.count("TRACE ") == 1
+    (data / "pp_stage_pp3_tp0.jsonl").symlink_to(data / "pp_stage_pp1_tp0.jsonl")
+    script = Path(app.__file__).with_name("experiment_status.sh").read_text()
+    reader = script.split("<<'ARCHIVE'\n")[1].split("\nARCHIVE\n")[0]
+    out = subprocess.check_output([sys.executable, "-I", "-c", reader], cwd=tmp_path)
+    parts = [line.split()[-1] for line in out.splitlines()[1:]]
+    raw = gzip.decompress(b"".join(binascii.a2b_base64(p) for p in parts))
+    info = json.loads(raw)
+    assert b"XYZ" not in raw and not info["errors"]
+    (profile,) = info["profiles"]
+    (stage,) = profile["stages"]
+    assert profile["nl"] == 48 and stage["warm"] == stage["n"] == 1
+    assert stage["rows"][0][1] == 4300

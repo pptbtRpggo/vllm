@@ -7,99 +7,148 @@ export LC_ALL=C
 run=$1 node=$2
 if [[ $run == pp4_archive ]]; then
     [[ $# == 2 && $node == 53 ]] || exit 2
-    # Read only known experiment artifacts. No command lines, prompts or model paths.
-    cd -- "$HOME"
-    shopt -s nullglob
-    roots=()
-    for dir in vllm_hetero_pp_logs vlm-*/results vllm*/output; do
-        [[ -d $dir && ! -L $dir && ! -L ${dir%%/*} ]] || continue
-        [[ $dir =~ ^[a-zA-Z0-9_./-]+$ ]] && roots+=("$dir")
-    done
-    printf 'archive roots=%d default=%s\n' "${#roots[@]}" "$(test -d vllm_hetero_pp_logs && echo yes || echo no)"
-    ((${#roots[@]})) || exit 0
-    # Only numeric timing fields and short schema labels leave the host.
-    find "${roots[@]}" -maxdepth 10 -type f \( -name 'pp_stage_pp?_tp0.jsonl' \
-        -o -name 'pp_manifest_pp?_tp0.json' -o -name 'pp_profile_failure_pp?_tp0.json' \
-        -o -name 'profile_manifest.json' -o -name 'model_config.json' -o -name 'plan.json' \
-        -o -name 'launch.json' -o -name 'recommended_hetero_plan.json' \
-        -o -name 'benchmark*.json' -o -name '*.db' -o -name 'api_ready.json' \
-        -o -name 'profile_exit.json' -o -name 'run.log' -o -name 'server.log' \) \
-        -print0 | (
-        files=0 traces=0 denied=0
-        while IFS= read -r -d '' file; do
-            [[ $file =~ ^[A-Za-z0-9_./:+-]+$ ]] || continue
-            ((files+=1))
-            leaf=${file##*/}
-            if [[ ! -r $file ]]; then
-                ((denied+=1))
+    # Follow the project log export path for image-owned mktemp directories.
+    # Only this user's PP results, with no network, NPU, source or writable mounts.
+    dir=$HOME/vllm_hetero_pp_logs
+    [[ -d $dir && ! -L $dir && $dir != *,* ]] || exit 2
+    image=quay.io/ascend/vllm-ascend:v0.23.0-openeuler
+    timeout 95s docker run --pull=never --rm -i --read-only --network none \
+        --security-opt no-new-privileges --cap-drop ALL --memory 512m --cpus 1 \
+        --mount "type=bind,src=$dir,dst=/logs,readonly" --workdir /logs \
+        --entrypoint python "$image" -I -B -S - <<'ARCHIVE'
+import base64
+import collections
+import gzip
+import hashlib
+import json
+import math
+import re
+from pathlib import Path
+
+root = Path.cwd()
+errors = collections.Counter()
+profiles = []
+starts = []
+def safe(p):
+    return not any(a.is_symlink() for a in (p, *p.parents)) and p.is_file()
+
+def read(p):
+    try:
+        if safe(p) and p.stat().st_size < 8000000:
+            result = json.loads(p.read_bytes())
+            if isinstance(result, dict):
+                return result
+    except (ValueError, OSError) as exc:
+        errors[type(exc).__name__] += 1
+    return {}
+
+def num(v):
+    if type(v) in (int, float) and math.isfinite(v):
+        return v
+
+def label(v):
+    return v if isinstance(v, str) and re.fullmatch(r"[a-zA-Z0-9_./-]{1,45}",v) else None
+
+def fields(d, names):
+    return [num(d.get(k)) for k in names.split()]
+
+def sample(row):
+    shape = row.get("batch_shape") or []
+    layers = row.get("layer_compute_ms") or {}
+    ack = row.get("send_ack") or {}
+    receive = row.get("recv_ack") or {}
+    return [
+        *fields(row, "step num_tokens num_reqs num_ctx_tokens num_generation_tokens compute_ms non_layer_compute_ms send_ms recv_ms send_bytes recv_bytes start_layer end_layer"),
+        hashlib.sha256(str(row["batch_id"]).encode()).hexdigest()[:16] if row.get("batch_id") else None,
+        [fields(z,"query_tokens context_tokens prompt_tokens") for z in shape],
+        [num(v) for v in layers.values()],
+        *fields(ack, "start_ns end_ns"),
+        ack.get("done_received") is True and ack.get("ready_received") is True,
+        receive.get("done_sent") is True and receive.get("ready_sent") is True,
+        *fields(row,"send_start_ns send_end_ns recv_start_ns recv_end_ns"),
+    ]
+
+def stage(p, rank):
+    f = p / ("pp_stage_pp%d_tp0.jsonl" % rank)
+    if not safe(f):
+        return
+    manifest = read(p / ("pp_manifest_pp%d_tp0.json" % rank))
+    out = dict(rank=rank, complete=manifest.get("complete") is True, rows=[],
+               device=label(manifest.get("identity",{}).get("device_name")),
+               transport=label(manifest.get("transport")), warm=0, n=0, skipped=0, decode=0, mixed=0, max_tokens=0)
+    with f.open("rb") as stream:
+        for i, line in enumerate(stream):
+            if i >= 16000:
+                out["capped"] = True
+                break
+            try:
+                row = json.loads(line)
+                if row.get("is_warmup"):
+                    out["warm"] += 1
+                    continue
+                if row.get("pp_size",4)!=4 or row.get("pp_rank",rank)!=rank:
+                    out["skipped"] += 1
+                    continue
+                out["n"] += 1
+                out["max_tokens"] = max(out["max_tokens"], num(row.get("num_tokens")) or 0)
+                if row.get("num_generation_tokens") and row.get("num_ctx_tokens") == 0:
+                    out["decode"] += 1
+                    if out["decode"] > 12:
+                        continue
+                elif row.get("num_generation_tokens") and row.get("num_ctx_tokens"):
+                    out["mixed"] += 1
+                if len(out["rows"]) < 192:
+                    out["rows"].append(sample(row))
+            except (ValueError, AttributeError, TypeError) as exc:
+                errors[type(exc).__name__] += 1
+                out["skipped"] += 1
+    return out
+
+for run in sorted(root.glob("hetero_pp_head_*")):
+    if not re.fullmatch(r"hetero_pp_head_\d{8}_\d{6}_[a-zA-Z0-9]+", run.name) or run.is_symlink():
+        continue
+    try:
+        start = run / "start"
+        plan = read(start / "plan.json")
+        launch = read(start / "launch.json")
+        stages = plan.get("stages") or launch.get("plan",{}).get("stages") or []
+        if len(stages) != 4:
+            continue
+        exit_info = read(start / "profile_exit.json")
+        entry = dict(run=run.name, layers=[num(z.get("layers")) for z in stages],
+                     soc=[label(z.get("soc")) for z in stages],
+                     fractions=[label(z.get("npu_core_fraction")) for z in stages],
+                     transport=label(launch.get("transport")), ready=safe(start/"api_ready.json"),
+                     exit=num(exit_info.get("returncode")), failure=safe(start/"failure.json"))
+        starts.append(entry)
+        parent = run / "profiles"
+        if parent.is_symlink() or not parent.is_dir():
+            continue
+        for p in sorted(parent.glob("edgeshard_*")):
+            if p.is_symlink() or not re.fullmatch(r"edgeshard_[a-zA-Z0-9_]+",p.name):
                 continue
-            fi
-            case $leaf in
-                pp_stage_pp?_tp0.jsonl)
-                    ((traces+=1))
-                    # Reject two-stage runs on the first row. Keep the sample count
-                    # even if the optional bounded per-batch preview fills up.
-                    awk -v path="$file" '
-                    function field(k, t) {
-                        if (!match($0, "\"" k "\"[ \t]*:[ \t]*\"?[0-9a-zA-Z._/-]+"))
-                            return "-"
-                        t=substr($0,RSTART,RLENGTH)
-                        sub(/^[^:]+:[ \t]*"?/,"",t)
-                        return t
-                    }
-                    NR==1 {
-                        if(field("pp_size")=="2") exit
-                        print "TRACE",path,field("pp_size"),field("transport"),
-                            field("start_layer"),field("end_layer"),substr(field("trace_session"),1,12)
-                        keep=1
-                    }
-                    keep {
-                        if(field("is_warmup")=="true"){warm++;next}
-                        t=field("num_tokens")+0
-                        p=field("num_ctx_tokens")
-                        d=field("num_generation_tokens")
-                        kind=(p=="-"||d=="-")?"unknown":(p+0>0?(d+0>0?"mixed":"prefill"):"decode")
-                        n[kind]++
-                        if(t>big[kind]) big[kind]=t
-                        if ($0 ~ /"batch_shape" *: *\[\{/) shape++
-                        if ($0 ~ /"layer_compute_ms" *: *\{"[0-9]/) layers++
-                        if (field("compute_ms")+0>0) calc++
-                        if (field("send_ms")+0>0) send++
-                        if (n[kind]<=96 && (kind!="decode" || n[kind]<=3))
-                            print "B",field("step"),substr(field("batch_id"),1,14),kind,t,p,d,
-                                field("num_reqs"),field("compute_ms"),field("send_ms"),
-                                field("send_bytes"),field("recv_ms")
-                    }
-                    END {if(keep) {
-                        print "TOTAL",NR,warm+0,shape+0,layers+0,calc+0,send+0
-                        for(k in n) print "PHASE",k,n[k],big[k]+0
-                    }}' "$file" || echo 'unreadable trace'
-                    ;;
-                profile_manifest.json|model_config.json|plan.json|launch.json|recommended_hetero_plan.json|pp_manifest_pp?_tp0.json)
-                    awk -v path="$file" '
-                    /"(pp_size|pipeline_parallel_size|transport|num_hidden_layers|model_type|device_name|npu_core_fraction|max_num_batched_tokens|complete|num_layers|layers|num_layers_per_stage|record_count|measured_records|returncode|profile_and_planning_completed)"/ {
-                        while(match($0,/"(pp_size|pipeline_parallel_size|transport|num_hidden_layers|model_type|device_name|npu_core_fraction|max_num_batched_tokens|complete|num_layers|layers|num_layers_per_stage|record_count|measured_records|returncode|profile_and_planning_completed)" *: *"?[0-9A-Za-z._\/-]+/)) {
-                            s=substr($0,RSTART,RLENGTH)
-                            $0=substr($0,RSTART+RLENGTH)
-                            gsub(/[ "]/,"",s)
-                            if(s~/^(pp_size|pipeline_parallel_size):2$/) {v="";exit}
-                            if(length(s)<60 && (!seen[s]++ || s~/^(npu_core_fraction|layers|num_layers):/))
-                                v=v " " s
-                        }
-                    }
-                    END {if(v!="" && v!~/(pp_size|pipeline_parallel_size):2( |$)/) print "META",path,substr(v,1,450)}' "$file" || :
-                    ;;
-                *) printf 'FILE %s\n' "$file" ;;
-            esac
-        done
-        printf 'FOUND files=%d traces=%d unreadable=%d\n' "$files" "$traces" "$denied"
-    ) | awk '
-        /^FILE / {n=split($2,a,"/");tot[a[n]]++;if(tot[a[n]]>3)next}
-        /^B / {if(++b>1800)next}
-        /^META / && /\/model_config.json/ && !/num_hidden_layers:48/ {next}
-        /^META / && /^META vlm-/ && !/(pp_size:4|pipeline_parallel_size:4|num_hidden_layers:48)/ {next}
-        {print}
-        END {for(k in tot) print "FILES",k,tot[k];print "preview_rows",b+0}'
+            m = read(p/"profile_manifest.json")
+            config = read(p/"model_config.json")
+            engine = m.get("engine_config") or read(p/"engine_args.json")
+            prof = dict(run=run.name, name=p.name, complete=m.get("complete") is True,
+                        model=label(config.get("model_type")), nl=num(config.get("num_hidden_layers")),
+                        budget=num(engine.get("max_num_batched_tokens")), ack=label(m.get("comm_timing")),
+                        clients=safe(p/"ttft_calibration_clients.json"), stages=[],
+                        files=[f.name for f in p.iterdir() if re.fullmatch(r"(pp_|profile_|latency_|recommended_|ttft_)[a-zA-Z0-9_]+\.jsonl?",f.name)][:28])
+            profiles.append(prof)
+            for rank in range(4):
+                item = stage(p,rank)
+                if item is not None:
+                    prof["stages"].append(item)
+    except (ValueError, AttributeError, OSError, TypeError) as exc:
+        errors[type(exc).__name__] += 1
+
+payload = json.dumps(dict(starts=starts,profiles=profiles,errors=errors),separators=(",",":"),allow_nan=False).encode()
+data = gzip.compress(payload)
+print("PP4",len(starts),len(profiles),len(data),hashlib.sha256(data).hexdigest())
+for i in range(0,len(data),1800):
+    print("NUM",i,base64.b64encode(data[i:i+1800]).decode())
+ARCHIVE
     exit 0
 fi
 if [[ $run == links ]]; then
