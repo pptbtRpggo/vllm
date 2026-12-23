@@ -1538,7 +1538,7 @@ def test_read_only_pp4_archive(tmp_path):
     script = Path(app.__file__).with_name("experiment_status.sh").read_text()
     reader = script.split("<<'ARCHIVE'\n")[1].split("\nARCHIVE\n")[0]
     out = subprocess.check_output([sys.executable, "-I", "-c", reader], cwd=tmp_path)
-    parts = [line.split()[-1] for line in out.splitlines()[1:]]
+    parts = [line.split()[-1] for line in out.splitlines()[2:]]
     raw = gzip.decompress(b"".join(binascii.a2b_base64(p) for p in parts))
     info = json.loads(raw)
     assert b"XYZ" not in raw and not info["errors"]

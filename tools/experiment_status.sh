@@ -13,7 +13,7 @@ if [[ $run == pp4_archive ]]; then
     [[ -d $dir && ! -L $dir && $dir != *,* ]] || exit 2
     image=quay.io/ascend/vllm-ascend:v0.23.0-openeuler
     timeout 95s docker run --pull=never --rm -i --read-only --network none \
-        --security-opt no-new-privileges --cap-drop ALL --memory 512m --cpus 1 \
+        --security-opt no-new-privileges --memory 512m --cpus 1 \
         --mount "type=bind,src=$dir,dst=/logs,readonly" --workdir /logs \
         --entrypoint python "$image" -I -B -S - <<'ARCHIVE'
 import base64
@@ -52,6 +52,19 @@ def label(v):
 def fields(d, names):
     return [num(d.get(k)) for k in names.split()]
 
+def token(v):
+    return hashlib.sha256(str(v).encode()).hexdigest()[:20] if v else None
+
+def receipt(ack):
+    if not ack:
+        return None
+    identity = ack.get("identity") or {}
+    return [
+        token(identity.get("session")),token(identity.get("batch_id")),
+        *fields(identity, "step src_rank dst_rank payload_bytes"),
+        *fields(ack, "protocol ready_start_ns ready_end_ns data_ready_ns done_start_ns done_end_ns"),
+    ]
+
 def sample(row):
     shape = row.get("batch_shape") or []
     layers = row.get("layer_compute_ms") or {}
@@ -59,13 +72,19 @@ def sample(row):
     receive = row.get("recv_ack") or {}
     return [
         *fields(row, "step num_tokens num_reqs num_ctx_tokens num_generation_tokens compute_ms non_layer_compute_ms send_ms recv_ms send_bytes recv_bytes start_layer end_layer"),
-        hashlib.sha256(str(row["batch_id"]).encode()).hexdigest()[:16] if row.get("batch_id") else None,
+        token(row.get("batch_id")),
         [fields(z,"query_tokens context_tokens prompt_tokens") for z in shape],
         [num(v) for v in layers.values()],
         *fields(ack, "start_ns end_ns"),
         ack.get("done_received") is True and ack.get("ready_received") is True,
         receive.get("done_sent") is True and receive.get("ready_sent") is True,
         *fields(row,"send_start_ns send_end_ns recv_start_ns recv_end_ns"),
+        token(row.get("clock_domain")),token(row.get("trace_session")),
+        label(row.get("comm_timing")),num(row.get("comm_scale",1)),num(row.get("tp_size",1)),
+        receipt(ack),receipt(receive),num(row.get("comm_delay_ms")),
+        num(row.get("execute_compute_ms")),num(row.get("sample_compute_ms")),
+        *fields(row,"embedding_ms final_norm_ms lm_head_ms"),
+        *fields(row,"num_ctx_requests num_generation_requests"),
     ]
 
 def stage(p, rank):
@@ -104,7 +123,10 @@ def stage(p, rank):
                 out["skipped"] += 1
     return out
 
-for run in sorted(root.glob("hetero_pp_head_*")):
+# Path.glob alone can silently hide permission failures.
+roots = sorted(p for p in root.iterdir() if p.name.startswith("hetero_pp_head_"))
+print("ROOTS",len(roots))
+for run in roots:
     if not re.fullmatch(r"hetero_pp_head_\d{8}_\d{6}_[a-zA-Z0-9]+", run.name) or run.is_symlink():
         continue
     try:
@@ -112,10 +134,14 @@ for run in sorted(root.glob("hetero_pp_head_*")):
         plan = read(start / "plan.json")
         launch = read(start / "launch.json")
         stages = plan.get("stages") or launch.get("plan",{}).get("stages") or []
+        if not stages:
+            errors["missing_plan"] += 1
         if len(stages) != 4:
             continue
         exit_info = read(start / "profile_exit.json")
-        entry = dict(run=run.name, layers=[num(z.get("layers")) for z in stages],
+        entry = dict(run=run.name, hosts=len({z.get("node_ip") for z in stages}),
+                     cross=[i for i in range(3) if stages[i].get("node_ip")!=stages[i+1].get("node_ip")],
+                     layers=[num(z.get("layers")) for z in stages],
                      soc=[label(z.get("soc")) for z in stages],
                      fractions=[label(z.get("npu_core_fraction")) for z in stages],
                      transport=label(launch.get("transport")), ready=safe(start/"api_ready.json"),
@@ -124,8 +150,8 @@ for run in sorted(root.glob("hetero_pp_head_*")):
         parent = run / "profiles"
         if parent.is_symlink() or not parent.is_dir():
             continue
-        for p in sorted(parent.glob("edgeshard_*")):
-            if p.is_symlink() or not re.fullmatch(r"edgeshard_[a-zA-Z0-9_]+",p.name):
+        for p in sorted(parent.iterdir()):
+            if p.is_symlink() or not p.is_dir() or not re.fullmatch(r"[a-zA-Z0-9_-]+",p.name):
                 continue
             m = read(p/"profile_manifest.json")
             config = read(p/"model_config.json")
@@ -136,6 +162,10 @@ for run in sorted(root.glob("hetero_pp_head_*")):
                         clients=safe(p/"ttft_calibration_clients.json"), stages=[],
                         files=[f.name for f in p.iterdir() if re.fullmatch(r"(pp_|profile_|latency_|recommended_|ttft_)[a-zA-Z0-9_]+\.jsonl?",f.name)][:28])
             profiles.append(prof)
+            if not safe(p/"pp_stage_pp0_tp0.jsonl"):
+                sub = [v for v in p.iterdir() if not v.is_symlink() and safe(v/"pp_stage_pp0_tp0.jsonl")]
+                if len(sub) == 1:
+                    p = sub[0]
             for rank in range(4):
                 item = stage(p,rank)
                 if item is not None:
@@ -143,6 +173,8 @@ for run in sorted(root.glob("hetero_pp_head_*")):
     except (ValueError, AttributeError, OSError, TypeError) as exc:
         errors[type(exc).__name__] += 1
 
+if not starts:
+    raise RuntimeError("No PP4 launches found in project log mount: " + str(errors))
 payload = json.dumps(dict(starts=starts,profiles=profiles,errors=errors),separators=(",",":"),allow_nan=False).encode()
 data = gzip.compress(payload)
 print("PP4",len(starts),len(profiles),len(data),hashlib.sha256(data).hexdigest())
