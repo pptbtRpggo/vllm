@@ -1391,3 +1391,74 @@ def test_single_host_length_trial(tmp_path, monkeypatch):
     ]
     assert measured == [("local", "split-14-14", 16), ("local", "split-27-1", 24)]
     assert exp.recommendations["latency"] == [27, 1]
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_recover_equal_profile_never_repeats_benchmarks(
+    tmp_path, monkeypatch, complete
+):
+    parent = "job-plan-local-001"
+    params = dict(
+        MATRIX,
+        topology="local",
+        local_host="55",
+        devices={"55": [6, 7]},
+        measure_only=True,
+        token_budget=16384,
+        extra_input_tokens=0,
+        fixed_output_tokens=32,
+        core_fractions="1/6,1/14",
+        length_trial=dict(chunk=0, eval=[0] * 150, warmup=[0] * 100),
+        runs=[],
+        profile_after=True,
+        recover_profile_from=parent,
+    )
+    assert ctl.job(ID, params)["parameters"] == params
+    for invalid in (
+        dict(runs=MATRIX["runs"]),
+        dict(profile_after=False),
+        dict(recover_profile_from="../other"),
+    ):
+        with pytest.raises(ValueError):
+            ctl.job(ID, params | invalid)
+    exp = vlm.Experiment(tmp_path, "53", "55")
+    exp.workload = dict(token_budget=16384)
+    (tmp_path / parent).mkdir()
+    record = dict(
+        job_id=parent,
+        phase="failed",
+        failed_step="local-profile-14-14-profiling",
+        run="vlm-123456abcdef",
+        head="55",
+        source=exp.source,
+        npus={"local": {"55": "6,7"}},
+        core_fractions="1/6,1/14",
+        token_budget=16384,
+    )
+    old = tmp_path / parent / "experiment.json"
+    old.write_text(json.dumps(record))
+    sequence = []
+
+    @contextmanager
+    def launch(mode, action, split=vlm.EQUAL):
+        sequence.append((mode, action, split))
+        yield
+
+    def read(path, *args, **kwargs):
+        if path.name == "previous-profile.tar.gz" and not complete:
+            raise ValueError("missing profile_exit.json")
+        return "27,1", "a" * 64
+
+    monkeypatch.setattr(exp, "select_devices", lambda host, mode, ids: ids)
+    monkeypatch.setattr(exp, "node", lambda *a, **k: None)
+    monkeypatch.setattr(exp, "remote", lambda *a, **k: b"archive")
+    monkeypatch.setattr(exp, "archive", lambda *a, **k: None)
+    monkeypatch.setattr(exp, "running", launch)
+    monkeypatch.setattr(vlm, "read_profile", read)
+    exp.matrix(params)
+    assert sequence == ([] if complete else [("local", "profile", "14,14")])
+    assert exp.recommendations["latency"] == [27, 1]
+    assert bool(exp.comparison_info.get("recovered_from")) is complete
+    old.write_text(json.dumps(record | {"core_fractions": "1/7,1/14"}))
+    with pytest.raises(ValueError, match="Mismatched"):
+        exp.matrix(params)

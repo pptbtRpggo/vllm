@@ -12,7 +12,7 @@ import secrets
 import subprocess
 import tarfile
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from itertools import product
 from pathlib import Path
 
@@ -361,6 +361,13 @@ def validate_matrix(params):
         params["profile_after"] is not True or not local_trial
     ):
         raise ValueError("Post-run profiling requires a local length trial")
+    if "recover_profile_from" in params and (
+        not params.get("profile_after")
+        or runs != []
+        or not valid_parent(params["recover_profile_from"])
+        or not params["recover_profile_from"].startswith("job-plan-")
+    ):
+        raise ValueError("Expected a failed profile parent and no benchmark runs")
     # Replay an already profiled plan without adding newly ranked partitions.
     if "measure_only" in params and (
         params["measure_only"] is not True
@@ -455,7 +462,7 @@ def validate_matrix(params):
         or params.get("eval_count") != 150
         or type(params["eval_count"]) is not int
         or not isinstance(runs, list)
-        or not runs
+        or (not runs and "recover_profile_from" not in params)
     ):
         raise ValueError("Expected a local or paired 150-sample experiment")
     if "devices" in params:
@@ -563,6 +570,7 @@ def validate_job(job):
                 "pair_lane",
                 "measure_only",
                 "profile_after",
+                "recover_profile_from",
                 "length_trial",
                 "compare_edgeshard",
                 "link_candidates",
@@ -1620,11 +1628,64 @@ class Experiment:
                 return self.run_matrix(params, mode, hosts, selected)
         return self.run_matrix(params, mode, hosts, devices)
 
+    def recover_profile(self, parent):
+        """Check for a completed trace after a local profiling interruption."""
+        record = json.loads((self.out.parent / parent / "experiment.json").read_bytes())
+        run = record["run"]
+        if (
+            record["job_id"] != parent
+            or record["phase"] != "failed"
+            or record["failed_step"] != "local-profile-14-14-profiling"
+            or not run.startswith("vlm-")
+            or not lower_hex(run[4:], 12)
+            or record["source"] != self.source
+            or record["head"] != self.head
+            or record["npus"] != self.devices
+            or record["core_fractions"] != self.core_fractions
+            or not self.workload
+            or any(record.get(k) != v for k, v in self.workload.items())
+        ):
+            raise ValueError("Mismatched profile recovery parent")
+        self.status("checking-previous-profile", parent=parent)
+        path = self.work / "previous-profile.tar.gz"
+        raw = self.remote(
+            self.head,
+            f"cd {run} && bash node.sh export {self.head} local profile-14-14",
+            600,
+        )
+        path.write_bytes(raw)
+        try:
+            split, _ = read_profile(
+                path,
+                "local",
+                hashlib.sha256(raw).hexdigest(),
+                self.core_fractions,
+                head=self.head,
+                settings=self.workload,
+            )
+        except (KeyError, ValueError, tarfile.TarError) as exc:
+            print("Previous profile incomplete:", type(exc).__name__, flush=True)
+            return None
+        self.publish(f"local-profile-{self.head}.tar.gz", raw)
+        self.comparison_info["recovered_from"] = parent
+        return split
+
     def run_matrix(self, params, mode, hosts, devices):
         self.core_fractions = params.get("core_fractions", DEFAULT_CORES)
         runs = params["runs"]
         self.status("matrix-checking", runs=runs)
         self.devices[mode] = {}
+        if "recover_profile_from" in params:
+            for attempt in range(21):
+                self.check_cancel()
+                try:
+                    self.node(self.head, mode, "check", timeout=40)
+                    break
+                except subprocess.CalledProcessError:
+                    if attempt == 20:
+                        raise
+                    self.status("waiting-for-host-check", attempt=attempt + 1)
+                    time.sleep(25)
         for host in hosts:
             self.check_cancel()
             cards = ",".join(map(str, devices[host])) if devices else None
@@ -1641,7 +1702,7 @@ class Experiment:
             if not runs:
                 self.status("finished", unverified=[], runs=[])
                 return
-        with self.running("local", "client"):
+        with self.running("local", "client") if runs else nullcontext():
             for run in runs:
                 split = ",".join(map(str, run["layers"]))
                 suffix = split.replace(",", "-")
@@ -1656,7 +1717,13 @@ class Experiment:
                         f"{mode}-{label}-service",
                         f"results/{mode}/serve-{suffix}",
                     )
-        if params.get("profile_after"):
+        recovered = None
+        if "recover_profile_from" in params:
+            self.plans[mode] = EQUAL
+            recovered = self.recover_profile(params["recover_profile_from"])
+        if recovered:
+            self.recommendations["latency"] = [int(x) for x in recovered.split(",")]
+        elif params.get("profile_after"):
             # Profile separately so instrumentation cannot affect the timed runs.
             self.plans[mode] = EQUAL
             self.node(self.head, mode, "wait-ports", timeout=160)
