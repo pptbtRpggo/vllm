@@ -512,13 +512,53 @@ esac
     )
     assert proc.returncode == 1, proc.stderr
     assert (tmp_path / "calls").read_text().splitlines() == [
-        f"-i {n} -link -g" for n in (2, 4, 7)
+        "-i 2 -link -g",
+        "-i 4 -link -g",
+        "-i 7 -link -g",
+        "-i 7 -speed -g",
     ]
     assert "link status: DOWN" in proc.stdout
     assert "device error" in proc.stdout
     assert "card=4 rc=13" in proc.stdout
     assert "link status: UP" in proc.stdout
     assert "card=7 rc=0" in proc.stdout
+
+
+def test_hccn_speed_only_for_up_links(tmp_path):
+    script = Path(app.__file__).with_name("experiment_status.sh")
+    for name, body in {
+        "timeout": 'shift 3; exec "$@"',
+        "hccn_tool": """
+echo "$@" >> calls
+case "$2 $3" in
+    "0 -link") echo "link status: DOWN" ;;
+    "1 -link"|"3 -link") echo "link status: UP" ;;
+    "1 -speed") echo "Speed:100000 Mb/s" ;;
+    "3 -speed") exit 9 ;;
+    *) exit 13 ;;
+esac
+""",
+    }.items():
+        path = tmp_path / name
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o700)
+    out = subprocess.check_output(
+        ["bash", str(script), "links", "55", "0,1,3"],
+        cwd=tmp_path,
+        env=dict(os.environ, PATH=str(tmp_path) + os.pathsep + os.environ["PATH"]),
+        text=True,
+    )
+    assert (tmp_path / "calls").read_text().splitlines() == [
+        "-i 0 -link -g",
+        "-i 1 -link -g",
+        "-i 1 -speed -g",
+        "-i 3 -link -g",
+        "-i 3 -speed -g",
+    ]
+    assert "Speed:100000 Mb/s" in out
+    assert "<<< speed_card=1 rc=0" in out
+    assert "<<< card=3 rc=0" in out
+    assert "<<< speed_card=3 rc=9" in out
 
 
 def test_local_ttft_55_no_second_host_or_duplicate_cases(tmp_path, monkeypatch):

@@ -15,9 +15,18 @@ if [[ $run == links ]]; then
     for card in "${cards[@]}"; do
         printf '>>> hccn_tool -i %s -link -g\n' "$card"
         rc=0
-        timeout -k 2s 6s "$tool" -i "$card" -link -g </dev/null 2>&1 || rc=$?
-        printf '\n<<< card=%s rc=%s\n' "$card" "$rc"
-        if ((rc)); then failed=1; fi
+        link=$(timeout -k 2s 6s "$tool" -i "$card" -link -g </dev/null 2>&1) || rc=$?
+        printf '%s\n<<< card=%s rc=%s\n' "$link" "$card" "$rc"
+        if ((rc)); then
+            failed=1
+            continue
+        fi
+        # Preserve the link result even if this driver cannot report speed.
+        if grep -Eiq '^[[:space:]]*link[ _]*status[[:space:]]*:[[:space:]]*up[[:space:]]*$' <<< "$link"; then
+            printf '>>> hccn_tool -i %s -speed -g\n' "$card"
+            timeout -k 1s 2s "$tool" -i "$card" -speed -g </dev/null 2>&1 || rc=$?
+            printf '\n<<< speed_card=%s rc=%s\n' "$card" "$rc"
+        fi
     done
     exit "$failed"
 fi
