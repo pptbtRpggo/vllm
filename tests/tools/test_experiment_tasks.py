@@ -1270,6 +1270,34 @@ def test_qwen_exact_length_trial():
             ctl.job(ID, params | {"length_trial": trial | invalid})
 
 
+def test_frozen_sow_eval_order(monkeypatch):
+    indices = list(range(399, 249, -1))
+    trial = dict(unit="tokens", chunk=0, warmup=[0] * 100, eval=[0] * 150)
+    params = dict(
+        MATRIX,
+        measure_only=True,
+        token_budget=16384,
+        length_trial=trial | dict(eval_indices=indices),
+        pair_lane=1,
+        fixed_output_tokens=32,
+        extra_input_tokens=0,
+    )
+    assert ctl.job(ID, params)["parameters"] == params
+    for bad in (
+        None,
+        indices[:-1],
+        [0] * 150,
+        *([v] + indices[1:] for v in (-1, 400, True)),
+    ):
+        with pytest.raises(ValueError):
+            ctl.job(ID, params | {"length_trial": trial | dict(eval_indices=bad)})
+    lines = [json.dumps({"id": i}).encode() for i in range(400)]
+    monkeypatch.setattr(vlm, "eval_lines", lambda _: lines)
+    raw, ids = vlm.sample_150(b"", indices)
+    assert ids == indices
+    assert raw.splitlines() == [lines[i] for i in indices]
+
+
 def test_single_host_length_trial(tmp_path, monkeypatch):
     params = dict(
         MATRIX,

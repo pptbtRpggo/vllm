@@ -44,15 +44,36 @@ CORE_PAIRS = (DEFAULT_CORES, "1/4,1/14")
 SAMPLE_SHA = "a5144ae3562c1b0ff1351bb5c2c68002b392a69b49e375dbc5e77fd7b9e21bb8"
 
 
-def sample_150(source):
-    """Freeze one stratified sample without replacement in original row order."""
+def eval_lines(source):
+    """Read evaluation rows only from the pinned SOW source."""
     with tarfile.open(fileobj=io.BytesIO(source), mode="r:") as archive:
         path = f"{ENTRY}/data/mixed_v2/eval_400.jsonl"
         raw = archive.extractfile(path).read()
     if hashlib.sha256(raw).hexdigest() != HASHES["eval_400.jsonl"]:
         raise ValueError("Wrong 400-row source")
-    lines = raw.splitlines()
+    return raw.splitlines()
+
+
+def validate_eval_indices(indices):
+    if (
+        not isinstance(indices, list)
+        or len(indices) != 150
+        or any(type(i) is not int or not 0 <= i < 400 for i in indices)
+        or len(set(indices)) != 150
+    ):
+        raise ValueError("Expected 150 distinct zero-based SOW evaluation indices")
+
+
+def sample_150(source, indices=None):
+    """Replay an ordered selection or use the original stratified sample."""
+    lines = eval_lines(source)
     rows = [json.loads(line) for line in lines]
+    if indices is not None:
+        validate_eval_indices(indices)
+        return (
+            b"".join(lines[i] + b"\n" for i in indices),
+            [rows[i]["id"] for i in indices],
+        )
     rng = random.Random(42)
     chosen = []
     for name, count in (
@@ -269,6 +290,10 @@ def workload_bundle(blob, budget, extra, lane=None, length_trial=None):
         raise ValueError("Unexpected base dataset")
     metadata = {}
     if length_trial is not None:
+        if "eval_indices" in length_trial:
+            sample, ids = sample_150(files["source.tar"], length_trial["eval_indices"])
+            files["eval_150.jsonl"] = sample
+            files["sample_ids.json"] = json.dumps(ids).encode()
         chunk = length_trial["chunk"]
         warm = length_trial["warmup"]
         exact = length_trial.get("unit") == "tokens"
@@ -295,7 +320,7 @@ def workload_bundle(blob, budget, extra, lane=None, length_trial=None):
         max_model_len=4608,
         kv_blocks=3456,
         train_sha256=train_sha,
-        base_eval_sha256=SAMPLE_SHA,
+        base_eval_sha256=hashlib.sha256(files["eval_150.jsonl"]).hexdigest(),
         eval_sha256=eval_sha,
     )
 
@@ -373,7 +398,7 @@ def validate_matrix(params):
             or mode not in ("pair", "local")
             or params.get("fixed_output_tokens") not in (1, 2, 4, 8, 16, 32)
             or unit not in ("records", "tokens")
-            or set(trial) - {"unit"} != {"chunk", "warmup", "eval"}
+            or set(trial) - {"unit", "eval_indices"} != {"chunk", "warmup", "eval"}
             or type(trial["chunk"]) is not int
             or not 0 <= trial["chunk"] < budget
             or any(
@@ -384,6 +409,8 @@ def validate_matrix(params):
             )
         ):
             raise ValueError("Invalid PP2 input length trial")
+        if "eval_indices" in trial:
+            validate_eval_indices(trial["eval_indices"])
     elif ("token_budget" in params or "extra_input_tokens" in params) and (
         mode != "pair"
         or not (params.get("ttft") or params.get("measure_only"))
@@ -1678,7 +1705,10 @@ class Experiment:
                 )
             else:
                 blob = package(self) if bundle is None else bundle
-            if self.eval_count == 150:
+            custom = stage == "matrix" and "eval_indices" in resume.get(
+                "length_trial", {}
+            )
+            if self.eval_count == 150 and not custom:
                 with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as pkg:
                     sample = pkg.extractfile("eval_150.jsonl").read()
                     if hashlib.sha256(sample).hexdigest() != SAMPLE_SHA:
@@ -1696,6 +1726,12 @@ class Experiment:
                     self.pair_lane,
                     resume.get("length_trial"),
                 )
+                if custom:
+                    with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as pkg:
+                        self.status(
+                            "fixed-sample",
+                            ids=json.load(pkg.extractfile("sample_ids.json")),
+                        )
                 self.status("workload-ready")
             for host in ("53", "55") if "pair" in modes else (self.head,):
                 self.check_cancel()
