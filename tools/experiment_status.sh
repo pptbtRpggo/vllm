@@ -5,6 +5,41 @@
 set -euo pipefail
 export LC_ALL=C
 run=$1 node=$2
+if [[ $run == pp3_inventory ]]; then
+    [[ $# == 2 && $node =~ ^(53|55|63)$ ]] || exit 2
+    echo "PP3 node=$node"
+    ip -o -4 addr show | awk '$4 ~ /^(141\.147\.135\.|192\.168\.(23|24)\.)/ {print $2, $4}'
+    for nic in enp61s0f0 enp61s0f3 enp189s0f2; do
+        if [[ -r /sys/class/net/$nic/speed ]]; then
+            echo "$nic speed=$(cat /sys/class/net/$nic/speed || :)"
+        fi
+    done
+    case $node in
+        53) peers="192.168.23.29 192.168.24.35" ;;
+        55) peers=192.168.23.28 ;;
+        63) peers=192.168.24.25 ;;
+    esac
+    for peer in $peers; do ip -4 route get "$peer" || :; done
+    grep -Ei '^(version|package_version)=' /usr/local/Ascend/driver/version.info || :
+    for f in /dev/davinci[0-9]*; do [[ ! -c "$f" ]] || echo "$f"; done
+    timeout 6s docker images --format '{{.Repository}}:{{.Tag}}' |
+        grep -Ei 'vllm-ascend:v?0\.23' || :
+    for dir in /home/models /ssd1/models; do
+        f=$dir/Qwen2.5-7B-Instruct/config.json
+        if [[ -r "$f" ]]; then sha256sum "$f"; fi
+    done
+    limit=15
+    if [[ $node == 63 ]]; then limit=65; fi
+    command -v npu-smi || exit 3
+    timeout -k 3s "${limit}s" npu-smi info && exit 0
+    rc=$?
+    echo "npu-smi info rc=$rc after limit=${limit}s"
+    if [[ $node == 63 ]]; then
+        timeout -k 2s 8s npu-smi info -l || echo "npu-smi list rc=$?"
+        timeout -k 2s 8s npu-smi info -t health -i 7 || echo "NPU 7 health rc=$?"
+    fi
+    exit "$rc"
+fi
 if [[ $run == pp4_network ]]; then
     [[ $# == 3 && $node =~ ^(53|55)$ && $3 =~ ^(listen|pinned|connect)$ ]] || exit 2
     local_ip=192.168.23.28 peer=192.168.23.29

@@ -198,6 +198,11 @@ switch ($Job.parameters.action) {
             if ($Recent) {
                 $Activity | & $Ssh @Options $Login $RemoteProbe
             }
+            elseif ($Job.parameters.host -cin @("53", "55", "63")) {
+                $Node = $Job.parameters.host
+                $Inventory = Get-Content -LiteralPath (Join-Path $PSScriptRoot "experiment_status.sh") -Encoding ASCII
+                $Inventory | & $Ssh @Options $Login "tr -d '\015' | timeout -k 3s 110s bash -s -- pp3_inventory $Node"
+            }
             else {
                 & $Ssh -n @Options $Login $Probe
             }

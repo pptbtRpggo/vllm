@@ -453,6 +453,26 @@ def test_selected_inventory_only(tmp_path, host):
     assert len(trace.read_text().splitlines()) == 1
 
 
+def test_pp3_inventory_slow_device(tmp_path):
+    entry = Path(app.__file__).with_name("experiment_status.sh")
+    (tmp_path / "timeout").write_text(
+        '#!/bin/sh\necho "$@"\ncase "$*" in *"info") exit 124;; esac\n'
+    )
+    (tmp_path / "npu-smi").write_text("#!/bin/sh\nexit 99\n")
+    (tmp_path / "ip").write_text("#!/bin/sh\necho ip\n")
+    for f in tmp_path.iterdir():
+        f.chmod(0o700)
+    env = dict(os.environ, PATH=str(tmp_path) + os.pathsep + os.environ["PATH"])
+    for node, expected in (("63", 124), ("55", 124), ("64", 2)):
+        proc = subprocess.run(
+            ["bash", str(entry), "pp3_inventory", node],
+            capture_output=True, text=True, env=env, timeout=3,
+        )
+        assert proc.returncode == expected
+        assert ("65s npu-smi info" in proc.stdout) == (node == "63")
+        assert ("health -i 7" in proc.stdout) == (node == "63")
+
+
 @pytest.mark.parametrize("cards", [[], [0, 0], [-1], [8], [True], ["2;exit"], "4"])
 def test_link_query_requires_unique_physical_ids(cards):
     with pytest.raises(app.ApiError):
