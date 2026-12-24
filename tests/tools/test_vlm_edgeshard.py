@@ -877,6 +877,22 @@ def test_pp3_node_arguments(tmp_path):
     with (run / "npu-smi").open("a") as f:
         f.write("echo '| 32800 1 | 3322 | other | 80 |'\n")
     assert subprocess.run(cmd, env=env, cwd=run, timeout=4).returncode == 4
+    serve = ["bash", str(node), "serve", "55", "triple", "7", "10,9,9"]
+    raw = subprocess.check_output(serve, env=env, cwd=run, text=True, timeout=4)
+    assert "--chat-template /work/vllm/pp3_chat.jinja" in raw
+
+
+def test_pp3_prompt_equality():
+    from jinja2 import Template
+
+    msg = "A question\nwithout any truncation"
+    out = Template(v.PP3_CHAT).render(
+        messages=[{"role": "user", "content": msg}], add_generation_prompt=True
+    )
+    assert out == (
+        "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
+        f"<|im_start|>user\n{msg}<|im_end|>\n<|im_start|>assistant\n"
+    )
 
 
 def test_pp3_old_docker_checks_local_image(tmp_path):

@@ -341,10 +341,7 @@ from tokenizers import Tokenizer
 tok = Tokenizer.from_file("/model/tokenizer.json")
 triple = Path("pp3.json").exists()
 if triple:
-    from transformers import AutoTokenizer
-    chat = AutoTokenizer.from_pretrained("/model", local_files_only=True)
-    if not chat.chat_template:
-        raise ValueError("Missing Qwen chat template")
+    template = Template(Path("pp3_chat.jinja").read_text())
 else:
     template = Template((Path(sys.argv[1]) / "codellama_instruct.jinja").read_text())
 targets = json.loads(Path("pp3.json" if triple else "pp4.json").read_bytes())["lengths"]
@@ -352,12 +349,8 @@ if len(targets) != 150 or targets.count(4096) != 22 or sum(targets) != 99011:
     raise ValueError("Unexpected PP4 schedule")
 
 def size(text):
-    if triple:
-        return len(chat.apply_chat_template(
-            [{"role": "user", "content": text}], add_generation_prompt=True,
-            tokenize=True, return_dict=False))
     rendered = template.render(messages=[{"role":"user", "content":text}],
-                               bos_token="<s>", eos_token="</s>")
+                               add_generation_prompt=triple, bos_token="<s>", eos_token="</s>")
     return len(tok.encode(rendered, add_special_tokens=False).ids)
 
 def fit(text, target, pos):
@@ -384,10 +377,16 @@ def fit(text, target, pos):
             return text + suffix, original
     raise ValueError(f"Cannot match input length at {pos}")
 
-rows = Path("eval_150.jsonl").read_bytes().splitlines()
+rows = Path("eval_bench.jsonl" if triple else "eval_150.jsonl").read_bytes().splitlines()
 for pos, (line, target) in enumerate(zip(rows,targets,strict=True)):
     row = json.loads(line)
-    q, original = fit(row["question"], target, pos)
+    if triple:
+        q = row["question"]
+        original = size(q)
+        if original != target:
+            raise ValueError(f"PP3 row {pos} has {original} tokens, expected {target}")
+    else:
+        q, original = fit(row["question"], target, pos)
     digest = hashlib.sha256(q.encode()).hexdigest()
     print(json.dumps(dict(id=row["id"],question=q,original=original,target=target)))
     print("INPUT",pos,row["id"],original,target,digest,file=sys.stderr)
@@ -539,6 +538,7 @@ print("NPU_OPEN_OK")' "$chip" 2>&1; then
           --api-port "$api" --master-port "$master" --startup-timeout 900)
     if [[ $mode == pair ]]; then args+=(--peer "$peer_ip"); fi
     if [[ $pp == 3 ]]; then args+=("${net_args[@]}"); fi
+    if [[ $pp == 3 && $action == serve ]]; then args+=(--chat-template /work/vllm/pp3_chat.jinja); fi
     if [[ $transport == hccl ]]; then args+=(--seed 7); fi
     if [[ $pp == 4 ]]; then
       args+=(--head-soc 910b --peer-soc 910b)

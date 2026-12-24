@@ -45,6 +45,14 @@ CORE_PAIRS = (DEFAULT_CORES, "1/4,1/14", "1/6,1/14")
 PP4_CORES = {"hccl": "1,1,1/4,1/8", "gloo": "1,1,1/3,1/6"}
 PP3_HOSTS = ("55", "53", "63")
 PP3_CORES = "1,1/6,1"
+PP3_CHAT = (
+    "{% if messages[0]['role'] != 'system' %}"
+    "{{ '<|im_start|>system\\nYou are a helpful assistant.<|im_end|>\\n' }}"
+    "{% endif %}{% for message in messages %}"
+    "{{ '<|im_start|>' + message['role'] + '\\n' + message['content']"
+    " + '<|im_end|>\\n' }}{% endfor %}"
+    "{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}"
+)
 PP3_LINKS = ["192.168.23.29", "192.168.23.28", "192.168.24.25", "192.168.24.35"]
 PP4_INPUT = "ca1b540dc48207dcd2d88019615b1e33eded306b060d2e99695afda87df3b235"
 SAMPLE_SHA = "a5144ae3562c1b0ff1351bb5c2c68002b392a69b49e375dbc5e77fd7b9e21bb8"
@@ -352,9 +360,14 @@ def workload_bundle(
         train = extended_rows(train, [0] * 500 + warm, tokens=exact)
         if pp3:
             files["pp3.json"] = json.dumps(pp3).encode()
+            # Reuse all PP2 question bytes, including the 22 long prompts.
+            # Qwen2.5's default system turn adds ten tokens vs the PP2 template.
+            sample = extended_rows(sample, length_trial["eval"], tokens=exact)
+            files["pp3_chat.jinja"] = PP3_CHAT.encode()
             files["source.tar"], sha = pp4_gloo_source(files["source.tar"], triple=True)
             metadata.update(
                 pp3="gloo",
+                chat_template_sha256=hashlib.sha256(files["pp3_chat.jinja"]).hexdigest(),
                 long_prefill_token_threshold=0,
                 trial_source_sha256=sha,
                 gloo_links=PP3_LINKS,
