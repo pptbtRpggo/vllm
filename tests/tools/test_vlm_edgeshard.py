@@ -874,8 +874,14 @@ def test_pp3_node_arguments(tmp_path):
         assert "--gloo-links " + ",".join(v.PP3_LINKS) in raw
         assert "--max-num-batched-tokens 16384" in raw
         assert "--profile" in raw and "--profile-ttft" not in raw
+    probe = ["bash", str(node), "probe", "63", "triple", "7"]
+    raw = subprocess.check_output(probe, env=env, cwd=run, text=True, timeout=4)
+    assert "--device /dev/davinci7 " in raw and raw.strip().endswith("ascend310p 7")
+    assert "drvGetDevNum" in raw and "if count != 1:" in raw
+    compile(raw.split("python -c ", 1)[1].rsplit(" ascend310p 7", 1)[0], "probe", "exec")
     with (run / "npu-smi").open("a") as f:
         f.write("echo '| 32800 1 | 3322 | other | 80 |'\n")
+    assert subprocess.run(probe, env=env, cwd=run, timeout=4).returncode == 4
     assert subprocess.run(cmd, env=env, cwd=run, timeout=4).returncode == 4
     serve = ["bash", str(node), "serve", "55", "triple", "7", "10,9,9"]
     raw = subprocess.check_output(serve, env=env, cwd=run, text=True, timeout=4)

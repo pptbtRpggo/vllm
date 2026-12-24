@@ -476,16 +476,43 @@ PY
     # This process exits before the model container can start.
     if timeout -k 8s 90s docker run "${opts[@]}" "$image" python -c '
 import sys, torch, torch_npu
-if torch.npu.device_count() != 1:
-    raise RuntimeError("Unexpected NPU visibility")
+count = torch.npu.device_count()
+if count != 1:
+    if sys.argv[1] == "ascend310p":
+        import ctypes as ct, os, glob
+        print("310P device nodes", sorted(glob.glob("/dev/davinci*")), flush=True)
+        for key in ("ASCEND_VISIBLE_DEVICES", "ASCEND_RT_VISIBLE_DEVICES"):
+            print(key, os.getenv(key), flush=True)
+        try:
+            n = ct.c_uint()
+            ret = ct.CDLL("libascend_hal.so").drvGetDevNum(ct.byref(n))
+            print("drvGetDevNum", ret, n.value, flush=True)
+        except Exception as err:
+            print("HAL error", err, flush=True)
+        try:
+            node = "/dev/davinci" + sys.argv[2]
+            os.close(os.open(node, os.O_RDWR | os.O_CLOEXEC))
+            print(node, "open OK", flush=True)
+        except OSError as err:
+            print("open error", err, flush=True)
+        try:
+            import acl
+            ret = acl.init()
+            print("acl.init", ret, flush=True)
+            if ret == 0:
+                print("acl devices", acl.rt.get_device_count(), flush=True)
+            print("acl diagnostic", acl.get_recent_err_msg()[-1200:], flush=True)
+        except Exception as err:
+            print("ACL error", err, flush=True)
+    raise RuntimeError(f"Unexpected NPU visibility: {count}")
 torch.npu.set_device(0)
 if not torch.npu.get_device_name(0).lower().startswith(sys.argv[1]):
     raise RuntimeError("Unexpected chip type")
-value = torch.tensor([2], device="npu") + 3
+value = torch.tensor([2], dtype=torch.float16, device="npu") + 3
 torch.npu.synchronize()
 if value.item() != 5:
     raise RuntimeError("NPU compute mismatch")
-print("NPU_OPEN_OK")' "$chip" 2>&1; then
+print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
       exit 0
     else
       rc=$?
