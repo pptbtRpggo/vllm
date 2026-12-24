@@ -369,13 +369,23 @@ def validate_pp4(params):
     cfg = params["pp4"]
     if (
         not isinstance(cfg, dict)
-        or set(cfg) != {"transport", "lengths"}
+        or set(cfg) - {"resume"} != {"transport", "lengths"}
         or not isinstance(cfg["transport"], str)
         or "length_trial" not in params
         or not isinstance(params.get("devices"), dict)
     ):
         raise ValueError("Missing PP4 input or device configuration")
     transport = cfg["transport"]
+    if "resume" in cfg:
+        resume = cfg["resume"]
+        if (
+            not isinstance(resume, dict)
+            or set(resume) != {"parent", "archives"}
+            or not valid_parent(resume["parent"])
+            or not resume["parent"].startswith(f"job-plan-pp4-lat-{transport}-")
+            or not lower_hex(resume["archives"])
+        ):
+            raise ValueError("Invalid PP4 continuation")
     frozen = json.dumps(
         [params["length_trial"], cfg["lengths"]], sort_keys=True, separators=(",", ":")
     )
@@ -1812,7 +1822,68 @@ class Experiment:
         self.comparison_info["recovered_from"] = parent
         return split
 
-    def pp4_profile(self, transport):
+    def pp4_resume(self, transport, resume):
+        """Reuse verified controls only after a failed Latency service start."""
+        parent = resume["parent"]
+        report = json.loads((self.out.parent / parent / "experiment.json").read_bytes())
+        run = report["run"]
+        expected = dict(
+            job_id=parent,
+            run=run,
+            source=self.source,
+            data=DATA,
+            npus=self.devices,
+            core_fractions=self.core_fractions,
+            pair_lane=self.pair_lane,
+            eval_count=self.eval_count,
+            fixed_output_tokens=self.fixed_output_tokens,
+            ignore_eos=True,
+            **self.workload,
+        )
+        if (
+            not run.startswith("vlm-")
+            or not lower_hex(run[4:], 12)
+            or report["phase"] != "failed"
+            or any(report.get(k) != val for k, val in expected.items())
+        ):
+            raise ValueError("Mismatched PP4 experiment")
+        controls = pp4_runs(transport)[0]
+        uniform = "pair-split-12-12-12-12"
+        names = [f"pair-profile-{h}" for h in ("53", "55")]
+        names += [f"{uniform}-service-{h}" for h in ("53", "55")]
+        for width in controls["parallel"]:
+            key = f"{uniform}-{width}"
+            self._verify_receipt(
+                expected,
+                key + "-recorded",
+                counts_verified=True,
+                plans={"pair": "12,12,12,12"},
+            )
+            names.append(key + "-53")
+        hashes = {}
+        for name in names:
+            path = self.out / f"{run}-{name}.tar.gz"
+            hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        digest = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+        if digest != resume["archives"]:
+            raise ValueError("PP4 archive mismatch")
+        with tarfile.open(self.out / f"{run}-pair-profile-53.tar.gz", "r:gz") as src:
+            cut, self.checkpoint = read_pp4(src, transport, self.workload["addresses"])
+        suffix = "-".join(map(str, cut))
+        if (
+            cut == controls["layers"]
+            or report["failed_step"] != f"pair-serve-{suffix}-starting"
+            or report["recommendations"] != {"latency": cut}
+            or any(self.out.glob(f"{run}-pair-split-{suffix}-*-started.json"))
+        ):
+            raise ValueError("Expected unstarted PP4 Latency measurements")
+        self.recommendations["latency"] = cut
+        all_runs = pp4_runs(transport, cut)
+        self.workload["resumed_from"] = resume
+        self.status("pair-latency-recommended", runs=all_runs, reused=[controls])
+        return all_runs[1:]
+
+    def pp4_profile(self, transport, resume=None):
         """Measure before choosing a split, keeping the two networks separate."""
         addresses = self.workload["addresses"]
         self.status("pair-tokenizing")
@@ -1823,6 +1894,8 @@ class Experiment:
             raise ValueError("Wrong CodeLlama input lengths")
         self.workload.update(eval_sha256=prepared["sha256"], input_stats=prepared)
         self.node("53", "pair", "wait-ports", timeout=160)
+        if resume:
+            return self.pp4_resume(transport, resume)
         with self.running("pair", "profile", "12,12,12,12"):
             self.check_cancel()
         self.status("pair-reading-latency")
@@ -1858,7 +1931,8 @@ class Experiment:
             cards = ",".join(map(str, devices[host])) if devices else None
             self.devices[mode][host] = self.select_devices(host, mode, cards)
         if "pp4" in params:
-            runs = self.pp4_profile(params["pp4"]["transport"])
+            cfg = params["pp4"]
+            runs = self.pp4_profile(cfg["transport"], cfg.get("resume"))
         if params.get("edgeshard"):
             runs = self.profiled_runs(mode, runs[0])
         if params.get("compare_edgeshard"):

@@ -727,3 +727,52 @@ def test_pp4_latency_plan_and_controls(net):
     manifest["hetero_plan"] = stages(cut)
     with pytest.raises(ValueError):
         load()
+
+
+def test_resume_pp4_after_uniform_only(tmp_path, monkeypatch):
+    parent = "job-plan-pp4-lat-hccl-1"
+    (tmp_path / parent).mkdir()
+    old = v.Experiment(tmp_path, "53", "55", job_dir=tmp_path / parent)
+    new = v.Experiment(tmp_path, "53", "55")
+    for exp in (old, new):
+        exp.pair_lane = 1
+        exp.devices = {"pair": {"53": "0,1", "55": "3,4"}}
+        exp.eval_count = 150
+        exp.fixed_output_tokens = 32
+        exp.core_fractions = v.PP4_CORES["hccl"]
+        exp.workload = dict(pp4="hccl", addresses={}, eval_sha256="c" * 64)
+    cut = [17, 17, 13, 1]
+    old.recommendations["latency"] = cut
+    old.plans = {"pair": "12,12,12,12"}
+    base, chosen = v.pp4_runs("hccl", cut)
+    names = ["pair-profile-53", "pair-profile-55"]
+    prefix = "pair-split-12-12-12-12"
+    names.extend(f"{prefix}-service-{host}" for host in ("53", "55"))
+    for width in base["parallel"]:
+        old.status(f"{prefix}-{width}-recorded", counts_verified=True)
+        names.append(f"{prefix}-{width}-53")
+    old.status("failed", failed_step="pair-serve-17-17-13-1-starting")
+    hashes = {}
+    for name in names:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz"):
+            pass
+        old.publish(name + ".tar.gz", buf.getvalue())
+        hashes[name] = hashlib.sha256(buf.getvalue()).hexdigest()
+    digest = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+    resume = dict(parent=parent, archives=digest)
+    monkeypatch.setattr(v, "read_pp4", lambda *args: (cut, "e" * 64))
+    with pytest.raises(ValueError, match="archive mismatch"):
+        new.pp4_resume("hccl", dict(resume, archives="b" * 64))
+    new.devices["pair"]["55"] = "2,3"
+    with pytest.raises(ValueError, match="Mismatched"):
+        new.pp4_resume("hccl", resume)
+    new.devices["pair"]["55"] = "3,4"
+    old.status("failed", failed_step="pair-split-17-17-13-1-24-eval")
+    with pytest.raises(ValueError, match="unstarted"):
+        new.pp4_resume("hccl", resume)
+    old.status("failed", failed_step="pair-serve-17-17-13-1-starting")
+    assert new.pp4_resume("hccl", resume) == [chosen]
+    assert new.checkpoint == "e" * 64
+    assert new.recommendations["latency"] == cut
+    assert new.workload["resumed_from"] == resume
