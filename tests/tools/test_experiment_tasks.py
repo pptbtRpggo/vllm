@@ -456,7 +456,9 @@ def test_selected_inventory_only(tmp_path, host):
 def test_pp3_inventory_slow_device(tmp_path):
     entry = Path(app.__file__).with_name("experiment_status.sh")
     (tmp_path / "timeout").write_text(
-        '#!/bin/sh\necho "$@"\ncase "$*" in *"info") exit 124;; esac\n'
+        '#!/bin/sh\necho "$@"\ncase "$*" in *"info") exit 124;;\n'
+        '*"info -m") echo "16 1 1 310P3"; echo "64 1 5 310P3"; '
+        'echo "32 0 2 310P3";; esac\n'
     )
     (tmp_path / "npu-smi").write_text("#!/bin/sh\nexit 99\n")
     (tmp_path / "ip").write_text("#!/bin/sh\necho ip\n")
@@ -470,7 +472,11 @@ def test_pp3_inventory_slow_device(tmp_path):
         )
         assert proc.returncode == expected
         assert ("65s npu-smi info" in proc.stdout) == (node == "63")
-        assert ("health -i 7" in proc.stdout) == (node == "63")
+        assert ("npu-smi info -l" in proc.stdout) == (node == "63")
+        assert ("npu-smi info -m" in proc.stdout) == (node == "63")
+        assert ("health -i 16 -c 1" in proc.stdout) == (node == "63")
+        assert ("usages -i 64 -c 1" in proc.stdout) == (node == "63")
+        assert "health -i 32 -c 0" not in proc.stdout
         assert ("PP3 /dev/davinci7 container mappings" in proc.stdout) == (node == "63")
         assert ("PP3 driver namespace table" in proc.stdout) == (node == "63")
         assert ("docker top hetero-pp-worker" in proc.stdout) == (node == "63")

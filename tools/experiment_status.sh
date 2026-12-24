@@ -65,15 +65,29 @@ if [[ $run == pp3_inventory ]]; then
         timeout 4s docker top hetero-pp-worker -eo pid,ppid,etime,comm | head -35 || :
         echo "PP3 chip 1 virtual device state"
         timeout -k 1s 7s npu-smi info -t info-vnpu -i 32800 -c 1 | head -15 || :
+        # Device files can outlive a board disappearing from the summary.
+        # Use the reported board and chip IDs for per-chip queries.
+        echo "PP3 board list"
+        timeout -k 2s 36s npu-smi info -l || echo "board list rc=$?"
+        echo "PP3 chip map"
+        if chip_map=$(timeout -k 2s 36s npu-smi info -m); then
+            printf '%s\n' "$chip_map"
+            while read -r board chip device; do
+                echo "PP3 board $board chip $chip device $device"
+                timeout -k 1s 7s npu-smi info -t health -i "$board" -c "$chip" ||
+                    echo "health rc=$?"
+                timeout -k 1s 7s npu-smi info -t usages -i "$board" -c "$chip" ||
+                    echo "usages rc=$?"
+            done < <(awk '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ &&
+                          $3 ~ /^(1|5)$/ && !seen[$3]++ {print $1,$2,$3}' <<< "$chip_map")
+        else
+            echo "chip map rc=$?"
+        fi
     fi
     command -v npu-smi || exit 3
     timeout -k 3s "${limit}s" npu-smi info && exit 0
     rc=$?
     echo "npu-smi info rc=$rc after limit=${limit}s"
-    if [[ $node == 63 ]]; then
-        timeout -k 2s 8s npu-smi info -l || echo "npu-smi list rc=$?"
-        timeout -k 2s 8s npu-smi info -t health -i 7 || echo "NPU 7 health rc=$?"
-    fi
     exit "$rc"
 fi
 if [[ $run == pp4_network ]]; then

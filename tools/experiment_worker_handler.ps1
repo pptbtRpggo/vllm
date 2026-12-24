@@ -206,7 +206,8 @@ switch ($Job.parameters.action) {
             elseif ($Job.parameters.host -cin @("53", "55", "63")) {
                 $Node = $Job.parameters.host
                 $Inventory = Get-Content -LiteralPath (Join-Path $PSScriptRoot "experiment_status.sh") -Encoding ASCII
-                $Inventory | & $Ssh @Options $Login "tr -d '\015' | timeout -k 3s 110s bash -s -- pp3_inventory $Node"
+                $Limit = if ($Node -eq '63') { '210s' } else { '110s' }
+                $Inventory | & $Ssh @Options $Login "tr -d '\015' | timeout -k 3s $Limit bash -s -- pp3_inventory $Node"
             }
             else {
                 & $Ssh -n @Options $Login $Probe
