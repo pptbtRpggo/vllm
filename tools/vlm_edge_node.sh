@@ -57,7 +57,7 @@ if [[ -f bench.conf && $action =~ ^(serve|profile|ttft|prepare|rank|bench)$ ]]; 
   fi
 fi
 pp4_network() {
-  local addr nic speed other
+  local addr nic speed other control
   if [[ $transport == gloo ]]; then
     ip -o -4 address show | awk '{print $2, $4}' >&2
     read -r nic addr < <(ip -o -4 address show | awk '$4 ~ /^192\.168\.23\.(28|29)\// {split($4,x,"/"); print $2,x[1]}')
@@ -65,20 +65,135 @@ pp4_network() {
     speed=$(cat "/sys/class/net/$nic/speed")
     echo "PP4 interface $nic speed=$speed address=$addr" >&2
     [[ $speed == 25000 ]] || exit 3
-    other=192.168.23.29
-    if [[ $addr == "$other" ]]; then other=192.168.23.28; fi
-    if [[ $host == 53 ]]; then head_ip=$addr peer_ip=$other; else head_ip=$other peer_ip=$addr; fi
+    [[ $nic == enp61s0f3 ]] || exit 3
+    case "$host/$addr" in
+      53/192.168.23.28) other=192.168.23.29 ;;
+      55/192.168.23.29) other=192.168.23.28 ;;
+      *) exit 3 ;;
+    esac
+    # Ray has connections in both directions, including local listeners.
+    # Keep its node addresses on the existing management network.
+    control=$(ip -o -4 address show | awk -v ip="141.147.135.$host" '
+      {split($4,a,"/"); if(a[1]==ip) print $2}')
+    [[ -n $control && $control != *$'\n'* ]] || exit 3
     ip -4 route get "$other" from "$addr" >&2
-    net_args=(--interface "$nic" --ray-port "$((api+2500))")
+    ip -4 route get "$other" from "$addr" oif "$nic" >&2
+    echo "PP4 control=$control data=$nic" >&2
+    net_args=(--interface "${control%%@*}" --ray-port "$((api+2500))")
   fi
 }
+
+pp4_build_pin() {
+  # Compile in the same image, in the private job directory. Only 55 uses
+  # this library. No host routes, device permissions or image changes.
+  mkdir -m 700 pp4-net
+  timeout 45s docker run --rm -i --network none --pull=never --cap-drop ALL \
+    --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+    --mount "type=bind,src=$PWD/pp4-net,dst=/out" --entrypoint /bin/bash \
+    "$image" -ec 'cc=$(command -v gcc || command -v cc || command -v clang)
+      "$cc" -O2 -fPIC -shared -Wall -Werror -x c - -ldl -o /out/pin.so' <<'PIN_C'
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <string.h>
+#include <sys/socket.h>
+
+// Gloo initiates from the higher IPv4 address (.29). Restrict the
+// interface selection to that one peer. Leave local TCP and Ray alone.
+static int data_peer(const struct sockaddr *a, socklen_t len) {
+    const unsigned char peer[] = {192, 168, 23, 28};
+    if (!a || len < sizeof(sa_family_t)) return 0;
+    if (a->sa_family == AF_INET && len >= sizeof(struct sockaddr_in))
+        return !memcmp(&((const struct sockaddr_in *)a)->sin_addr, peer, 4);
+    if (a->sa_family == AF_INET6 && len >= sizeof(struct sockaddr_in6)) {
+        const struct in6_addr *v = &((const struct sockaddr_in6 *)a)->sin6_addr;
+        return IN6_IS_ADDR_V4MAPPED(v) && !memcmp(v->s6_addr + 12, peer, 4);
+    }
+    return 0;
+}
+
+int connect(int fd, const struct sockaddr *a, socklen_t len) {
+    int (*next)(int, const struct sockaddr *, socklen_t) = dlsym(RTLD_NEXT, "connect");
+    if (!next) { errno = ENOSYS; return -1; }
+    if (data_peer(a, len)) {
+        int type;
+        socklen_t size = sizeof(type);
+        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size)) return -1;
+        if (type == SOCK_STREAM) {
+            static const char nic[] = "enp61s0f3";
+            char current[32] = {0};
+            size = sizeof(current);
+            if (getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, current, &size)) return -1;
+            if (!size || !current[0]) {
+                if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, nic, sizeof(nic)))
+                    return -1;
+            } else if (strcmp(current, nic)) {
+                errno = EINVAL;
+                return -1;
+            }
+        }
+    }
+    return next(fd, a, len);
+}
+PIN_C
+  sha256sum pp4-net/pin.so
+}
+
 case "$action" in
   pp4-info)
     [[ $pp == 4 && $mode == pair ]] || exit 2
     echo "CodeLlama model $model"
     [[ -r "$model/config.json" ]] || { echo "Missing config.json for CodeLlama" >&2; exit 3; }
     pp4_network 2>&1
+    if [[ $transport == gloo && $host == 55 ]]; then pp4_build_pin; fi
     if [[ $host == 53 ]]; then echo "$head_ip"; else echo "$peer_ip"; fi
+    ;;
+  pp4-gloo-probe)
+    [[ $pp == 4 && $mode == pair && $transport == gloo ]] || exit 2
+    opts=()
+    rank=0
+    if [[ $host == 55 ]]; then
+      rank=1
+      opts+=(--mount "type=bind,src=$PWD/pp4-net,dst=/pin,readonly" -e LD_PRELOAD=/pin/pin.so)
+    fi
+    timeout -k 5s 80s docker run -i --rm --pull=never --network host \
+      --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
+      -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -e GLOO_SOCKET_IFNAME=enp61s0f3 \
+      -e OMP_NUM_THREADS=1 "${opts[@]}" --entrypoint python "$image" \
+      -u - "$rank" "$head_ip" "$((api+2501))" <<'PROBE'
+import os, socket, sys, torch
+import torch.distributed as dist
+from datetime import timedelta
+rank = int(sys.argv[1])
+dist.init_process_group("gloo", rank=rank, world_size=2,
+    init_method=f"tcp://{sys.argv[2]}:{sys.argv[3]}", timeout=timedelta(seconds=45))
+try:
+    x = torch.tensor([rank + 1])
+    dist.all_reduce(x)
+    assert x.item() == 3
+    ips = ["192.168.23.28", "192.168.23.29"]
+    local, peer = ips[rank], ips[1-rank]
+    paths = []
+    for fd in os.listdir("/proc/self/fd"):
+        try:
+            with socket.fromfd(int(fd), socket.AF_INET, socket.SOCK_STREAM) as s:
+                if s.getsockopt(socket.SOL_SOCKET, socket.SO_DOMAIN) != socket.AF_INET:
+                    continue
+                if s.getpeername()[0] != peer or s.getsockname()[0] != local:
+                    continue
+                device = s.getsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, 32)
+                paths.append(device.rstrip(b"\0").decode())
+        except OSError:
+            pass
+    print("Gloo all_reduce", local, peer, "devices", paths, "sum", x.item())
+    if not paths or (rank and set(paths) != {"enp61s0f3"}):
+        raise RuntimeError("Unverified PP4 data interface")
+    dist.barrier()
+    print("PP4_GLOO_OK")
+finally:
+    dist.destroy_process_group()
+PROBE
     ;;
   pp4-input)
     [[ $pp == 4 && $host == 53 && $mode == pair ]] || exit 2

@@ -776,3 +776,28 @@ def test_resume_pp4_after_uniform_only(tmp_path, monkeypatch):
     assert new.checkpoint == "e" * 64
     assert new.recommendations["latency"] == cut
     assert new.workload["resumed_from"] == resume
+
+
+def test_pp4_gloo_route_is_job_private():
+    # Test binding at launch after host discovery, not in a shared environment.
+    key = f"{v.ENTRY}/start_hetero_pp.py"
+    src = b'''def launch(role, environment):
+    updates = {"VLLM_HOST_IP": "control", "GLOO_SOCKET_IFNAME": "control"}
+    ray = [
+        python,
+        "-m",
+        "ray.scripts.scripts",
+    ]
+    return updates
+'''
+    original = v.canonical_source({key: ("100644", src)})
+    changed, digest = v.pp4_gloo_source(original)
+    assert v.source_entries(original)[key][1] == src
+    entries = v.source_entries(changed)
+    assert v.source_digest(entries) == digest
+    assert b'enp61s0f3' in entries[key][1]
+    assert b'if role == "worker":' in entries[key][1]
+    assert b'"/work/vllm/pp4-net/pin.so"' in entries[key][1]
+    compile(entries[key][1], key, "exec")
+    with pytest.raises(ValueError, match="Unknown PP4"):
+        v.pp4_gloo_source(v.canonical_source({key: ("100644", b"changed")}))

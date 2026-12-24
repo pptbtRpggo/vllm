@@ -12,6 +12,7 @@ import secrets
 import subprocess
 import tarfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from itertools import product
 from pathlib import Path
@@ -275,6 +276,26 @@ def length_trial_source(raw, chunk):
     return canonical_source(entries), source_digest(entries)
 
 
+def pp4_gloo_source(raw):
+    """Separate Ray node identity from the Gloo data NIC in this job only."""
+    entries = source_entries(raw)
+    key = f"{ENTRY}/start_hetero_pp.py"
+    mode, launcher = entries[key]
+    marker = b'    ray = [\n        python,\n        "-m",\n        "ray.scripts.scripts",'
+    if launcher.count(marker) != 1:
+        raise ValueError("Unknown PP4 Ray launcher")
+    patch = b'''    updates["GLOO_SOCKET_IFNAME"] = "enp61s0f3"
+    if role == "worker":
+        lib = "/work/vllm/pp4-net/pin.so"
+        if not Path(lib).is_file():
+            raise ValueError("Missing PP4 data interface binding")
+        prior = environment.get("LD_PRELOAD")
+        updates["LD_PRELOAD"] = lib + (":" + prior if prior else "")
+'''
+    entries[key] = (mode, launcher.replace(marker, patch + marker))
+    return canonical_source(entries), source_digest(entries)
+
+
 def workload_bundle(blob, budget, extra, lane=None, length_trial=None, pp4=None):
     """Prepare identical training, warmup and evaluation inputs for both hosts."""
     with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as pkg:
@@ -304,6 +325,13 @@ def workload_bundle(blob, budget, extra, lane=None, length_trial=None, pp4=None)
             # Retokenize on the host with the exact checkpoint and serving template.
             files["pp4.json"] = json.dumps(pp4).encode()
             metadata.update(pp4=pp4["transport"], long_prefill_token_threshold=0)
+            if pp4["transport"] == "gloo":
+                files["source.tar"], sha = pp4_gloo_source(files["source.tar"])
+                metadata.update(
+                    trial_source_sha256=sha,
+                    data_interface="enp61s0f3",
+                    data_addresses={"53": "192.168.23.28", "55": "192.168.23.29"},
+                )
         else:
             sample = extended_rows(sample, length_trial["eval"], tokens=exact)
             files["source.tar"], sha = length_trial_source(files["source.tar"], chunk)
@@ -1230,7 +1258,7 @@ class Experiment:
 
     def node(self, host, mode, action, args="", timeout=90, *, log=None):
         cmd = f"cd {self.run} && bash node.sh {action} {host} {mode} {args}"
-        if action in ("pp4-input", "pp4-info"):
+        if action in ("pp4-input", "pp4-info", "pp4-gloo-probe"):
             cmd += " 2>&1"
             try:
                 return self.remote(host, cmd, timeout)
@@ -2120,12 +2148,23 @@ class Experiment:
                     raw = self.node(host, "pair", "pp4-info")
                     self.publish(f"pair-network-{host}.log", raw)
                     ips[host] = raw.decode().splitlines()[-1]
-                if self.workload["pp4"] == "gloo" and set(ips.values()) != {
-                    "192.168.23.28",
-                    "192.168.23.29",
-                }:
-                    raise ValueError("Unexpected 25G host addresses")
                 self.workload["addresses"] = ips
+                if self.workload["pp4"] == "gloo":
+                    if ips != {h: f"141.147.135.{h}" for h in ("53", "55")}:
+                        raise ValueError("Unexpected Ray node addresses")
+                    self.status("pair-testing-gloo-interface")
+                    # Verify the actual torch data sockets before loading any NPU.
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        checks = {
+                            h: pool.submit(self.node, h, "pair", "pp4-gloo-probe",
+                                           timeout=105)
+                            for h in ("53", "55")
+                        }
+                        for host, future in checks.items():
+                            raw = future.result()
+                            self.publish(f"pair-gloo-probe-{host}.log", raw)
+                            if b"PP4_GLOO_OK" not in raw.splitlines():
+                                raise ValueError(f"Failed Gloo probe on {host}")
             self.status("uploaded", sha256=hashlib.sha256(blob).hexdigest())
             self.check_cancel()
             if stage == "matrix":
