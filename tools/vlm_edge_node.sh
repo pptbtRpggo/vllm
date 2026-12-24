@@ -155,6 +155,27 @@ if [[ $action == pp4-network-only && $mode == pair ]]; then
       /usr/local/sbin /usr/bin /usr/sbin -maxdepth 4 \
       \( -name 'npu-smi*' -o -name 'version.info*' -o -name 'libdcmi.so*' \) \
       -exec ls -ld {} + 2>/dev/null || :
+    if ! command -v npu-smi >/dev/null; then
+      # Look for an installed vendor tool. Never run a discovered binary
+      # or expose accelerator devices during this network-only check.
+      echo 'Device management files on 53'
+      timeout 10s find /usr/local/Ascend /opt/Ascend /opt/huawei \
+        /usr/local/dcmi /usr/lib64 /usr/lib/aarch64-linux-gnu /usr/local/lib \
+        -maxdepth 6 \( -type f -o -type l \) \
+        \( -name 'npu-smi*' -o -name 'libdcmi.so*' -o -name 'libascend_hal.so*' \
+           -o -name 'libdrvdsmi_host.so*' -o -name 'ascend-dmi' \) \
+        -exec ls -ld {} + 2>/dev/null | head -60 || :
+      ldconfig -p 2>/dev/null | grep -E 'lib(dcmi|ascend_hal|drvdsmi_host)\.so' || :
+      echo 'Device management files in the serving image'
+      timeout 20s docker run --rm --pull=never --network none --read-only \
+        --cap-drop ALL --security-opt no-new-privileges \
+        --user "$(id -u):$(id -g)" --entrypoint /bin/bash "$image" -c '
+          command -v npu-smi || :
+          find /usr /opt -xdev \( -type f -o -type l \) \
+            \( -name "npu-smi*" -o -name "libdcmi.so*" \) \
+            -exec ls -ld {} + 2>/dev/null | head -30
+          echo Image-check-finished' || :
+    fi
   else
     pp4_build_pin
   fi
