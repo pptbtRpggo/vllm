@@ -1586,6 +1586,50 @@ def test_port_allowlist(fields):
         port_request(**fields)
 
 
+def test_pp4_network_is_fixed_and_serial(tmp_path, monkeypatch):
+    request = ctl.job(ID, {"action": "pp4_network"})
+    for extra in ({"host": "55"}, {"port": 80}, {"command": "other"}):
+        with pytest.raises(ValueError, match="no parameters"):
+            ctl.job(ID, {"action": "pp4_network", **extra})
+    api = DualProject()
+    api.spec["jobs"] = [request]
+    monitor = app.Monitor(api, tmp_path, Immediate())
+    monitor.release = {"protocol": 2}
+    assert monitor.process_control()
+    assert monitor.ready_jobs(2, False) == []
+    assert monitor.ready_jobs(2, True, [pair_job("a", 1, 0, 3)["parameters"]]) == []
+    assert monitor.ready_jobs(0, True) == [request]
+    monkeypatch.setattr(ctl, "read_status", lambda _: {"project_tasks": 1})
+    with pytest.raises(ValueError, match="PP4 network worker"):
+        ctl.change("repo", item=request)
+
+
+def test_pp4_network_waits_for_own_listener(tmp_path, monkeypatch):
+    exp = vlm.Experiment(tmp_path, "a", "b")
+    calls = []
+
+    def fake_ssh(node, cmd):
+        role = cmd.split()[-1]
+        calls.append((node, role))
+        code = "import sys; sys.stdin.buffer.read(); print('PP4_READY')"
+        if role == "pinned":
+            code = "import sys; sys.stdin.buffer.read(); sys.exit(1)"
+        return [sys.executable, "-c", code]
+
+    script = Path(app.__file__).with_name("experiment_status.sh").read_text()
+    probe = script.split("<<'PP4_CHECK'\n")[1].split("\nPP4_CHECK\n")[0]
+    compile(probe, "<PP4_CHECK>", "exec")
+    monkeypatch.setattr(exp, "command", fake_ssh)
+    assert exp.check_pp4_network() == 1
+    assert calls == [
+        ("53", "listen"),
+        ("55", "connect"),
+        ("55", "listen"),
+        ("53", "connect"),
+        ("55", "pinned"),
+    ]
+
+
 def test_port_maintenance_is_serial(tmp_path):
     api = DualProject()
     request = port_request()

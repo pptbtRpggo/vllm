@@ -1149,6 +1149,49 @@ class Experiment:
             cmd,
         ]
 
+    def check_pp4_network(self):
+        """Test both directions on the Gloo lane without loading the model."""
+        script = Path(__file__).with_name("experiment_status.sh").read_bytes()
+        script = script.replace(b"\r\n", b"\n")
+
+        def command(node, role):
+            return self.command(
+                node, f"timeout 40s bash -s -- pp4_network {node} {role}"
+            )
+
+        # Only start a client after our own listener has secured the port.
+        # Repeat with a device-bound listener to isolate the return path.
+        failed = False
+        for server, client, role in (
+            ("53", "55", "listen"),
+            ("55", "53", "listen"),
+            ("55", "53", "pinned"),
+        ):
+            print(f"client={client} server={server} mode={role}", flush=True)
+            with subprocess.Popen(
+                command(server, role),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            ) as proc:
+                try:
+                    proc.stdin.write(script)
+                    proc.stdin.close()
+                    ready = False
+                    for line in proc.stdout:
+                        print(line.decode(errors="replace").rstrip(), flush=True)
+                        if not ready and line.strip() == b"PP4_READY":
+                            ready = True
+                            result = subprocess.run(
+                                command(client, "connect"), input=script, timeout=35
+                            )
+                            failed |= result.returncode != 0
+                    failed |= proc.wait(timeout=10) != 0 or not ready
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+        return int(failed)
+
     def check_cancel(self):
         if self.job_dir and (self.job_dir / "cancel.json").is_file():
             raise Cancelled(self.job_dir.name)
@@ -2148,7 +2191,10 @@ def main():
     parser.add_argument("head")
     parser.add_argument("peer")
     parser.add_argument("--queued", type=Path)
+    parser.add_argument("--check-pp4-network", action="store_true")
     args = parser.parse_args()
+    if args.check_pp4_network and args.queued:
+        parser.error("Network check cannot run an experiment")
     state = Path(os.environ["LOCALAPPDATA"]) / "vllm-experiment-worker"
     options = {}
     folder = None
@@ -2182,6 +2228,8 @@ def main():
         except OSError as exc:
             raise SystemExit("Another EdgeShard experiment is running") from exc
         experiment = Experiment(state, args.head, args.peer, job_dir=folder)
+        if args.check_pp4_network:
+            return experiment.check_pp4_network()
         try:
             experiment.execute(**options)
         except Cancelled:

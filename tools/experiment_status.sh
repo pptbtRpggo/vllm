@@ -5,6 +5,91 @@
 set -euo pipefail
 export LC_ALL=C
 run=$1 node=$2
+if [[ $run == pp4_network ]]; then
+    [[ $# == 3 && $node =~ ^(53|55)$ && $3 =~ ^(listen|pinned|connect)$ ]] || exit 2
+    local_ip=192.168.23.28 peer=192.168.23.29
+    if [[ $node == 55 ]]; then local_ip=192.168.23.29 peer=192.168.23.28; fi
+    nic=enp61s0f3
+    ip -o -4 addr show dev "$nic" | awk -v ip="$local_ip" '
+        {split($4,a,"/"); if(a[1]==ip) found=1} END {exit !found}' || exit 3
+    if [[ $3 == listen ]]; then
+        echo "node=$node local=$local_ip peer=$peer"
+        ip -4 route show match "$peer" | grep -F '192.168.23.' || :
+        ip -4 route get "$peer" || :
+        ip -4 route get "$peer" from "$local_ip" || :
+        ip -4 route get "$peer" from "$local_ip" oif "$nic" || :
+        for name in all "$nic"; do
+            echo "rp_filter $name=$(cat "/proc/sys/net/ipv4/conf/$name/rp_filter")"
+        done
+        echo "speed=$(cat "/sys/class/net/$nic/speed")"
+        for how in "$local_ip" "$nic"; do
+            echo "ICMP $node bind=$how"
+            timeout 3s ping -n -I "$how" -c 1 -W 1 "$peer" || :
+        done
+        ip -4 neigh show to "$peer" | cut -d ' ' -f1-3,6- || :
+    fi
+    # Use the existing image's Python only. No devices, volumes or admin rights.
+    image=quay.io/ascend/vllm-ascend:v0.23.0-openeuler
+    timeout 28s docker run -i --rm --pull=never --network host --read-only \
+        --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+        --memory 128m --cpus 1 --workdir / --entrypoint python "$image" \
+        -I -B -S -u - "$local_ip" "$peer" "$nic" "$3" <<'PP4_CHECK'
+import socket
+import sys
+import time
+
+local, peer, nic, role = sys.argv[1:]
+port = 20687
+
+
+def pin(sock):
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, nic.encode() + b"\0")
+
+
+if role == "connect":
+    for mode in ("default", "source", "device"):
+        with socket.socket() as sock:
+            sock.settimeout(2.5)
+            try:
+                if mode == "device":
+                    pin(sock)
+                if mode != "default":
+                    sock.bind((local, 0))
+                sock.connect((peer, port))
+                sock.sendall(b"Q")
+                ok = sock.recv(1) == b"R"
+                print("TCP", mode, sock.getsockname()[0], peer, "OK" if ok else "BAD")
+            except OSError as exc:
+                print("TCP", mode, sock.getsockname()[0], peer, "FAILED", repr(exc))
+else:
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if role == "pinned":
+            pin(listener)
+        listener.bind((local, port))
+        listener.listen(4)
+        print("PP4_READY")
+        deadline = time.monotonic() + 18
+        while time.monotonic() < deadline:
+            listener.settimeout(max(0.01, deadline - time.monotonic()))
+            try:
+                conn, addr = listener.accept()
+            except socket.timeout:
+                break
+            with conn:
+                if addr[0] != peer:
+                    print("Unexpected source IP, ignored")
+                    continue
+                conn.settimeout(1)
+                try:
+                    if conn.recv(1) == b"Q":
+                        conn.sendall(b"R")
+                        print("REPLY", local, peer)
+                except OSError as exc:
+                    print("REPLY FAILED", repr(exc))
+PP4_CHECK
+    exit 0
+fi
 if [[ $run == link_up ]]; then
     [[ $# == 3 && $node == 53 && $3 =~ ^[237](,[237]){0,2}$ ]] || exit 2
     [[ $(hostname -s) == *-53 ]] || { echo "Unexpected host"; exit 2; }

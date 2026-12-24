@@ -72,6 +72,9 @@ def change(repo, *, item=None, cancel=None):
     status = read_status(repo)
     if status.get("project_tasks") != 1:
         raise ValueError("Waiting for a compatible worker heartbeat")
+    if item and item["parameters"].get("action") == "pp4_network":
+        if status.get("pp4_network") != 1:
+            raise ValueError("Wait for the PP4 network worker before submitting")
     if (
         item
         and item["parameters"].get("action") == "hccn_links"

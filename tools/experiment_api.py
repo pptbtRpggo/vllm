@@ -123,6 +123,11 @@ def parse_tasks(raw):
             if job["commit"] != vlm.SOURCE:
                 raise ValueError("Link up cannot select source code")
             validate_link_up(params)
+        elif params.get("action") == "pp4_network":
+            # The test needs the actual PP4 Ray port. Run it on the serial
+            # lane when no experiment owns the port, never in a query slot.
+            if job["commit"] != vlm.SOURCE or params != {"action": "pp4_network"}:
+                raise ValueError("PP4 network check accepts no parameters")
         elif params.get("action") in ACTIONS:
             if job["commit"] != vlm.SOURCE:
                 raise ValueError("Queries cannot select a different source")
@@ -393,6 +398,8 @@ def run_job(folder, job, experiment=None):
             # This is a fixed local script, never a path or command from GitHub.
             if job["parameters"]["action"] == "hccn_links":
                 validate_query(job["parameters"])
+                status["parameters"] = job["parameters"]
+            if job["parameters"]["action"] == "pp4_network":
                 status["parameters"] = job["parameters"]
             if job["parameters"]["action"] == "live_status":
                 status["host"] = job["parameters"]["host"]
@@ -1044,6 +1051,7 @@ class Monitor:
             "hccn_links": 1,
             "hccn_up": 1,
             "pp4_archive": 1,
+            "pp4_network": 1,
             "plans_waiting": [
                 j["id"]
                 for j in self.plan_jobs

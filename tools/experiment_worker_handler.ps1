@@ -87,6 +87,14 @@ if ($EdgeShard) {
 
 $Job = Get-Content -LiteralPath $Request -Raw -Encoding UTF8 | ConvertFrom-Json
 switch ($Job.parameters.action) {
+    "pp4_network" {
+        $Ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
+        $HeadLogin = Find-ExperimentSshTarget $Ssh "experiment-head" "141.147.135.53"
+        $PeerLogin = Find-ExperimentSshTarget $Ssh "experiment-55" "141.147.135.55"
+        if (!$HeadLogin -or !$PeerLogin) { throw "Missing SSH login for 53 or 55" }
+        & py -3 -u (Join-Path $PSScriptRoot "vlm_edgeshard.py") $HeadLogin $PeerLogin --check-pp4-network
+        exit $LASTEXITCODE
+    }
     "hccn_up" {
         $Cards = $Job.parameters.cards -join ","
         if ($Job.parameters.host -cne "53" -or $Cards -cnotmatch '\A[237](,[237]){0,2}\z') {
