@@ -255,7 +255,7 @@ case "$action" in
     if [[ $host == 53 ]]; then echo "$head_ip"; else echo "$peer_ip"; fi
     ;;
   pp3-link|pp4-gloo-probe)
-    opts=()
+    opts=(--network host --pull=never)
     rank=0 edge=0 nic=enp61s0f3 store=141.147.135.53
     if [[ $action == pp3-link ]]; then
       [[ $pp == 3 && $mode == triple ]] || exit 2
@@ -263,7 +263,14 @@ case "$action" in
       case "$edge/$host" in
         0/53|0/55) ;;
         1/53) nic=enp61s0f0 ;;
-        1/63) nic=enp189s0f2 rank=1 ;;
+        1/63)
+          # The 310P host runs a Docker CLI predating run --pull. Pin the
+          # local image ID instead, so the check cannot fetch a new tag.
+          nic=enp189s0f2 rank=1
+          image=$(docker image inspect --format '{{.Id}}' "$image")
+          [[ $image =~ ^sha256:[a-f0-9]{64}$ ]]
+          opts=(--network host)
+          ;;
         *) exit 2 ;;
       esac
       echo "$host NIC=$nic speed=$(cat "/sys/class/net/$nic/speed")"
@@ -275,7 +282,7 @@ case "$action" in
       rank=1
       opts+=(--mount "type=bind,src=$PWD/pp4-net,dst=/pin,readonly" -e LD_PRELOAD=/pin/pin.so)
     fi
-    timeout -k 5s 80s docker run -i --rm --pull=never --network host \
+    timeout -k 5s 80s docker run -i --rm \
       --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
       -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -e GLOO_SOCKET_IFNAME="$nic" \
       -e OMP_NUM_THREADS=1 "${opts[@]}" --entrypoint python "$image" \

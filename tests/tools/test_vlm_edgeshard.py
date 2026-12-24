@@ -877,3 +877,23 @@ def test_pp3_node_arguments(tmp_path):
     with (run / "npu-smi").open("a") as f:
         f.write("echo '| 32800 1 | 3322 | other | 80 |'\n")
     assert subprocess.run(cmd, env=env, cwd=run, timeout=4).returncode == 4
+
+
+def test_pp3_old_docker_checks_local_image(tmp_path):
+    run = tmp_path / "vlm-123456abcdef"
+    run.mkdir()
+    (run / "pp3.json").write_text("{}")
+    node = Path(v.__file__).with_name("vlm_edge_node.sh")
+    for cmd, body in {
+        "docker": "echo sha256:" + "a" * 64,
+        "cat": "echo 25000",
+        "timeout": 'echo "$@"',
+    }.items():
+        (run / cmd).write_text("#!/bin/sh\n" + body + "\n")
+        (run / cmd).chmod(0o700)
+    env = dict(os.environ, PATH=str(run) + os.pathsep + os.environ["PATH"])
+    for host in ("53", "63"):
+        cmd = ["bash", str(node), "pp3-link", host, "triple", "1"]
+        raw = subprocess.check_output(cmd, env=env, cwd=run, text=True, timeout=4)
+        assert ("--pull" in raw) == (host == "53")
+        assert ("sha256:" + "a" * 64 in raw) == (host == "63")
