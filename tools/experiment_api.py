@@ -192,14 +192,15 @@ def read_managed_tasks(api, cache):
 
 
 def compatible(params, reserved):
-    """Serial jobs run alone. PP2 lanes require disjoint cards on each host."""
+    """Serial jobs run alone. Each lane reserves every card on both hosts."""
     if not reserved:
         return True
     lane = params.get("pair_lane")
     return bool(lane) and all(
         lane != other["pair_lane"]
         and all(
-            params["devices"][host] != other["devices"][host] for host in ("53", "55")
+            set(params["devices"][host]).isdisjoint(other["devices"][host])
+            for host in ("53", "55")
         )
         for other in reserved
     )

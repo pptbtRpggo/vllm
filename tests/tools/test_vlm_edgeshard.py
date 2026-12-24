@@ -646,3 +646,84 @@ def test_pair_reservation_rechecks_spares_and_releases_on_failure(
         raise RuntimeError("test abort")
     with first.paired_cards({"devices": main}) as obtained:
         assert obtained == main
+
+
+@pytest.mark.parametrize("net", ["hccl", "gloo"])
+def test_pp4_latency_plan_and_controls(net):
+    from tools.experiment_api import compatible
+
+    assert not compatible(
+        dict(pair_lane=1, devices={"53": [0, 4], "55": [3, 6]}),
+        [dict(pair_lane=2, devices={"53": [1, 4], "55": [4, 5]})],
+    )
+    h = net == "hccl"
+    ips = (
+        {"53": "141.147.135.53", "55": "141.147.135.55"}
+        if h
+        else {"53": "192.168.23.28", "55": "192.168.23.29"}
+    )
+    cut = [17, 17, 13, 1]
+
+    def stages(counts):
+        result = []
+        for host, f, n in zip(
+            ("53", "53", "55", "55"), v.PP4_CORES[net].split(","), counts, strict=True
+        ):
+            s = dict(node_ip=ips[host], layers=n)
+            if f != "1":
+                s["npu_core_fraction"] = f
+            result.append(s)
+        return dict(stages=result)
+
+    manifest = dict(
+        complete=True,
+        transport="native_hccl" if h else "cpu_gloo",
+        engine_config=dict(
+            num_layers=48,
+            max_model_len=4608,
+            max_num_batched_tokens=16384,
+            max_num_seqs=96,
+            block_size=128,
+            num_gpu_blocks_override=3456,
+            enable_prefix_caching=False,
+        ),
+        hetero_plan=stages([12] * 4),
+        startup_reports=[dict(checkpoint_sha256="a" * 64) if h else {}] * 4,
+        workload=dict(
+            max_tokens=1,
+            iteration_prompts=[[1] * 4] * 16,
+            warmup_iteration_prompts=[[1] * 4] * 8,
+        ),
+    )
+    dp = dict(
+        partitions=cut,
+        memory_feasibility_checked=True,
+        objective="latency",
+        workload="prefill",
+    )
+
+    def load():
+        f = {
+            "profile_exit": dict(returncode=0, profile_and_planning_completed=True),
+            "profile_manifest": manifest,
+            "latency_plan": dp,
+            "recommended_hetero_plan": stages(cut),
+        }
+        raw = v.pack_files(
+            {f"dir/{key}.json": json.dumps(obj).encode() for key, obj in f.items()}
+        )
+        with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as ar:
+            return v.read_pp4(ar, net, ips)
+
+    assert load() == (cut, "a" * 64 if h else None)
+    uniform, chosen = v.pp4_runs(net, cut)
+    assert chosen["parallel"] == ([12, 24, 48, 96] if h else [24])
+    assert uniform["parallel"] == ([8, 12, 16, 24, 32, 48, 64, 96] if h else [16, 24])
+    assert v.pp4_runs(net, [12] * 4) == [uniform]
+    dp["objective"] = "throughput"
+    with pytest.raises(ValueError):
+        load()
+    dp["objective"] = "latency"
+    manifest["hetero_plan"] = stages(cut)
+    with pytest.raises(ValueError):
+        load()

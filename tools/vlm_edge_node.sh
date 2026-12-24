@@ -17,6 +17,18 @@ client="$run-eval"
 image=quay.io/ascend/vllm-ascend:v0.23.0-openeuler
 model=/ssd1/models/Qwen2-VL-7B-Instruct
 if [[ $host == 55 ]]; then model=/home/models/Qwen2-VL-7B-Instruct; fi
+pp=2 transport=hccl
+head_ip="141.147.135.$head" peer_ip=141.147.135.55
+if [[ -f pp4.json ]]; then
+  pp=4
+  model="${model%/*}/CodeLlama-34b-Instruct-hf"
+  if [[ ! -r "$model/config.json" ]]; then
+    for candidate in /ssd1/models/[Cc]ode[Ll]lama*34*[Ii]nstruct* /home/models/[Cc]ode[Ll]lama*34*[Ii]nstruct*; do
+      if [[ -r "$candidate/config.json" ]]; then model=$candidate; break; fi
+    done
+  fi
+  if grep -q '"transport": "gloo"' pp4.json; then transport=gloo; fi
+fi
 api=18087 master=29687
 if [[ -f pair.ports ]]; then
   read -r api master <pair.ports
@@ -38,8 +50,97 @@ if [[ -f bench.conf && $action =~ ^(serve|profile|ttft|prepare|rank|bench)$ ]]; 
   training="$PWD/train_bench.jsonl"
   sample="$PWD/eval_bench.jsonl"
   printf '%s  %s\n' "$train_sha" "$training" "$eval_sha" "$sample" | sha256sum -c --status -
+  if [[ $pp == 4 && $action =~ ^(prepare|bench)$ ]]; then
+    sample="$PWD/llama_eval.jsonl"
+    read -r eval_sha <llama.sha256
+    echo "$eval_sha  $sample" | sha256sum -c --status -
+  fi
 fi
+pp4_network() {
+  local addr nic speed other
+  if [[ $transport == gloo ]]; then
+    ip -o -4 address show | awk '{print $2, $4}' >&2
+    read -r nic addr < <(ip -o -4 address show | awk '$4 ~ /^192\.168\.23\.(28|29)\// {split($4,x,"/"); print $2,x[1]}')
+    nic=${nic%%@*}
+    speed=$(cat "/sys/class/net/$nic/speed")
+    echo "PP4 interface $nic speed=$speed address=$addr" >&2
+    [[ $speed == 25000 ]] || exit 3
+    other=192.168.23.29
+    if [[ $addr == "$other" ]]; then other=192.168.23.28; fi
+    if [[ $host == 53 ]]; then head_ip=$addr peer_ip=$other; else head_ip=$other peer_ip=$addr; fi
+    ip -4 route get "$other" from "$addr" >&2
+    net_args=(--interface "$nic" --ray-port "$((api+2500))")
+  fi
+}
 case "$action" in
+  pp4-info)
+    [[ $pp == 4 && $mode == pair ]] || exit 2
+    echo "CodeLlama model $model"
+    [[ -r "$model/config.json" ]] || { echo "Missing config.json for CodeLlama" >&2; exit 3; }
+    pp4_network 2>&1
+    if [[ $host == 53 ]]; then echo "$head_ip"; else echo "$peer_ip"; fi
+    ;;
+  pp4-input)
+    [[ $pp == 4 && $host == 53 && $mode == pair ]] || exit 2
+    timeout 300s docker run -i --rm --network none \
+      -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -e HF_HUB_OFFLINE=1 \
+      --mount "type=bind,src=$model,dst=/model,readonly" \
+      --mount "type=bind,src=$PWD,dst=/run_data,readonly" \
+      --workdir /run_data --entrypoint python "$image" - "$entry" >llama_eval.jsonl <<'PY'
+import hashlib
+import json
+import sys
+from pathlib import Path
+from transformers import AutoTokenizer
+
+tok = AutoTokenizer.from_pretrained("/model", local_files_only=True)
+template = (Path(sys.argv[1]) / "codellama_instruct.jinja").read_text()
+targets = json.loads(Path("pp4.json").read_bytes())["lengths"]
+if len(targets) != 150 or targets.count(4096) != 22 or sum(targets) != 99011:
+    raise ValueError("Unexpected PP4 schedule")
+
+def size(text):
+    return len(tok.apply_chat_template(
+        [{"role":"user", "content":text}], chat_template=template,
+        add_generation_prompt=True, tokenize=True, return_dict=False))
+
+def fit(text, target, pos):
+    # Preserve complete characters when a new tokenizer expands a question.
+    text = text.strip()
+    original = size(text)
+    if original > target:
+        left, right = 1, len(text)
+        while left < right:
+            mid = (left + right + 1) // 2
+            if size(text[:mid].rstrip()) > target:
+                right = mid - 1
+            else:
+                left = mid
+        text = text[:left].rstrip()
+    # Include sample-specific padding to avoid identical prefixes.
+    gap = target - size(text)
+    for delta in (0, -1, 1, -2, 2):
+        n = gap + delta
+        if n < 0:
+            continue
+        suffix = "".join(" " + chr(97+(pos+7*j)%26) for j in range(n))
+        if size(text + suffix) == target:
+            return text + suffix, original
+    raise ValueError(f"Cannot match input length at {pos}")
+
+rows = Path("eval_150.jsonl").read_bytes().splitlines()
+for pos, (line, target) in enumerate(zip(rows,targets,strict=True)):
+    row = json.loads(line)
+    q, original = fit(row["question"], target, pos)
+    digest = hashlib.sha256(q.encode()).hexdigest()
+    print(json.dumps(dict(id=row["id"],question=q,original=original,target=target)))
+    print("INPUT",pos,row["id"],original,target,digest,file=sys.stderr)
+PY
+    sha256sum llama_eval.jsonl | cut -d ' ' -f1 >llama.sha256
+    read -r sha <llama.sha256
+    awk -F '"original": |, "target": ' '{if(NF!=3) exit 3; total+=$3; short+=($2+0>$3+0); pad+=($2+0<$3+0)}
+      END{if(NR!=150 || total!=99011) exit 4; printf "{\"total\":%d,\"trimmed\":%d,\"padded\":%d,\"sha256\":\"%s\"}\n",total,short,pad,sha}' sha="$sha" llama_eval.jsonl
+    ;;
   wait-ports)
     # The launcher probes with bind() without SO_REUSEADDR. A listener-only
     # check misses TIME_WAIT left behind by the previous service.
@@ -60,7 +161,13 @@ case "$action" in
     ;;
   check)
     ip -o -4 addr show | grep -F " 141.147.135.$host/" >/dev/null
-    [[ -r "$model/config.json" ]] && grep -q Qwen2VLForConditionalGeneration "$model/config.json" || exit 3
+    if [[ $pp == 4 ]]; then
+      echo "CodeLlama path $model"
+      grep -q LlamaForCausalLM "$model/config.json" &&
+        grep -Eq '"num_hidden_layers"[[:space:]]*:[[:space:]]*48[ ,}]' "$model/config.json" || exit 3
+    else
+      [[ -r "$model/config.json" ]] && grep -q Qwen2VLForConditionalGeneration "$model/config.json" || exit 3
+    fi
     docker image inspect --format '{{.Id}}' "$image"
     timeout 15s npu-smi info
     ;;
@@ -134,11 +241,18 @@ print("NPU_OPEN_OK")' 2>&1; then
   profile|ttft|serve)
     cards=$4 layers=$5
     fractions=${NPU_CORE_FRACTIONS:-1/7,1/14}
-    case "$fractions" in
-      1/7,1/14|1/4,1/14|1/6,1/14) ;;
-      *) exit 2 ;;
-    esac
-    [[ $cards =~ ^[0-7](,[0-7])?$ && $layers =~ ^[0-9]+,[0-9]+$ ]]
+    net_args=()
+    if [[ $pp == 4 ]]; then
+      [[ $mode == pair && $cards =~ ^[0-7],[0-7]$ && $layers =~ ^[0-9]+(,[0-9]+){3}$ ]]
+      [[ "$transport:$fractions" == hccl:1,1,1/4,1/8 || "$transport:$fractions" == gloo:1,1,1/3,1/6 ]]
+      pp4_network
+    else
+      case "$fractions" in
+        1/7,1/14|1/4,1/14|1/6,1/14) ;;
+        *) exit 2 ;;
+      esac
+      [[ $cards =~ ^[0-7](,[0-7])?$ && $layers =~ ^[0-9]+,[0-9]+$ ]]
+    fi
     if [[ $host == "$head" ]]; then
       listeners=$(ss -H -ltn "sport = :$api or sport = :$master")
       [[ -z "$listeners" ]] || { echo "Experiment port in use" >&2; exit 5; }
@@ -151,13 +265,18 @@ print("NPU_OPEN_OK")' 2>&1; then
     done
     dir="$PWD/results/$mode/$action-${layers//,/-}"
     mkdir -p "$dir"
-    args=(--pp-size 2 --transport hccl --model "$model" --devices "$cards"
-          --name "$name" --layers "$layers" --log-dir "$dir" --head "141.147.135.$head"
+    args=(--pp-size "$pp" --transport "$transport" --model "$model" --devices "$cards"
+          --name "$name" --layers "$layers" --log-dir "$dir" --head "$head_ip"
           --npu-core-fractions "$fractions" --gpu-memory-utilization 0.9
           --max-model-len "$context" --max-num-batched-tokens "$budget" --max-num-seqs 96
           --block-size 128 --num-gpu-blocks-override "$blocks"
-          --seed 7 --api-port "$api" --master-port "$master" --startup-timeout 900)
-    if [[ $mode == pair ]]; then args+=(--peer 141.147.135.55); fi
+          --api-port "$api" --master-port "$master" --startup-timeout 900)
+    if [[ $mode == pair ]]; then args+=(--peer "$peer_ip"); fi
+    if [[ $transport == hccl ]]; then args+=(--seed 7); fi
+    if [[ $pp == 4 ]]; then
+      args+=(--head-soc 910b --peer-soc 910b "${net_args[@]}")
+      if [[ $action == serve ]]; then args+=(--chat-template codellama-instruct); fi
+    fi
     if [[ $action == ttft ]]; then
       [[ $layers == 14,14 && ($6 == 16 || $6 == 32 || $6 == 1024) ]]
       width=24
@@ -169,7 +288,8 @@ print("NPU_OPEN_OK")' 2>&1; then
       args+=(--expected-checkpoint-sha256 "$6")
     fi
     if [[ $action == profile ]]; then
-      args+=(--profile --profile-dataset "$training")
+      args+=(--profile)
+      if [[ $pp == 2 ]]; then args+=(--profile-dataset "$training"); fi
     fi
     timeout -k 90s 6h bash "$entry/start_hetero_pp_docker.sh" "${args[@]}" 2>&1 | tee "$dir/launch.log"
     ;;
@@ -314,7 +434,7 @@ PY
         [[ ${#plans[@]} == 1 ]]
         cat "${plans[0]}"'
     else
-      [[ $4 =~ ^(ttft-14-14|profile-14-14|serve-[0-9]+-[0-9]+|\.)$ ]]
+      [[ $4 =~ ^(ttft-14-14|profile-14-14|profile-12-12-12-12|serve-[0-9]+-[0-9]+(-[0-9]+-[0-9]+)?|\.)$ ]]
       # shellcheck disable=SC2016
       timeout 480s "${reader[@]}" -ec 'tar czf - "$1"' bash "$4"
     fi
@@ -353,7 +473,7 @@ PY
     exit 8
     ;;
   bench)
-    [[ $host == "$head" && $4 =~ ^(equal|edge|split-[1-9][0-9]?-[1-9][0-9]?)$ ]] || exit 2
+    [[ $host == "$head" && $4 =~ ^(equal|edge|split-[1-9][0-9]?-[1-9][0-9]?(-[1-9][0-9]?-[1-9][0-9]?)?)$ ]] || exit 2
     [[ $5 =~ ^([1-9][0-9]?|100)$ ]] || exit 2
     if [[ $4 == split-* && $6 == eval && ${7:-} != 150 ]]; then exit 2; fi
     target="$mode-$4-$5"

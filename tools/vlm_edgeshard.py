@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Fixed Qwen2-VL text experiments for local or installed Windows use."""
+"""Fixed Qwen2-VL and CodeLlama experiments for local or installed Windows use."""
 
 import argparse
 import hashlib
@@ -41,6 +41,8 @@ PAIRS = {"local": [(8, 12), (16, 24)], "pair": [(8, 12), (64, 96)]}
 EQUAL = "14,14"
 DEFAULT_CORES = "1/7,1/14"
 CORE_PAIRS = (DEFAULT_CORES, "1/4,1/14", "1/6,1/14")
+PP4_CORES = {"hccl": "1,1,1/4,1/8", "gloo": "1,1,1/3,1/6"}
+PP4_INPUT = "ca1b540dc48207dcd2d88019615b1e33eded306b060d2e99695afda87df3b235"
 SAMPLE_SHA = "a5144ae3562c1b0ff1351bb5c2c68002b392a69b49e375dbc5e77fd7b9e21bb8"
 
 
@@ -273,7 +275,7 @@ def length_trial_source(raw, chunk):
     return canonical_source(entries), source_digest(entries)
 
 
-def workload_bundle(blob, budget, extra, lane=None, length_trial=None):
+def workload_bundle(blob, budget, extra, lane=None, length_trial=None, pp4=None):
     """Prepare identical training, warmup and evaluation inputs for both hosts."""
     with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as pkg:
         files = {
@@ -298,9 +300,14 @@ def workload_bundle(blob, budget, extra, lane=None, length_trial=None):
         warm = length_trial["warmup"]
         exact = length_trial.get("unit") == "tokens"
         train = extended_rows(train, [0] * 500 + warm, tokens=exact)
-        sample = extended_rows(sample, length_trial["eval"], tokens=exact)
-        files["source.tar"], sha = length_trial_source(files["source.tar"], chunk)
-        metadata.update(long_prefill_token_threshold=chunk, trial_source_sha256=sha)
+        if pp4:
+            # Retokenize on the host with the exact checkpoint and serving template.
+            files["pp4.json"] = json.dumps(pp4).encode()
+            metadata.update(pp4=pp4["transport"], long_prefill_token_threshold=0)
+        else:
+            sample = extended_rows(sample, length_trial["eval"], tokens=exact)
+            files["source.tar"], sha = length_trial_source(files["source.tar"], chunk)
+            metadata.update(long_prefill_token_threshold=chunk, trial_source_sha256=sha)
     elif extra == 2048:
         train, sample = extended_rows(train), extended_rows(sample)
     elif extra != 0:
@@ -346,8 +353,71 @@ class Cancelled(Exception):
     """Stop this run through its normal service and client cleanup."""
 
 
+def pp4_runs(transport, cut=None):
+    """Deduplicate uniform controls if latency recommends the same cut."""
+    base = [8, 16, 32, 64] if transport == "hccl" else [16]
+    high = [w * 3 // 2 for w in base]
+    uniform = [12] * 4
+    runs = [dict(layers=uniform, parallel=sorted(base + high))]
+    if cut is not None and cut != uniform:
+        runs.append(dict(layers=cut, parallel=high))
+    return runs
+
+
+def validate_pp4(params):
+    """Pin the latency workload. Never accept a requested cut as a measured one."""
+    cfg = params["pp4"]
+    if (
+        not isinstance(cfg, dict)
+        or set(cfg) != {"transport", "lengths"}
+        or not isinstance(cfg["transport"], str)
+        or "length_trial" not in params
+        or not isinstance(params.get("devices"), dict)
+    ):
+        raise ValueError("Missing PP4 input or device configuration")
+    transport = cfg["transport"]
+    frozen = json.dumps(
+        [params["length_trial"], cfg["lengths"]], sort_keys=True, separators=(",", ":")
+    )
+    if (
+        transport not in PP4_CORES
+        or hashlib.sha256(frozen.encode()).hexdigest() != PP4_INPUT
+        or type(params.get("pair_lane")) is not int
+        or params["pair_lane"] not in PAIR_PORTS
+    ):
+        raise ValueError("Wrong PP4 input schedule or lane")
+    devices = params["devices"]
+    if set(devices) != {"53", "55"} or any(
+        not isinstance(ids, list)
+        or len(ids) != 2
+        or any(type(i) is not int or i not in range(8) for i in ids)
+        or len(set(ids)) != 2
+        for ids in devices.values()
+    ):
+        raise ValueError("PP4 requires two distinct cards on each host")
+    expected = dict(
+        action="vlm_edgeshard",
+        topology="pair",
+        stage="matrix",
+        core_fractions=PP4_CORES[transport],
+        fixed_output_tokens=32,
+        eval_count=150,
+        token_budget=16384,
+        extra_input_tokens=0,
+        runs=pp4_runs(transport),
+        devices=devices,
+        pair_lane=params["pair_lane"],
+        pp4=cfg,
+        length_trial=params["length_trial"],
+    )
+    if json.dumps(params, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise ValueError("Wrong PP4 project controls")
+
+
 def validate_matrix(params):
     """Check the PP2 workload before allocating a server or contacting SSH."""
+    if "pp4" in params:
+        return validate_pp4(params)
     mode = params.get("topology")
     runs = params.get("runs")
     head = params.get("local_host", "53")
@@ -559,6 +629,7 @@ def validate_job(job):
             params.keys()
             & {
                 "devices",
+                "pp4",
                 "fixed_output_tokens",
                 "core_fractions",
                 "edgeshard",
@@ -810,6 +881,65 @@ def layers(raw):
     return ",".join(map(str, counts))
 
 
+def read_pp4(archive, transport, addresses):
+    """Require one complete latency plan from the equal four-stage launch."""
+
+    def read(name):
+        (member,) = (m for m in archive if m.isfile() and m.name.endswith("/" + name))
+        return json.load(archive.extractfile(member))
+
+    exit_info = read("profile_exit.json")
+    meta = read("profile_manifest.json")
+    dp = read("latency_plan.json")
+    stages = read("recommended_hetero_plan.json")["stages"]
+    observed = meta["hetero_plan"]["stages"]
+    cfg = meta["engine_config"]
+    limits = dict(
+        num_layers=48,
+        max_model_len=4608,
+        max_num_batched_tokens=16384,
+        max_num_seqs=96,
+        block_size=128,
+        num_gpu_blocks_override=3456,
+    )
+    work = meta["workload"]
+    cut = [s["layers"] for s in stages]
+    ips = [addresses[h] for h in ("53", "53", "55", "55")]
+    reports = meta["startup_reports"]
+    if (
+        not exit_info["profile_and_planning_completed"]
+        or exit_info["returncode"]
+        or not meta["complete"]
+        or len(reports) != 4
+        or meta["transport"] != {"hccl": "native_hccl", "gloo": "cpu_gloo"}[transport]
+        or any(cfg[k] != value for k, value in limits.items())
+        or cfg["enable_prefix_caching"] is not False
+        or work["max_tokens"] != 1
+        or sum(map(len, work["iteration_prompts"])) != 64
+        or sum(map(len, work["warmup_iteration_prompts"])) != 32
+        or [s["layers"] for s in observed] != [12] * 4
+        or any(
+            [s["node_ip"] for s in rows] != ips
+            or [s.get("npu_core_fraction", "1") for s in rows]
+            != PP4_CORES[transport].split(",")
+            for rows in (observed, stages)
+        )
+        or dp["objective"] != "latency"
+        or dp["workload"] != "prefill"
+        or not dp["memory_feasibility_checked"]
+        or dp["partitions"] != cut
+        or any(type(i) is not int or i <= 0 for i in cut)
+        or sum(cut) != 48
+    ):
+        raise ValueError("Invalid CodeLlama PP4 latency profile")
+    checkpoint = None
+    if transport == "hccl":
+        (checkpoint,) = {r["checkpoint_sha256"] for r in reports}
+        if not lower_hex(checkpoint):
+            raise ValueError("Invalid checkpoint")
+    return cut, checkpoint
+
+
 def read_profile(
     path, mode, digest, fractions=DEFAULT_CORES, head="53", *, settings=None
 ):
@@ -1047,6 +1177,13 @@ class Experiment:
 
     def node(self, host, mode, action, args="", timeout=90, *, log=None):
         cmd = f"cd {self.run} && bash node.sh {action} {host} {mode} {args}"
+        if action in ("pp4-input", "pp4-info"):
+            cmd += " 2>&1"
+            try:
+                return self.remote(host, cmd, timeout)
+            except subprocess.CalledProcessError as exc:
+                self.publish(f"{action}-{host}-failed.log", exc.output)
+                raise
         if self.job_dir and action in ("ready", "prepare", "wait-ports", "bench"):
             self.check_cancel()
             path = log or self.work / f"{mode}-{action}.log"
@@ -1119,7 +1256,9 @@ class Experiment:
                     args += " " + self.checkpoint
                 env = ""
                 if action == "serve" or profiling:
-                    if self.core_fractions not in CORE_PAIRS:
+                    if self.core_fractions not in CORE_PAIRS and (
+                        self.core_fractions != PP4_CORES.get(self.workload.get("pp4"))
+                    ):
                         raise ValueError("Unsupported PP2 core fractions")
                     env = f"NPU_CORE_FRACTIONS={self.core_fractions} "
                     if action == "ttft":
@@ -1198,7 +1337,7 @@ class Experiment:
                 raise RuntimeError("Cleanup not confirmed for " + key)
 
     def select_devices(self, host, mode, required=None):
-        count = 2 if mode == "local" else 1
+        count = 2 if mode == "local" or self.workload.get("pp4") else 1
         info = self.node(host, mode, "check")
         selected = []
         available = idle_cards(info)
@@ -1584,9 +1723,9 @@ class Experiment:
                 with ExitStack() as stack:
                     try:
                         for host in ("53", "55"):
-                            name = f"pp-{host}-{devices[host][0]}.lock"
-                            path = self.work.parent / name
-                            lock_worker(stack.enter_context(path.open("a+b")))
+                            for card in sorted(devices[host]):
+                                path = self.work.parent / f"pp-{host}-{card}.lock"
+                                lock_worker(stack.enter_context(path.open("a+b")))
                     except (PermissionError, BlockingIOError):
                         continue
                     yield devices
@@ -1597,14 +1736,16 @@ class Experiment:
                 time.sleep(3)
 
     def wait_pair_cards(self, devices):
-        """Wait for the two pinned physical cards without touching busy devices."""
+        """Wait for all pinned physical cards without touching busy devices."""
         deadline = time.monotonic() + 1800
         while True:
             self.check_cancel()
             busy = [
                 host
                 for host, ids in devices.items()
-                if str(ids[0]) not in idle_cards(self.node(host, "pair", "check"))
+                if not set(map(str, ids)).issubset(
+                    idle_cards(self.node(host, "pair", "check"))
+                )
             ]
             if not busy:
                 return
@@ -1670,6 +1811,31 @@ class Experiment:
         self.comparison_info["recovered_from"] = parent
         return split
 
+    def pp4_profile(self, transport):
+        """Measure before choosing a split, keeping the two networks separate."""
+        addresses = self.workload["addresses"]
+        self.status("pair-tokenizing")
+        raw = self.node("53", "pair", "pp4-input", timeout=360)
+        self.publish("pair-tokenization.log", raw)
+        prepared = json.loads(raw.splitlines()[-1])
+        if not lower_hex(prepared["sha256"]) or prepared["total"] != 99011:
+            raise ValueError("Wrong CodeLlama input lengths")
+        self.workload.update(eval_sha256=prepared["sha256"], input_stats=prepared)
+        self.node("53", "pair", "wait-ports", timeout=160)
+        with self.running("pair", "profile", "12,12,12,12"):
+            self.check_cancel()
+        self.status("pair-reading-latency")
+        for host in ("53", "55"):
+            self.archive(host, "pair-profile", "results/pair/profile-12-12-12-12")
+        with tarfile.open(
+            self.out / f"{self.run}-pair-profile-53.tar.gz", "r:gz"
+        ) as src:
+            cut, self.checkpoint = read_pp4(src, transport, addresses)
+        self.recommendations["latency"] = cut
+        runs = pp4_runs(transport, cut)
+        self.status("pair-latency-recommended", runs=runs)
+        return runs
+
     def run_matrix(self, params, mode, hosts, devices):
         self.core_fractions = params.get("core_fractions", DEFAULT_CORES)
         runs = params["runs"]
@@ -1690,6 +1856,8 @@ class Experiment:
             self.check_cancel()
             cards = ",".join(map(str, devices[host])) if devices else None
             self.devices[mode][host] = self.select_devices(host, mode, cards)
+        if "pp4" in params:
+            runs = self.pp4_profile(params["pp4"]["transport"])
         if params.get("edgeshard"):
             runs = self.profiled_runs(mode, runs[0])
         if params.get("compare_edgeshard"):
@@ -1814,6 +1982,7 @@ class Experiment:
                     resume["extra_input_tokens"],
                     self.pair_lane,
                     resume.get("length_trial"),
+                    resume.get("pp4"),
                 )
                 if custom:
                     with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as pkg:
@@ -1826,6 +1995,19 @@ class Experiment:
                 self.check_cancel()
                 self.status("deploy-" + host)
                 self.upload(host, blob)
+            if self.workload.get("pp4"):
+                self.status("pair-checking-model-and-network")
+                ips = {}
+                for host in ("53", "55"):
+                    raw = self.node(host, "pair", "pp4-info")
+                    self.publish(f"pair-network-{host}.log", raw)
+                    ips[host] = raw.decode().splitlines()[-1]
+                if self.workload["pp4"] == "gloo" and set(ips.values()) != {
+                    "192.168.23.28",
+                    "192.168.23.29",
+                }:
+                    raise ValueError("Unexpected 25G host addresses")
+                self.workload["addresses"] = ips
             self.status("uploaded", sha256=hashlib.sha256(blob).hexdigest())
             self.check_cancel()
             if stage == "matrix":
