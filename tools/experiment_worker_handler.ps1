@@ -80,6 +80,11 @@ if ($EdgeShard) {
     }
     if (!$HeadLogin -or !$PeerLogin) { throw "Missing SSH login for 53 or 55" }
     $RunArgs = @($HeadLogin, $PeerLogin)
+    if ($Plan -and $Plan.topology -eq "triple") {
+        $Third = Find-ExperimentSshTarget $Ssh "experiment-peer" "141.147.135.63"
+        if (!$Third) { throw "Missing SSH login for 63" }
+        $RunArgs += @("--third", $Third)
+    }
     if ($QueuedRequest) { $RunArgs += @("--queued", $QueuedRequest) }
     & py -3 -u (Join-Path $PSScriptRoot "vlm_edgeshard.py") @RunArgs
     exit $LASTEXITCODE

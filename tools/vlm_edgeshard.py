@@ -43,6 +43,9 @@ EQUAL = "14,14"
 DEFAULT_CORES = "1/7,1/14"
 CORE_PAIRS = (DEFAULT_CORES, "1/4,1/14", "1/6,1/14")
 PP4_CORES = {"hccl": "1,1,1/4,1/8", "gloo": "1,1,1/3,1/6"}
+PP3_HOSTS = ("55", "53", "63")
+PP3_CORES = "1,1/6,1"
+PP3_LINKS = ["192.168.23.29", "192.168.23.28", "192.168.24.25", "192.168.24.35"]
 PP4_INPUT = "ca1b540dc48207dcd2d88019615b1e33eded306b060d2e99695afda87df3b235"
 SAMPLE_SHA = "a5144ae3562c1b0ff1351bb5c2c68002b392a69b49e375dbc5e77fd7b9e21bb8"
 
@@ -276,27 +279,53 @@ def length_trial_source(raw, chunk):
     return canonical_source(entries), source_digest(entries)
 
 
-def pp4_gloo_source(raw):
+def pp4_gloo_source(raw, *, triple=False):
     """Separate Ray node identity from the Gloo data NIC in this job only."""
     entries = source_entries(raw)
     key = f"{ENTRY}/start_hetero_pp.py"
     mode, launcher = entries[key]
-    marker = b'    ray = [\n        python,\n        "-m",\n        "ray.scripts.scripts",'
+    marker = (
+        b'    ray = [\n        python,\n        "-m",\n        "ray.scripts.scripts",'
+    )
     if launcher.count(marker) != 1:
         raise ValueError("Unknown PP4 Ray launcher")
-    patch = b'''    updates["GLOO_SOCKET_IFNAME"] = "enp61s0f3"
+    patch = b"""    updates["GLOO_SOCKET_IFNAME"] = "enp61s0f3"
     if role == "worker":
         lib = "/work/vllm/pp4-net/pin.so"
         if not Path(lib).is_file():
             raise ValueError("Missing PP4 data interface binding")
         prior = environment.get("LD_PRELOAD")
         updates["LD_PRELOAD"] = lib + (":" + prior if prior else "")
-'''
+"""
+    if triple:
+        # PP3 has separate adjacent data channels. Preserve the management
+        # interface, and pin only 55's data connection to 53 as in PP4.
+        patch = b'    if role == "head":\n' + patch.split(b"\n", 2)[2]
+        link = "vllm/distributed/hetero_pp/data_links.py"
+        perm, channels = entries[link]
+        connect = b"        route.connect((peer_ip, 9))"
+        lookup = b'[ip_tool, "-j", "-4", "route", "get", peer_ip, "from", local_ip]'
+        if channels.count(connect) != 1 or channels.count(lookup) != 1:
+            raise ValueError("Unknown PP3 interface checks")
+        pin = b"""        pinned = (local_ip, peer_ip) == (
+            "192.168.23.29", "192.168.23.28")
+        if pinned:
+            if interface != "enp61s0f3":
+                raise ValueError("Wrong PP3 interface on 55")
+            route.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE,
+                             interface.encode() + bytes(1))
+"""
+        channels = channels.replace(connect, pin + connect).replace(
+            lookup, lookup + b' + (["oif", interface] if pinned else [])'
+        )
+        entries[link] = (perm, channels)
     entries[key] = (mode, launcher.replace(marker, patch + marker))
     return canonical_source(entries), source_digest(entries)
 
 
-def workload_bundle(blob, budget, extra, lane=None, length_trial=None, pp4=None):
+def workload_bundle(
+    blob, budget, extra, lane=None, length_trial=None, pp4=None, pp3=None
+):
     """Prepare identical training, warmup and evaluation inputs for both hosts."""
     with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as pkg:
         files = {
@@ -321,7 +350,16 @@ def workload_bundle(blob, budget, extra, lane=None, length_trial=None, pp4=None)
         warm = length_trial["warmup"]
         exact = length_trial.get("unit") == "tokens"
         train = extended_rows(train, [0] * 500 + warm, tokens=exact)
-        if pp4:
+        if pp3:
+            files["pp3.json"] = json.dumps(pp3).encode()
+            files["source.tar"], sha = pp4_gloo_source(files["source.tar"], triple=True)
+            metadata.update(
+                pp3="gloo",
+                long_prefill_token_threshold=0,
+                trial_source_sha256=sha,
+                gloo_links=PP3_LINKS,
+            )
+        elif pp4:
             # Retokenize on the host with the exact checkpoint and serving template.
             files["pp4.json"] = json.dumps(pp4).encode()
             metadata.update(pp4=pp4["transport"], long_prefill_token_threshold=0)
@@ -452,8 +490,64 @@ def validate_pp4(params):
         raise ValueError("Wrong PP4 project controls")
 
 
+def pp3_runs(uniform, cut=None):
+    runs = [dict(layers=uniform, parallel=[8, 12, 16, 24, 32, 48])]
+    if cut is not None and cut != uniform:
+        runs.append(dict(layers=cut, parallel=[12, 24, 48]))
+    return runs
+
+
+def validate_pp3(params):
+    cfg = params.get("pp3")
+    if (
+        not isinstance(cfg, dict)
+        or set(cfg) != {"uniform", "lengths"}
+        or cfg["uniform"] not in ([10, 9, 9], [10, 10, 8])
+        or not all(type(i) is int for i in cfg["uniform"])
+    ):
+        raise ValueError("Invalid PP3 equal split")
+    frozen = json.dumps(
+        [params.get("length_trial"), cfg["lengths"]],
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    if hashlib.sha256(frozen.encode()).hexdigest() != PP4_INPUT:
+        raise ValueError("Wrong PP3 input schedule")
+    devices = params.get("devices")
+    if (
+        not isinstance(devices, dict)
+        or set(devices) != set(PP3_HOSTS)
+        or any(
+            not isinstance(ids, list)
+            or len(ids) != 1
+            or type(ids[0]) is not int
+            or ids[0] not in range(8)
+            for ids in devices.values()
+        )
+    ):
+        raise ValueError("PP3 requires one card on each host")
+    expected = dict(
+        action="vlm_edgeshard",
+        topology="triple",
+        stage="matrix",
+        core_fractions=PP3_CORES,
+        fixed_output_tokens=32,
+        eval_count=150,
+        token_budget=16384,
+        extra_input_tokens=0,
+        runs=pp3_runs(cfg["uniform"]),
+        devices=devices,
+        pp3=cfg,
+        length_trial=params["length_trial"],
+    )
+    if json.dumps(params, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise ValueError("Wrong PP3 project controls")
+
+
 def validate_matrix(params):
     """Check the PP2 workload before allocating a server or contacting SSH."""
+    if "pp3" in params or params.get("topology") == "triple":
+        return validate_pp3(params)
     if "pp4" in params:
         return validate_pp4(params)
     mode = params.get("topology")
@@ -667,6 +761,7 @@ def validate_job(job):
             params.keys()
             & {
                 "devices",
+                "pp3",
                 "pp4",
                 "fixed_output_tokens",
                 "core_fractions",
@@ -707,7 +802,10 @@ def validate_job(job):
     if (
         set(params) != keys
         or params["action"] != "vlm_edgeshard"
-        or params["topology"] not in ("local", "pair", "both")
+        or (
+            params["topology"] not in ("local", "pair", "both")
+            and not (params["topology"] == "triple" and params["stage"] == "matrix")
+        )
         or params["stage"] not in ("check", "profile", "full", "resume", "matrix")
     ):
         raise ValueError("Invalid installed EdgeShard job")
@@ -919,8 +1017,8 @@ def layers(raw):
     return ",".join(map(str, counts))
 
 
-def read_pp4(archive, transport, addresses):
-    """Require one complete latency plan from the equal four-stage launch."""
+def read_pp4(archive, transport, addresses, *, pp3_uniform=None):
+    """Read a verified equal-stage latency profile on the project topology."""
 
     def read(name):
         (member,) = (m for m in archive if m.isfile() and m.name.endswith("/" + name))
@@ -932,8 +1030,18 @@ def read_pp4(archive, transport, addresses):
     stages = read("recommended_hetero_plan.json")["stages"]
     observed = meta["hetero_plan"]["stages"]
     cfg = meta["engine_config"]
+    triple = pp3_uniform is not None
+    uniform = pp3_uniform if triple else [12] * 4
+    cores = PP3_CORES if triple else PP4_CORES[transport]
+    nodes = PP3_HOSTS if triple else ("53", "53", "55", "55")
+    if triple and (
+        transport != "gloo"
+        or meta["hetero_plan"].get("gloo_links") != PP3_LINKS
+        or [s["soc"] for s in observed] != ["910B", "910B", "310P"]
+    ):
+        raise ValueError("Wrong PP3 topology")
     limits = dict(
-        num_layers=48,
+        num_layers=sum(uniform),
         max_model_len=4608,
         max_num_batched_tokens=16384,
         max_num_seqs=96,
@@ -942,24 +1050,23 @@ def read_pp4(archive, transport, addresses):
     )
     work = meta["workload"]
     cut = [s["layers"] for s in stages]
-    ips = [addresses[h] for h in ("53", "53", "55", "55")]
+    ips = [addresses[h] for h in nodes]
     reports = meta["startup_reports"]
     if (
         not exit_info["profile_and_planning_completed"]
         or exit_info["returncode"]
         or not meta["complete"]
-        or len(reports) != 4
+        or len(reports) != len(uniform)
         or meta["transport"] != {"hccl": "native_hccl", "gloo": "cpu_gloo"}[transport]
         or any(cfg[k] != value for k, value in limits.items())
         or cfg["enable_prefix_caching"] is not False
         or work["max_tokens"] != 1
         or sum(map(len, work["iteration_prompts"])) != 64
         or sum(map(len, work["warmup_iteration_prompts"])) != 32
-        or [s["layers"] for s in observed] != [12] * 4
+        or [s["layers"] for s in observed] != uniform
         or any(
             [s["node_ip"] for s in rows] != ips
-            or [s.get("npu_core_fraction", "1") for s in rows]
-            != PP4_CORES[transport].split(",")
+            or [s.get("npu_core_fraction", "1") for s in rows] != cores.split(",")
             for rows in (observed, stages)
         )
         or dp["objective"] != "latency"
@@ -967,9 +1074,13 @@ def read_pp4(archive, transport, addresses):
         or not dp["memory_feasibility_checked"]
         or dp["partitions"] != cut
         or any(type(i) is not int or i <= 0 for i in cut)
-        or sum(cut) != 48
+        or sum(cut) != sum(uniform)
     ):
-        raise ValueError("Invalid CodeLlama PP4 latency profile")
+        raise ValueError(
+            "Invalid PP3 latency profile"
+            if triple
+            else "Invalid CodeLlama PP4 latency profile"
+        )
     checkpoint = None
     if transport == "hccl":
         (checkpoint,) = {r["checkpoint_sha256"] for r in reports}
@@ -1234,18 +1345,23 @@ class Experiment:
                 f"timeout 135s bash -s -- pp4-network-only {node} pair"
             )
             return subprocess.run(
-                self.command(node, cmd), input=raw.replace(b"\r\n", b"\n"),
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=150
+                self.command(node, cmd),
+                input=raw.replace(b"\r\n", b"\n"),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                timeout=150,
             )
 
         with ThreadPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(run, ("53", "55")))
         for result in results:
             print(result.stdout.decode("utf-8", "replace"), flush=True)
-        return int(any(
-            r.returncode or b"PP4_GLOO_OK" not in r.stdout.splitlines()
-            for r in results
-        ))
+        return int(
+            any(
+                r.returncode or b"PP4_GLOO_OK" not in r.stdout.splitlines()
+                for r in results
+            )
+        )
 
     def check_cancel(self):
         if self.job_dir and (self.job_dir / "cancel.json").is_file():
@@ -1285,7 +1401,14 @@ class Experiment:
 
     def node(self, host, mode, action, args="", timeout=90, *, log=None):
         cmd = f"cd {self.run} && bash node.sh {action} {host} {mode} {args}"
-        if action in ("pp4-input", "pp4-info", "pp4-gloo-probe"):
+        if action in (
+            "pp4-input",
+            "pp4-info",
+            "pp4-gloo-probe",
+            "pp3-info",
+            "pp3-input",
+            "pp3-link",
+        ):
             cmd += " 2>&1"
             try:
                 return self.remote(host, cmd, timeout)
@@ -1343,6 +1466,8 @@ class Experiment:
         procs = {}
         key = mode + "-" + action + "-" + split.replace(",", "-")
         hosts = ["53", "55"] if mode == "pair" and action != "client" else [self.head]
+        if mode == "triple":
+            hosts = PP3_HOSTS
         stop = "stopclient" if action == "client" else "stop"
         clean = True
         logs = [f"{key}-{host}.log" for host in hosts]
@@ -1365,9 +1490,12 @@ class Experiment:
                     args += " " + self.checkpoint
                 env = ""
                 if action == "serve" or profiling:
-                    if self.core_fractions not in CORE_PAIRS and (
-                        self.core_fractions != PP4_CORES.get(self.workload.get("pp4"))
-                    ):
+                    valid = self.core_fractions in CORE_PAIRS or (
+                        self.core_fractions == PP4_CORES.get(self.workload.get("pp4"))
+                    )
+                    if mode == "triple":
+                        valid = self.core_fractions == PP3_CORES
+                    if not valid:
                         raise ValueError("Unsupported PP2 core fractions")
                     env = f"NPU_CORE_FRACTIONS={self.core_fractions} "
                     if action == "ttft":
@@ -1393,7 +1521,11 @@ class Experiment:
                 last = {}
                 while head.poll() is None:
                     self.check_cancel()
-                    if mode == "pair" and procs["55"][0].poll() not in (None, 0):
+                    if any(
+                        p.poll() not in (None, 0)
+                        for h, (p, _) in procs.items()
+                        if h != self.head
+                    ):
                         raise RuntimeError(key + " peer failed")
                     if time.monotonic() >= next_update:
                         for host, (_, log) in procs.items():
@@ -1450,6 +1582,13 @@ class Experiment:
         info = self.node(host, mode, "check")
         selected = []
         available = idle_cards(info)
+        if host == "63":
+            available = [
+                str(i)
+                for i in range(8)
+                if f"PP3_IDLE_DEVICE {i}".encode() in info.splitlines()
+            ]
+            self.publish("triple-inventory-63.log", info)
         cards = available if required is None else required.split(",")
         if required is not None and (
             len(cards) != count
@@ -1460,7 +1599,9 @@ class Experiment:
         for card in cards:
             key = f"{mode}-probe-{host}-{card}.log"
             try:
-                raw = self.node(host, mode, "probe", card, timeout=150)
+                raw = self.node(
+                    host, mode, "probe", card, timeout=210 if host == "63" else 150
+                )
             except subprocess.CalledProcessError as exc:
                 self.publish(key, exc.output)
                 if exc.returncode != 4:
@@ -1871,6 +2012,8 @@ class Experiment:
         validate_matrix(params)
         self.head = params.get("local_host", "53")
         hosts = ("53", "55") if mode == "pair" else (self.head,)
+        if mode == "triple":
+            self.head, hosts = "55", PP3_HOSTS
         devices = params.get("devices")
         if params.get("pair_lane"):
             with self.paired_cards(params) as selected:
@@ -2008,6 +2151,54 @@ class Experiment:
         self.status("pair-latency-recommended", runs=runs)
         return runs
 
+    def pp3_preflight(self):
+        """Prove both adjacent data paths before starting any model process."""
+        self.status("triple-network-preflight")
+        for host in PP3_HOSTS:
+            raw = self.node(host, "triple", "pp3-info")
+            self.publish(f"triple-info-{host}.log", raw)
+        for edge, nodes in enumerate(zip(PP3_HOSTS, PP3_HOSTS[1:])):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                probes = {
+                    h: pool.submit(
+                        self.node, h, "triple", "pp3-link", str(edge), timeout=125
+                    )
+                    for h in nodes
+                }
+                for h, future in probes.items():
+                    raw = future.result()
+                    self.publish(f"triple-link-{edge}-{h}.log", raw)
+                    if b"PP3_GLOO_OK" not in raw.splitlines():
+                        raise ValueError(f"Unconfirmed Gloo link {edge} on {h}")
+        self.status("triple-tokenizing")
+        raw = self.node(self.head, "triple", "pp3-input", timeout=360)
+        self.publish("triple-tokenization.log", raw)
+        inputs = json.loads(raw.splitlines()[-1])
+        if not lower_hex(inputs["sha256"]) or inputs["total"] != 99011:
+            raise ValueError("Wrong Qwen input lengths")
+        self.workload.update(eval_sha256=inputs["sha256"], input_stats=inputs)
+
+    def pp3_profile(self, uniform):
+        mode = "triple"
+        split = ",".join(map(str, uniform))
+        self.node(self.head, mode, "wait-ports", timeout=160)
+        with self.running(mode, "profile", split):
+            self.check_cancel()
+        self.status("triple-reading-latency")
+        for h in PP3_HOSTS:
+            self.archive(
+                h, "triple-profile", f"results/triple/profile-{split.replace(',', '-')}"
+            )
+        addresses = {h: f"141.147.135.{h}" for h in PP3_HOSTS}
+        with tarfile.open(
+            self.out / f"{self.run}-triple-profile-55.tar.gz", "r:gz"
+        ) as src:
+            cut, _ = read_pp4(src, "gloo", addresses, pp3_uniform=uniform)
+        self.recommendations["latency"] = cut
+        runs = pp3_runs(uniform, cut)
+        self.status("triple-latency-recommended", runs=runs)
+        return runs
+
     def run_matrix(self, params, mode, hosts, devices):
         self.core_fractions = params.get("core_fractions", DEFAULT_CORES)
         runs = params["runs"]
@@ -2031,6 +2222,8 @@ class Experiment:
         if "pp4" in params:
             cfg = params["pp4"]
             runs = self.pp4_profile(cfg["transport"], cfg.get("resume"))
+        if mode == "triple":
+            runs = self.pp3_profile(params["pp3"]["uniform"])
         if params.get("edgeshard"):
             runs = self.profiled_runs(mode, runs[0])
         if params.get("compare_edgeshard"):
@@ -2106,7 +2299,7 @@ class Experiment:
                 raise ValueError("Source request does not match execution")
         self.eval_count = (resume or {}).get("eval_count", 400)
         if stage == "matrix":
-            self.head = resume.get("local_host", "53")
+            self.head = "55" if topology == "triple" else resume.get("local_host", "53")
             self.pair_lane = resume.get("pair_lane")
             self.fixed_output_tokens = resume.get("fixed_output_tokens")
             self.core_fractions = resume.get("core_fractions", DEFAULT_CORES)
@@ -2156,6 +2349,7 @@ class Experiment:
                     self.pair_lane,
                     resume.get("length_trial"),
                     resume.get("pp4"),
+                    resume.get("pp3"),
                 )
                 if custom:
                     with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as pkg:
@@ -2164,10 +2358,15 @@ class Experiment:
                             ids=json.load(pkg.extractfile("sample_ids.json")),
                         )
                 self.status("workload-ready")
-            for host in ("53", "55") if "pair" in modes else (self.head,):
+            hosts = ("53", "55") if "pair" in modes else (self.head,)
+            if topology == "triple":
+                hosts = PP3_HOSTS
+            for host in hosts:
                 self.check_cancel()
                 self.status("deploy-" + host)
                 self.upload(host, blob)
+            if topology == "triple":
+                self.pp3_preflight()
             if self.workload.get("pp4"):
                 self.status("pair-checking-model-and-network")
                 ips = {}
@@ -2183,8 +2382,9 @@ class Experiment:
                     # Verify the actual torch data sockets before loading any NPU.
                     with ThreadPoolExecutor(max_workers=2) as pool:
                         checks = {
-                            h: pool.submit(self.node, h, "pair", "pp4-gloo-probe",
-                                           timeout=105)
+                            h: pool.submit(
+                                self.node, h, "pair", "pp4-gloo-probe", timeout=105
+                            )
                             for h in ("53", "55")
                         }
                         for host, future in checks.items():
@@ -2256,6 +2456,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("head")
     parser.add_argument("peer")
+    parser.add_argument("--third")
     parser.add_argument("--queued", type=Path)
     parser.add_argument("--check-pp4-network", action="store_true")
     args = parser.parse_args()
@@ -2294,6 +2495,10 @@ def main():
         except OSError as exc:
             raise SystemExit("Another EdgeShard experiment is running") from exc
         experiment = Experiment(state, args.head, args.peer, job_dir=folder)
+        if options.get("topology") == "triple":
+            if not args.third:
+                raise ValueError("Missing 310P target")
+            experiment.targets["63"] = args.third
         if args.check_pp4_network:
             return experiment.check_pp4_network()
         try:

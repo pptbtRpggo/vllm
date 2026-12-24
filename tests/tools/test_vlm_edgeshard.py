@@ -781,7 +781,7 @@ def test_resume_pp4_after_uniform_only(tmp_path, monkeypatch):
 def test_pp4_gloo_route_is_job_private():
     # Test binding at launch after host discovery, not in a shared environment.
     key = f"{v.ENTRY}/start_hetero_pp.py"
-    src = b'''def launch(role, environment):
+    src = b"""def launch(role, environment):
     updates = {"VLLM_HOST_IP": "control", "GLOO_SOCKET_IFNAME": "control"}
     ray = [
         python,
@@ -789,15 +789,91 @@ def test_pp4_gloo_route_is_job_private():
         "ray.scripts.scripts",
     ]
     return updates
-'''
+"""
     original = v.canonical_source({key: ("100644", src)})
     changed, digest = v.pp4_gloo_source(original)
     assert v.source_entries(original)[key][1] == src
     entries = v.source_entries(changed)
     assert v.source_digest(entries) == digest
-    assert b'enp61s0f3' in entries[key][1]
+    assert b"enp61s0f3" in entries[key][1]
     assert b'if role == "worker":' in entries[key][1]
     assert b'"/work/vllm/pp4-net/pin.so"' in entries[key][1]
     compile(entries[key][1], key, "exec")
     with pytest.raises(ValueError, match="Unknown PP4"):
         v.pp4_gloo_source(v.canonical_source({key: ("100644", b"changed")}))
+
+
+def test_three_host_matrix_controls(monkeypatch):
+    uniform = [10, 9, 9]
+    cfg = dict(lengths=[10], uniform=uniform)
+    pp = dict(
+        action="vlm_edgeshard",
+        topology="triple",
+        stage="matrix",
+        core_fractions=v.PP3_CORES,
+        fixed_output_tokens=32,
+        eval_count=150,
+        token_budget=16384,
+        extra_input_tokens=0,
+        runs=v.pp3_runs(uniform),
+        devices={h: [3] for h in v.PP3_HOSTS},
+        pp3=cfg,
+        length_trial={},
+    )
+
+    monkeypatch.setattr(v, "PP4_INPUT", hashlib.sha256(b"[{},[10]]").hexdigest())
+    v.validate_job(dict(parameters=pp, commit=v.SOURCE))
+    for mismatch in (
+        dict(devices={"55": [3], "53": [3]}),
+        dict(pair_lane=1),
+        dict(pp3=dict(cfg, lengths=[11])),
+        dict(runs=v.pp3_runs(uniform, [26, 1, 1])),
+        dict(topology="pair"),
+        dict(core_fractions="1,1/2,1"),
+    ):
+        with pytest.raises(ValueError):
+            v.validate_matrix(dict(pp, **mismatch))
+    base, chosen = v.pp3_runs(uniform, [24, 3, 1])
+    assert base["parallel"] == [8, 12, 16, 24, 32, 48]
+    assert chosen == dict(parallel=[12, 24, 48], layers=[24, 3, 1])
+    assert v.pp3_runs(uniform, uniform) == [base]
+
+
+def test_pp3_node_arguments(tmp_path):
+    run = tmp_path / "vlm-123456abcdef"
+    run.mkdir()
+    (run / "pp3.json").write_text("{}")
+    (run / "bench.conf").write_text("16384 0 " + ("a" * 64 + " ") * 2 + "\n")
+    for cmd, body in {
+        "sha256sum": "cat >/dev/null",
+        "ss": "exit 0",
+        "npu-smi": (
+            "echo 'No running processes found in NPU 7'\n"
+            "echo '| 32800 310P3 | OK | NA 48 0 / 0 |'\n"
+            "echo '| 1 7 | 0000:82:00.0 | 0 1253 / 21005 |'\n"
+            "echo '| NPU Chip | Process id | Process name | Process memory |'\n"
+            "echo '| 32800 0 | 3244 | other | 15124 |'"
+        ),
+        "timeout": 'case "$*" in *npu-smi*) npu-smi info;; *) echo "$@";; esac',
+    }.items():
+        (run / cmd).write_text("#!/bin/sh\n" + body + "\n")
+        (run / cmd).chmod(0o700)
+    env = dict(
+        os.environ,
+        PATH=str(run) + os.pathsep + os.environ["PATH"],
+        NPU_CORE_FRACTIONS=v.PP3_CORES,
+    )
+    node = Path(v.__file__).with_name("vlm_edge_node.sh")
+    for host in v.PP3_HOSTS:
+        cmd = ["bash", str(node), "profile", host, "triple", "7", "10,9,9"]
+        raw = subprocess.check_output(cmd, env=env, cwd=run, text=True, timeout=4)
+        assert "--pp-size 3 --transport gloo" in raw
+        assert "--head 141.147.135.55" in raw
+        assert "--middle 141.147.135.53" in raw
+        assert "--peer 141.147.135.63 --peer-soc 310p" in raw
+        assert "--gloo-links " + ",".join(v.PP3_LINKS) in raw
+        assert "--max-num-batched-tokens 16384" in raw
+        assert "--profile" in raw and "--profile-ttft" not in raw
+    with (run / "npu-smi").open("a") as f:
+        f.write("echo '| 32800 1 | 3322 | other | 80 |'\n")
+    assert subprocess.run(cmd, env=env, cwd=run, timeout=4).returncode == 4

@@ -7,7 +7,12 @@ set -euo pipefail
 export LC_ALL=C
 action=$1 host=$2 mode=$3
 run=$(basename "$PWD")
-[[ $run =~ ^vlm-[a-f0-9]{12}$ && $host =~ ^(53|55)$ && $mode =~ ^(local|pair)$ ]] || exit 2
+[[ $run =~ ^vlm-[a-f0-9]{12}$ ]] || exit 2
+if [[ -f pp3.json ]]; then
+  [[ $host =~ ^(53|55|63)$ && ($mode == triple || ($mode == local && $host == 55)) ]] || exit 2
+else
+  [[ $host =~ ^(53|55)$ && $mode =~ ^(local|pair)$ ]] || exit 2
+fi
 head=53
 if [[ $mode == local ]]; then head=$host; fi
 entry=examples/online_serving/hetero_pp
@@ -19,7 +24,12 @@ model=/ssd1/models/Qwen2-VL-7B-Instruct
 if [[ $host == 55 ]]; then model=/home/models/Qwen2-VL-7B-Instruct; fi
 pp=2 transport=hccl
 head_ip="141.147.135.$head" peer_ip=141.147.135.55
-if [[ -f pp4.json ]]; then
+if [[ -f pp3.json ]]; then
+  pp=3 transport=gloo head=55 head_ip=141.147.135.55 peer_ip=141.147.135.63
+  model=/home/models/Qwen2.5-7B-Instruct
+  if [[ $host == 53 ]]; then model=/ssd1/models/Qwen2.5-7B-Instruct; fi
+  if [[ $host == 63 ]]; then image=quay.io/ascend/vllm-ascend:v0.23.0-310p-openeuler; fi
+elif [[ -f pp4.json ]]; then
   pp=4
   model="${model%/*}/CodeLlama-34b-Instruct-hf"
   if [[ ! -r "$model/config.json" ]]; then
@@ -50,12 +60,57 @@ if [[ -f bench.conf && $action =~ ^(serve|profile|ttft|prepare|rank|bench)$ ]]; 
   training="$PWD/train_bench.jsonl"
   sample="$PWD/eval_bench.jsonl"
   printf '%s  %s\n' "$train_sha" "$training" "$eval_sha" "$sample" | sha256sum -c --status -
-  if [[ $pp == 4 && $action =~ ^(prepare|bench)$ ]]; then
+  if [[ $pp -ge 3 && $action =~ ^(prepare|bench)$ ]]; then
     sample="$PWD/llama_eval.jsonl"
     read -r eval_sha <llama.sha256
     echo "$eval_sha  $sample" | sha256sum -c --status -
   fi
 fi
+device_inventory() {
+  if [[ $host != 63 ]]; then
+    timeout 15s npu-smi info
+    return
+  fi
+  # On 310P, device 7 can be chip 1 of board 32800. The process table
+  # identifies the board and chip, never the /dev/davinci device number.
+  timeout -k 3s 65s npu-smi info | awk -F '|' '
+    {print}
+    /NPU +Chip/ && /Process id/ {tab=1; next}
+    NF >= 5 {
+      for(i=2;i<=4;i++) {
+        gsub(/^ +| +$/, "", $i)
+        gsub(/ +/, " ", $i)
+      }
+      if (tab) {
+        if ($2 ~ /^[0-9]+ [0-9]+$/ && $3 ~ /^[0-9]+$/) busy[$2]=1
+        else if ($2 !~ /^No running processes found/) bad=1
+      } else if ($2 ~ /^[0-9]+ 310P[0-9]*$/) {
+        split($2, a, " "); board=a[1]; ok=($3=="OK")
+      } else if (board!="" && $2 ~ /^[0-9]+ [0-7]$/ && $3 ~ /:/) {
+        split($2, a, " "); key=board " " a[1]; id=a[2]
+        if (++seen[id]>1) bad=1
+        if (ok && $4 ~ /^0 [0-9]+ *\/ *[0-9]+$/) {
+          sub(/^0 /, "", $4); split($4, mem, "/")
+          if (mem[1]+0 < 2048 && mem[2]+0 >= 16000) candidate[id]=key
+        }
+        board=""
+      }
+    }
+    END {
+      if (bad || !tab) exit 4
+      for (id in candidate)
+        if (!(candidate[id] in busy)) print "PP3_IDLE_DEVICE " id
+    }'
+}
+
+is_idle() {
+  if [[ $host == 63 ]]; then
+    grep -Fxq "PP3_IDLE_DEVICE $1"
+  else
+    grep -Eq "No running processes found in NPU $1([^0-9]|$)"
+  fi
+}
+
 pp4_network() {
   local addr nic speed other control
   if [[ $transport == gloo ]]; then
@@ -183,6 +238,14 @@ if [[ $action == pp4-network-only && $mode == pair ]]; then
 fi
 
 case "$action" in
+  pp3-info)
+    [[ $pp == 3 && $mode == triple ]] || exit 2
+    grep -q Qwen2ForCausalLM "$model/config.json"
+    grep -Eq '"num_hidden_layers"[[:space:]]*:[[:space:]]*28[ ,}]' "$model/config.json"
+    sha256sum "$model/config.json"
+    docker image inspect --format '{{.Id}}' "$image"
+    if [[ $host == 55 ]]; then pp4_build_pin; fi
+    ;;
   pp4-info)
     [[ $pp == 4 && $mode == pair ]] || exit 2
     echo "CodeLlama model $model"
@@ -191,19 +254,32 @@ case "$action" in
     if [[ $transport == gloo && $host == 55 ]]; then pp4_build_pin; fi
     if [[ $host == 53 ]]; then echo "$head_ip"; else echo "$peer_ip"; fi
     ;;
-  pp4-gloo-probe)
-    [[ $pp == 4 && $mode == pair && $transport == gloo ]] || exit 2
+  pp3-link|pp4-gloo-probe)
     opts=()
-    rank=0
+    rank=0 edge=0 nic=enp61s0f3 store=141.147.135.53
+    if [[ $action == pp3-link ]]; then
+      [[ $pp == 3 && $mode == triple ]] || exit 2
+      edge=$4
+      case "$edge/$host" in
+        0/53|0/55) ;;
+        1/53) nic=enp61s0f0 ;;
+        1/63) nic=enp189s0f2 rank=1 ;;
+        *) exit 2 ;;
+      esac
+      echo "$host NIC=$nic speed=$(cat "/sys/class/net/$nic/speed")"
+      [[ $(cat "/sys/class/net/$nic/speed") == 25000 ]]
+    else
+      [[ $pp == 4 && $mode == pair && $transport == gloo ]] || exit 2
+    fi
     if [[ $host == 55 ]]; then
       rank=1
       opts+=(--mount "type=bind,src=$PWD/pp4-net,dst=/pin,readonly" -e LD_PRELOAD=/pin/pin.so)
     fi
     timeout -k 5s 80s docker run -i --rm --pull=never --network host \
       --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
-      -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -e GLOO_SOCKET_IFNAME=enp61s0f3 \
+      -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -e GLOO_SOCKET_IFNAME="$nic" \
       -e OMP_NUM_THREADS=1 "${opts[@]}" --entrypoint python "$image" \
-      -u - "$rank" "$head_ip" "$((api+2501))" <<'PROBE'
+      -u - "$rank" "$store" "$((api+2501+edge))" "$edge" "$pp" <<'PROBE'
 import os, socket, sys, torch
 import torch.distributed as dist
 from datetime import timedelta
@@ -214,7 +290,8 @@ try:
     x = torch.tensor([rank + 1])
     dist.all_reduce(x)
     assert x.item() == 3
-    ips = ["192.168.23.28", "192.168.23.29"]
+    ips = [["192.168.23.28", "192.168.23.29"],
+           ["192.168.24.25", "192.168.24.35"]][int(sys.argv[4])]
     local, peer = ips[rank], ips[1-rank]
     paths = []
     for fd in os.listdir("/proc/self/fd"):
@@ -229,16 +306,16 @@ try:
         except OSError:
             pass
     print("Gloo all_reduce", local, peer, "devices", paths, "sum", x.item())
-    if not paths or (rank and set(paths) != {"enp61s0f3"}):
+    if not paths or (rank and sys.argv[4] == "0" and set(paths) != {"enp61s0f3"}):
         raise RuntimeError("Unverified PP4 data interface")
     dist.barrier()
-    print("PP4_GLOO_OK")
+    print("PP3_GLOO_OK" if sys.argv[5] == "3" else "PP4_GLOO_OK")
 finally:
     dist.destroy_process_group()
 PROBE
     ;;
-  pp4-input)
-    [[ $pp == 4 && $host == 53 && $mode == pair ]] || exit 2
+  pp4-input|pp3-input)
+    [[ $pp == 4 && $host == 53 && $mode == pair || $pp == 3 && $host == 55 && $mode == triple ]] || exit 2
     timeout 300s docker run -i --rm --network none \
       -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -e HF_HUB_OFFLINE=1 \
       --mount "type=bind,src=$model,dst=/model,readonly" \
@@ -253,12 +330,23 @@ from tokenizers import Tokenizer
 
 # Render the exact one-turn template. No model initialization or network access.
 tok = Tokenizer.from_file("/model/tokenizer.json")
-template = Template((Path(sys.argv[1]) / "codellama_instruct.jinja").read_text())
-targets = json.loads(Path("pp4.json").read_bytes())["lengths"]
+triple = Path("pp3.json").exists()
+if triple:
+    from transformers import AutoTokenizer
+    chat = AutoTokenizer.from_pretrained("/model", local_files_only=True)
+    if not chat.chat_template:
+        raise ValueError("Missing Qwen chat template")
+else:
+    template = Template((Path(sys.argv[1]) / "codellama_instruct.jinja").read_text())
+targets = json.loads(Path("pp3.json" if triple else "pp4.json").read_bytes())["lengths"]
 if len(targets) != 150 or targets.count(4096) != 22 or sum(targets) != 99011:
     raise ValueError("Unexpected PP4 schedule")
 
 def size(text):
+    if triple:
+        return len(chat.apply_chat_template(
+            [{"role": "user", "content": text}], add_generation_prompt=True,
+            tokenize=True, return_dict=False))
     rendered = template.render(messages=[{"role":"user", "content":text}],
                                bos_token="<s>", eos_token="</s>")
     return len(tok.encode(rendered, add_special_tokens=False).ids)
@@ -305,7 +393,7 @@ PY
     # check misses TIME_WAIT left behind by the previous service.
     [[ $host == "$head" ]] || exit 2
     filter="sport = :$api"
-    if [[ $mode == pair ]]; then filter+=" or sport = :$master"; fi
+    if [[ $mode != local ]]; then filter+=" or sport = :$master"; fi
     for ((i=0; i<=40; i++)); do
       sockets=$(ss -H -tan "$filter")
       [[ -n "$sockets" ]] || exit 0
@@ -324,11 +412,13 @@ PY
       echo "CodeLlama path $model"
       grep -q LlamaForCausalLM "$model/config.json" &&
         grep -Eq '"num_hidden_layers"[[:space:]]*:[[:space:]]*48[ ,}]' "$model/config.json" || exit 3
+    elif [[ $pp == 3 ]]; then
+      grep -q Qwen2ForCausalLM "$model/config.json" || exit 3
     else
       [[ -r "$model/config.json" ]] && grep -q Qwen2VLForConditionalGeneration "$model/config.json" || exit 3
     fi
     docker image inspect --format '{{.Id}}' "$image"
-    timeout 15s npu-smi info
+    device_inventory
     ;;
   links)
     # Read-only. Reject a missing process table, unknown status, or residual HBM.
@@ -360,14 +450,16 @@ PY
   probe)
     card=$4
     [[ $card =~ ^[0-7]$ ]]
-    info=$(timeout 15s npu-smi info)
-    if ! grep -Eq "No running processes found in NPU $card([^0-9]|$)" <<< "$info"; then
+    info=$(device_inventory)
+    if ! is_idle "$card" <<< "$info"; then
       echo "NPU $card no longer idle"; exit 4
     fi
     probe_name="$name-probe-$card"
     opts=(--rm --name "$probe_name" --net=host --shm-size=1g
           --device "/dev/davinci$card" --device /dev/davinci_manager --device /dev/hisi_hdc)
     if [[ -c /dev/devmm_svm ]]; then opts+=(--device /dev/devmm_svm); fi
+    chip=ascend910b
+    if [[ $host == 63 ]]; then chip=ascend310p; opts+=(--security-opt seccomp=unconfined); fi
     for path in /usr/local/dcmi /usr/local/Ascend/driver/lib64 \
         /usr/local/Ascend/driver/version.info /etc/ascend_install.info; do
       opts+=(--mount "type=bind,src=$path,dst=$path,readonly")
@@ -375,17 +467,17 @@ PY
     # Test only a single idle physical device with the serving image.
     # This process exits before the model container can start.
     if timeout -k 8s 90s docker run "${opts[@]}" "$image" python -c '
-import torch, torch_npu
+import sys, torch, torch_npu
 if torch.npu.device_count() != 1:
     raise RuntimeError("Unexpected NPU visibility")
 torch.npu.set_device(0)
-if not torch.npu.get_device_name(0).lower().startswith("ascend910b"):
-    raise RuntimeError("Expected Ascend910B")
+if not torch.npu.get_device_name(0).lower().startswith(sys.argv[1]):
+    raise RuntimeError("Unexpected chip type")
 value = torch.tensor([2], device="npu") + 3
 torch.npu.synchronize()
 if value.item() != 5:
     raise RuntimeError("NPU compute mismatch")
-print("NPU_OPEN_OK")' 2>&1; then
+print("NPU_OPEN_OK")' "$chip" 2>&1; then
       exit 0
     else
       rc=$?
@@ -401,7 +493,13 @@ print("NPU_OPEN_OK")' 2>&1; then
     cards=$4 layers=$5
     fractions=${NPU_CORE_FRACTIONS:-1/7,1/14}
     net_args=()
-    if [[ $pp == 4 ]]; then
+    if [[ $pp == 3 ]]; then
+      [[ $mode == triple && $cards =~ ^[0-7]$ && $layers =~ ^[0-9]+,[0-9]+,[0-9]+$ ]]
+      [[ $fractions == 1,1/6,1 && $action != ttft ]]
+      net_args=(--head-soc 910b --middle 141.147.135.53 --middle-soc 910b
+                --peer "$peer_ip" --peer-soc 310p --ray-port "$((api+2500))"
+                --gloo-links 192.168.23.29,192.168.23.28,192.168.24.25,192.168.24.35)
+    elif [[ $pp == 4 ]]; then
       [[ $mode == pair && $cards =~ ^[0-7],[0-7]$ && $layers =~ ^[0-9]+(,[0-9]+){3}$ ]]
       [[ "$transport:$fractions" == hccl:1,1,1/4,1/8 || "$transport:$fractions" == gloo:1,1,1/3,1/6 ]]
       pp4_network
@@ -416,9 +514,9 @@ print("NPU_OPEN_OK")' 2>&1; then
       listeners=$(ss -H -ltn "sport = :$api or sport = :$master")
       [[ -z "$listeners" ]] || { echo "Experiment port in use" >&2; exit 5; }
     fi
-    info=$(timeout 15s npu-smi info)
+    info=$(device_inventory)
     for i in ${cards//,/ }; do
-      if ! grep -Eq "No running processes found in NPU $i([^0-9]|$)" <<< "$info"; then
+      if ! is_idle "$i" <<< "$info"; then
         echo "NPU $i is busy or its state is unknown" >&2; exit 4
       fi
     done
@@ -431,6 +529,7 @@ print("NPU_OPEN_OK")' 2>&1; then
           --block-size 128 --num-gpu-blocks-override "$blocks"
           --api-port "$api" --master-port "$master" --startup-timeout 900)
     if [[ $mode == pair ]]; then args+=(--peer "$peer_ip"); fi
+    if [[ $pp == 3 ]]; then args+=("${net_args[@]}"); fi
     if [[ $transport == hccl ]]; then args+=(--seed 7); fi
     if [[ $pp == 4 ]]; then
       args+=(--head-soc 910b --peer-soc 910b)
@@ -594,7 +693,7 @@ PY
         [[ ${#plans[@]} == 1 ]]
         cat "${plans[0]}"'
     else
-      [[ $4 =~ ^(ttft-14-14|profile-14-14|profile-12-12-12-12|serve-[0-9]+-[0-9]+(-[0-9]+-[0-9]+)?|\.)$ ]]
+      [[ $4 =~ ^(ttft-14-14|profile-14-14|profile-10-9-9|profile-10-10-8|profile-12-12-12-12|serve-[0-9]+(-[0-9]+){1,3}|\.)$ ]]
       # shellcheck disable=SC2016
       timeout 480s "${reader[@]}" -ec 'tar czf - "$1"' bash "$4"
     fi
@@ -633,7 +732,7 @@ PY
     exit 8
     ;;
   bench)
-    [[ $host == "$head" && $4 =~ ^(equal|edge|split-[1-9][0-9]?-[1-9][0-9]?(-[1-9][0-9]?-[1-9][0-9]?)?)$ ]] || exit 2
+    [[ $host == "$head" && $4 =~ ^(equal|edge|split-[1-9][0-9]?(-[1-9][0-9]?){1,3})$ ]] || exit 2
     [[ $5 =~ ^([1-9][0-9]?|100)$ ]] || exit 2
     if [[ $4 == split-* && $6 == eval && ${7:-} != 150 ]]; then exit 2; fi
     target="$mode-$4-$5"
