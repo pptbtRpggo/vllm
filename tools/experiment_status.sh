@@ -29,7 +29,27 @@ if [[ $run == pp3_inventory ]]; then
         if [[ -r "$f" ]]; then sha256sum "$f"; fi
     done
     limit=15
-    if [[ $node == 63 ]]; then limit=65; fi
+    if [[ $node == 63 ]]; then
+        limit=65
+        # A card with no compute processes can still be busy when opened
+        # in another container. Mapping alone is not proof of ownership.
+        echo "PP3 /dev/davinci7 container mappings"
+        fmt='{{.Id}} {{.Name}} {{.State.Pid}} {{.HostConfig.Privileged}}{{range .HostConfig.Devices}} {{.PathOnHost}}{{end}}'
+        timeout 4s docker ps -q | grep -E '^[0-9a-f]{12}$' |
+            xargs -r timeout 6s docker inspect --format "$fmt" |
+            awk '$4=="true" || / \/dev\/davinci7( |$)/ {
+                print "mapping",substr($1,1,12),$2,"pid=" $3,"privileged=" $4
+            }' || :
+        if command -v fuser >/dev/null; then
+            timeout 4s fuser /dev/davinci7 2>&1 || :
+            echo
+        fi
+        echo "PP3 recent device 7 conflicts"
+        timeout 4s dmesg | grep -i 'conflict open udevid' |
+            grep -E '(^|[^0-9])7([^0-9]|$)' | tail -5 || :
+        echo "PP3 chip 1 virtual device state"
+        timeout -k 1s 7s npu-smi info -t info-vnpu -i 32800 -c 1 | head -15 || :
+    fi
     command -v npu-smi || exit 3
     timeout -k 3s "${limit}s" npu-smi info && exit 0
     rc=$?

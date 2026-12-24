@@ -471,6 +471,8 @@ def test_pp3_inventory_slow_device(tmp_path):
         assert proc.returncode == expected
         assert ("65s npu-smi info" in proc.stdout) == (node == "63")
         assert ("health -i 7" in proc.stdout) == (node == "63")
+        assert ("PP3 /dev/davinci7 container mappings" in proc.stdout) == (node == "63")
+        assert ("info-vnpu -i 32800 -c 1" in proc.stdout) == (node == "63")
 
 
 @pytest.mark.parametrize("cards", [[], [0, 0], [-1], [8], [True], ["2;exit"], "4"])
