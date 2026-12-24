@@ -54,6 +54,7 @@ PP3_CHAT = (
     "{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}"
 )
 PP3_LINKS = ["192.168.23.29", "192.168.23.28", "192.168.24.25", "192.168.24.35"]
+PP4_INPUT_128 = "99897aaa129122c3410aed6ec0dc03417289feb49614f900428f32fca0acc4fe"
 PP4_INPUT = "ca1b540dc48207dcd2d88019615b1e33eded306b060d2e99695afda87df3b235"
 SAMPLE_SHA = "a5144ae3562c1b0ff1351bb5c2c68002b392a69b49e375dbc5e77fd7b9e21bb8"
 
@@ -287,6 +288,21 @@ def length_trial_source(raw, chunk):
     return canonical_source(entries), source_digest(entries)
 
 
+def pp4_chunk_source(raw, transport, chunk):
+    """Apply the per-request cap to the transport's serving command."""
+    if transport == "hccl":
+        return length_trial_source(raw, chunk)
+    entries = source_entries(raw)
+    key = f"{ENTRY}/start_hetero_pp.py"
+    mode, launcher = entries[key]
+    marker = b'            "--enable-chunked-prefill",\n'
+    if transport != "gloo" or launcher.count(marker) != 1:
+        raise ValueError("Unknown PP4 serving command")
+    option = f'            "--long-prefill-token-threshold", "{chunk}",\n'
+    entries[key] = (mode, launcher.replace(marker, marker + option.encode()))
+    return canonical_source(entries), source_digest(entries)
+
+
 def pp4_gloo_source(raw, *, triple=False):
     """Separate Ray node identity from the Gloo data NIC in this job only."""
     entries = source_entries(raw)
@@ -375,7 +391,17 @@ def workload_bundle(
         elif pp4:
             # Retokenize on the host with the exact checkpoint and serving template.
             files["pp4.json"] = json.dumps(pp4).encode()
-            metadata.update(pp4=pp4["transport"], long_prefill_token_threshold=0)
+            metadata.update(pp4=pp4["transport"], long_prefill_token_threshold=chunk)
+            if "max_output_tokens" in pp4:
+                files["source.tar"], sha = pp4_chunk_source(
+                    files["source.tar"], pp4["transport"], chunk
+                )
+                metadata.update(
+                    trial_source_sha256=sha,
+                    max_output_tokens=512,
+                    ignore_eos=False,
+                    latency_cut_source="previous-profile",
+                )
             if pp4["transport"] == "gloo":
                 files["source.tar"], sha = pp4_gloo_source(files["source.tar"])
                 metadata.update(
@@ -444,17 +470,31 @@ def pp4_runs(transport, cut=None):
 
 
 def validate_pp4(params):
-    """Pin the latency workload. Never accept a requested cut as a measured one."""
+    """Validate the fixed-output study or the separate pinned-cut EOS trial."""
     cfg = params["pp4"]
     if (
         not isinstance(cfg, dict)
-        or set(cfg) - {"resume"} != {"transport", "lengths"}
+        or set(cfg) - {"resume", "max_output_tokens", "checkpoint"}
+        != {"transport", "lengths"}
         or not isinstance(cfg["transport"], str)
         or "length_trial" not in params
         or not isinstance(params.get("devices"), dict)
     ):
         raise ValueError("Missing PP4 input or device configuration")
     transport = cfg["transport"]
+    eos = "max_output_tokens" in cfg
+    if eos:
+        if (
+            type(cfg["max_output_tokens"]) is not int
+            or cfg["max_output_tokens"] != 512
+            or "resume" in cfg
+            or "checkpoint" not in cfg
+            or (transport == "hccl" and not lower_hex(cfg["checkpoint"]))
+            or (transport == "gloo" and cfg["checkpoint"] is not None)
+        ):
+            raise ValueError("Invalid PP4 EOS controls")
+    elif "checkpoint" in cfg:
+        raise ValueError("Unexpected PP4 checkpoint")
     if "resume" in cfg:
         resume = cfg["resume"]
         if (
@@ -470,7 +510,8 @@ def validate_pp4(params):
     )
     if (
         transport not in PP4_CORES
-        or hashlib.sha256(frozen.encode()).hexdigest() != PP4_INPUT
+        or hashlib.sha256(frozen.encode()).hexdigest()
+        != (PP4_INPUT_128 if eos else PP4_INPUT)
         or type(params.get("pair_lane")) is not int
         or params["pair_lane"] not in PAIR_PORTS
     ):
@@ -499,6 +540,9 @@ def validate_pp4(params):
         pp4=cfg,
         length_trial=params["length_trial"],
     )
+    if eos:
+        del expected["fixed_output_tokens"]
+        expected["runs"] = pp4_runs(transport, [17, 17, 13, 1])
     if json.dumps(params, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise ValueError("Wrong PP4 project controls")
 
@@ -2142,7 +2186,7 @@ class Experiment:
         self.status("pair-latency-recommended", runs=all_runs, reused=[controls])
         return all_runs[1:]
 
-    def pp4_profile(self, transport, resume=None):
+    def pp4_profile(self, transport, resume=None, *, pinned=None):
         """Measure before choosing a split, keeping the two networks separate."""
         addresses = self.workload["addresses"]
         self.status("pair-tokenizing")
@@ -2153,6 +2197,12 @@ class Experiment:
             raise ValueError("Wrong CodeLlama input lengths")
         self.workload.update(eval_sha256=prepared["sha256"], input_stats=prepared)
         self.node("53", "pair", "wait-ports", timeout=160)
+        if pinned is not None:
+            # The two controls are rerun from scratch. Only the split is reused.
+            self.checkpoint = pinned["checkpoint"]
+            runs = pp4_runs(transport, [17, 17, 13, 1])
+            self.status("pair-latency-pinned", runs=runs)
+            return runs
         if resume:
             return self.pp4_resume(transport, resume)
         with self.running("pair", "profile", "12,12,12,12"):
@@ -2249,7 +2299,11 @@ class Experiment:
             self.devices[mode][host] = self.select_devices(host, mode, cards)
         if "pp4" in params:
             cfg = params["pp4"]
-            runs = self.pp4_profile(cfg["transport"], cfg.get("resume"))
+            runs = self.pp4_profile(
+                cfg["transport"],
+                cfg.get("resume"),
+                pinned=cfg if "max_output_tokens" in cfg else None,
+            )
         if mode == "triple":
             runs = self.pp3_profile(params["pp3"]["uniform"])
         if params.get("edgeshard"):

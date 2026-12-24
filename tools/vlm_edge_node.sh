@@ -819,11 +819,15 @@ PY
     fi
     if [[ $part == warmup ]]; then count=100; fi
     dest="/results/$target-$part"
+    policy=fixed
+    if [[ $pp == 4 ]] && grep -q '"max_output_tokens": 512' pp4.json; then
+      [[ -z "$fixed" && $4 == split-* && $mode == pair ]] || exit 2
+      policy=eos
+      fixed=512
+    fi
     if [[ -n "$fixed" ]]; then
-      # Keep the installed client and model bundle unchanged. Mirror its perf
-      # options and save the exact command including both length constraints.
       timeout 7200s docker exec -i "$client" bash -s -- "$dest" "$count" "$fixed" \
-        "$api" "$dataset" "$5" <<'FIXED'
+        "$api" "$dataset" "$5" "$policy" <<'FIXED'
 set -euo pipefail
 dest=$1 count=$2 length=$3
 umask 077
@@ -831,13 +835,18 @@ mkdir "$dest"
 cmd=(evalscope perf --url "http://127.0.0.1:$4/v1/chat/completions"
      --model hetero-model --api openai --dataset openqa --dataset-path "/results/$5"
      --parallel "$6" --number "$count" --warmup-num 0 --rate -1 --stream
-     --temperature 0 --seed 42 --max-tokens "$length" --min-tokens "$length"
-     --extra-args '{"ignore_eos":true}' --connect-timeout 10 --read-timeout 600
-     --total-timeout 1800 --outputs-dir "$dest/results")
+     --temperature 0 --seed 42 --max-tokens "$length"
+     --connect-timeout 10 --read-timeout 600 --total-timeout 1800
+     --outputs-dir "$dest/results")
+if [[ $7 == eos ]]; then
+  cmd+=(--extra-args '{"ignore_eos":false}')
+else
+  cmd+=(--min-tokens "$length" --extra-args '{"ignore_eos":true}')
+fi
 { echo '#!/usr/bin/env bash'; printf '%q ' "${cmd[@]}"; echo; } > "$dest/command.sh"
 evalscope --version > "$dest/evalscope_version.txt" 2>&1
 "${cmd[@]}" </dev/null 2>&1 | tee "$dest/run.log"
-"$HOME/.venv/bin/python" - "$dest" "$count" "$length" <<'CHECK'
+"$HOME/.venv/bin/python" - "$dest" "$count" "$length" "$7" <<'CHECK'
 import json
 import sqlite3
 import sys
@@ -851,10 +860,20 @@ if len(rows) != count:
     raise ValueError(f"Expected {count} records, got {len(rows)}")
 for i, (raw, ok, tokens) in enumerate(rows):
     request = json.loads(raw)
+    if sys.argv[4] == "eos":
+        if (not ok or length != 512 or not 1 <= tokens <= length
+                or request.get("ignore_eos", False) is not False
+                or request.get("min_tokens") not in (None, 0)
+                or request.get("max_tokens") != length):
+            raise ValueError(f"EOS output mismatch in row {i}, completion_tokens={tokens}")
+        continue
     if (not ok or tokens != length or request.get("ignore_eos") is not True
             or request.get("min_tokens") != length or request.get("max_tokens") != length):
         raise ValueError(f"Fixed output mismatch in row {i}, completion_tokens={tokens}")
-print(f"Verified fixed output on {count} requests, {length} tokens each, ignore_eos=true")
+if sys.argv[4] == "eos":
+    print(f"Verified {count} requests, max_tokens=512, no minimum, ignore_eos=false")
+else:
+    print(f"Verified fixed output on {count} requests, {length} tokens each, ignore_eos=true")
 CHECK
 FIXED
       exit 0

@@ -186,11 +186,22 @@ def test_fixed_output_matrix_checks_each_row(tmp_path, monkeypatch):
         db.execute("CREATE TABLE result(request, success, completion_tokens)")
         req = json.dumps({"max_tokens": 32, "min_tokens": 32, "ignore_eos": True})
         db.executemany("INSERT INTO result VALUES (?, 1, 32)", [(req,)] * 150)
-    cmd = [sys.executable, "-c", check, str(tmp_path), "150", "32"]
+    cmd = [sys.executable, "-c", check, str(tmp_path), "150", "32", "fixed"]
     subprocess.run(cmd, check=True, timeout=5)
     with db:
         db.execute("UPDATE result SET completion_tokens=31 WHERE rowid=1")
     assert subprocess.run(cmd, capture_output=True, timeout=5).returncode != 0
+    cmd[-2:] = ["512", "eos"]
+    req = json.dumps({"max_tokens": 512, "ignore_eos": False})
+    with db:
+        db.execute("UPDATE result SET request=?", (req,))
+        db.execute("UPDATE result SET completion_tokens=512 WHERE rowid=2")
+    subprocess.run(cmd, check=True, timeout=5)
+    for delta in ({"min_tokens": 1}, {"ignore_eos": True}, {"max_tokens": 511}):
+        with db:
+            bad = json.dumps(json.loads(req) | delta)
+            db.execute("UPDATE result SET request=? WHERE rowid=1", (bad,))
+        assert subprocess.run(cmd, capture_output=True, timeout=5).returncode != 0
     db.close()
 
 

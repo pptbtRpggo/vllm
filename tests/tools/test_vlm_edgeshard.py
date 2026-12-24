@@ -968,3 +968,38 @@ def test_pp3_old_docker_checks_local_image(tmp_path):
         assert ("seccomp=unconfined" in raw) == (host == "63")
         assert "--cap-drop ALL" in raw and "--security-opt no-new-privileges" in raw
         assert "--device" not in raw and "--mount" not in raw
+
+
+@pytest.mark.parametrize("net", ["hccl", "gloo"])
+def test_pp4_eos_inputs_and_cap(net, monkeypatch):
+    trial = dict(chunk=128)
+    frozen = json.dumps([trial, [10]], sort_keys=True, separators=(",", ":"))
+    monkeypatch.setattr(v, "PP4_INPUT_128", hashlib.sha256(frozen.encode()).hexdigest())
+    cfg = dict(
+        transport=net, max_output_tokens=512, lengths=[10],
+        checkpoint="a" * 64 if net == "hccl" else None,
+    )
+    args = dict(
+        action="vlm_edgeshard", stage="matrix", topology="pair",
+        core_fractions=v.PP4_CORES[net], pp4=cfg, length_trial=trial,
+        runs=v.pp4_runs(net, [17, 17, 13, 1]), eval_count=150,
+        token_budget=16384, extra_input_tokens=0, pair_lane=1,
+        devices={"53": [0, 1], "55": [0, 1]},
+    )
+    v.validate_pp4(args)
+    for delta in (
+        dict(fixed_output_tokens=512), dict(length_trial=dict(chunk=0)),
+        dict(pp4=dict(cfg, max_output_tokens=513)), dict(runs=v.pp4_runs(net)),
+    ):
+        with pytest.raises(ValueError):
+            v.validate_pp4(dict(args, **delta))
+    main = f"{v.ENTRY}/start_hetero_pp.py"
+    launch = (
+        b'            "--enable-chunked-prefill",\n'
+        b'    peer_profile_command = [*command, "--headless", "--seed", "7"]\n'
+    )
+    raw = v.canonical_source({main: ("100644", launch)})
+    source, sha = v.pp4_chunk_source(raw, net, 128)
+    entries = v.source_entries(source)
+    assert v.source_digest(entries) == sha
+    assert entries[main][1].count(b'"--long-prefill-token-threshold", "128"') == 1
