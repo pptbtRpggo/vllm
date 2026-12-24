@@ -91,18 +91,20 @@ import hashlib
 import json
 import sys
 from pathlib import Path
-from transformers import AutoTokenizer
+from jinja2 import Template
+from tokenizers import Tokenizer
 
-tok = AutoTokenizer.from_pretrained("/model", local_files_only=True)
-template = (Path(sys.argv[1]) / "codellama_instruct.jinja").read_text()
+# Render the exact one-turn template. No model initialization or network access.
+tok = Tokenizer.from_file("/model/tokenizer.json")
+template = Template((Path(sys.argv[1]) / "codellama_instruct.jinja").read_text())
 targets = json.loads(Path("pp4.json").read_bytes())["lengths"]
 if len(targets) != 150 or targets.count(4096) != 22 or sum(targets) != 99011:
     raise ValueError("Unexpected PP4 schedule")
 
 def size(text):
-    return len(tok.apply_chat_template(
-        [{"role":"user", "content":text}], chat_template=template,
-        add_generation_prompt=True, tokenize=True, return_dict=False))
+    rendered = template.render(messages=[{"role":"user", "content":text}],
+                               bos_token="<s>", eos_token="</s>")
+    return len(tok.encode(rendered, add_special_tokens=False).ids)
 
 def fit(text, target, pos):
     # Preserve complete characters when a new tokenizer expands a question.
@@ -274,7 +276,8 @@ print("NPU_OPEN_OK")' 2>&1; then
     if [[ $mode == pair ]]; then args+=(--peer "$peer_ip"); fi
     if [[ $transport == hccl ]]; then args+=(--seed 7); fi
     if [[ $pp == 4 ]]; then
-      args+=(--head-soc 910b --peer-soc 910b "${net_args[@]}")
+      args+=(--head-soc 910b --peer-soc 910b)
+      if [[ $transport == gloo ]]; then args+=("${net_args[@]}"); fi
       if [[ $action == serve ]]; then args+=(--chat-template codellama-instruct); fi
     fi
     if [[ $action == ttft ]]; then

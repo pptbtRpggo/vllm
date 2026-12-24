@@ -1183,6 +1183,7 @@ class Experiment:
                 return self.remote(host, cmd, timeout)
             except subprocess.CalledProcessError as exc:
                 self.publish(f"{action}-{host}-failed.log", exc.output)
+                print(exc.output[-1500:].decode(errors="replace"), flush=True)
                 raise
         if self.job_dir and action in ("ready", "prepare", "wait-ports", "bench"):
             self.check_cancel()
