@@ -514,7 +514,7 @@ def validate_pp3(params):
     cfg = params.get("pp3")
     if (
         not isinstance(cfg, dict)
-        or set(cfg) != {"uniform", "lengths"}
+        or set(cfg) - {"idle_peer_sha256"} != {"uniform", "lengths"}
         or cfg["uniform"] not in ([10, 9, 9], [10, 10, 8])
         or not all(type(i) is int for i in cfg["uniform"])
     ):
@@ -539,6 +539,10 @@ def validate_pp3(params):
         )
     ):
         raise ValueError("PP3 requires one card on each host")
+    if "idle_peer_sha256" in cfg and (
+        devices["63"] != [7] or not lower_hex(cfg["idle_peer_sha256"])
+    ):
+        raise ValueError("PP3 peer retirement requires a pinned idle worker on NPU 7")
     expected = dict(
         action="vlm_edgeshard",
         topology="triple",
@@ -1421,6 +1425,7 @@ class Experiment:
             "pp3-info",
             "pp3-input",
             "pp3-link",
+            "pp3-retire-idle",
         ):
             cmd += " 2>&1"
             try:
@@ -2231,6 +2236,16 @@ class Experiment:
         for host in hosts:
             self.check_cancel()
             cards = ",".join(map(str, devices[host])) if devices else None
+            if mode == "triple" and host == "63" and "idle_peer_sha256" in params["pp3"]:
+                pin = params["pp3"]["idle_peer_sha256"]
+                if not lower_hex(pin) or cards != "7":
+                    raise ValueError("Unpinned PP3 peer")
+                self.status("triple-checking-previous-peer")
+                raw = self.node(host, mode, "pp3-retire-idle", pin, timeout=135)
+                self.publish("triple-retirement.log", raw)
+                if b"PP3_PREVIOUS_PEER_STOPPED" not in raw.splitlines():
+                    raise RuntimeError("Unconfirmed previous peer stop")
+                self.status("triple-previous-peer-stopped")
             self.devices[mode][host] = self.select_devices(host, mode, cards)
         if "pp4" in params:
             cfg = params["pp4"]

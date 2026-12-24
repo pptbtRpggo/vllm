@@ -823,6 +823,10 @@ def test_three_host_matrix_controls(monkeypatch):
 
     monkeypatch.setattr(v, "PP4_INPUT", hashlib.sha256(b"[{},[10]]").hexdigest())
     v.validate_job(dict(parameters=pp, commit=v.SOURCE))
+    pinned = dict(cfg, idle_peer_sha256="b" * 64)
+    with pytest.raises(ValueError, match="pinned"):
+        v.validate_matrix(dict(pp, pp3=pinned))
+    v.validate_matrix(dict(pp, pp3=pinned, devices={**pp["devices"], "63": [7]}))
     for mismatch in (
         dict(devices={"55": [3], "53": [3]}),
         dict(pair_lane=1),
@@ -837,6 +841,48 @@ def test_three_host_matrix_controls(monkeypatch):
     assert base["parallel"] == [8, 12, 16, 24, 32, 48]
     assert chosen == dict(parallel=[12, 24, 48], layers=[24, 3, 1])
     assert v.pp3_runs(uniform, uniform) == [base]
+
+
+def test_pp3_stop_pinned_idle_peer_only(tmp_path):
+    run = tmp_path / "vlm-123456abcdef"
+    run.mkdir()
+    (run / "pp3.json").write_text("{}")
+    cid = "a" * 64
+    pin = hashlib.sha256(b"aaaaaaaaaaaa:123").hexdigest()
+    mocks = {
+        "ip": "echo '1: eth0 inet 141.147.135.63/21'",
+        "npu-smi": (
+            "echo '| 32800 310P3 | OK | NA 48 0 / 0 |'\n"
+            "echo '| 1 7 | 0000:82:00.0 | 0 1253 / 21005 |'\n"
+            "echo '| NPU Chip | Process id | Process name | Process memory |'"
+        ),
+        "timeout": 'if [ "$1" = -k ]; then shift 2; fi; shift; exec "$@"',
+        "sha256sum": f'[ "$(cat)" = aaaaaaaaaaaa:123 ] && echo "{pin}  -"',
+        "docker": (
+            'case "$1" in\n'
+            f'inspect) echo "{cid} /hetero-pp-worker 123 true false /dev/davinci7";;\n'
+            'top) echo "PID COMMAND"; echo "123 bash"; echo "128 $CHILD";;\n'
+            'stop) echo "$@" >> stopped;;\n'
+            'ps) exit 0;;\n'
+            '*) exit 9;; esac'
+        ),
+    }
+    for name, body in mocks.items():
+        (run / name).write_text("#!/bin/sh\n" + body + "\n")
+        (run / name).chmod(0o700)
+    env = dict(os.environ, PATH=str(run) + os.pathsep + os.environ["PATH"])
+    node = Path(v.__file__).with_name("vlm_edge_node.sh")
+    cmd = ["bash", str(node), "pp3-retire-idle", "63", "triple"]
+    for digest, child in [("f" * 64, "sleep"), (pin, "python"), (pin, "sleep")]:
+        proc = subprocess.run(
+            cmd + [digest], cwd=run, env=dict(env, CHILD=child), timeout=4,
+            capture_output=True, text=True,
+        )
+        if child != "sleep" or digest != pin:
+            assert proc.returncode and not (run / "stopped").exists()
+        else:
+            assert proc.returncode == 0 and "PP3_PREVIOUS_PEER_STOPPED" in proc.stdout
+            assert (run / "stopped").read_text().strip() == f"stop --time 18 {cid}"
 
 
 def test_pp3_node_arguments(tmp_path):

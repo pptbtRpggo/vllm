@@ -238,6 +238,34 @@ if [[ $action == pp4-network-only && $mode == pair ]]; then
 fi
 
 case "$action" in
+  pp3-retire-idle)
+    [[ $pp == 3 && $mode == triple && $host == 63 && $# == 4 && $4 =~ ^[0-9a-f]{64}$ ]] || exit 2
+    ip -o -4 addr show | grep -F ' 141.147.135.63/' >/dev/null
+    info=$(device_inventory)
+    is_idle 7 <<< "$info" || { echo "Device 7 is busy or unknown"; exit 4; }
+    fmt='{{.Id}} {{.Name}} {{.State.Pid}} {{.State.Running}} {{.HostConfig.Privileged}}{{range .HostConfig.Devices}} {{.PathOnHost}}{{end}}'
+    snapshot=$(timeout 6s docker inspect --format "$fmt" hetero-pp-worker)
+    read -r cid cname pid running privileged nodes <<< "$snapshot"
+    [[ $cid =~ ^[0-9a-f]{64}$ && $pid =~ ^[1-9][0-9]*$ && $cname == /hetero-pp-worker ]]
+    [[ $running == true && $privileged == false && " $nodes " == *" /dev/davinci7 "* ]]
+    pin=$(printf '%s' "${cid:0:12}:$pid" | sha256sum | cut -d ' ' -f1)
+    [[ $pin == "$4" ]] || { echo "Previous worker identity changed"; exit 4; }
+    processes=$(timeout 6s docker top "$cid" -eo pid,comm)
+    echo "$snapshot"
+    echo "$processes"
+    awk -v root="$pid" '
+        NR == 1 && $1 == "PID" { next }
+        $1 == root && $2 == "bash" && NF == 2 { found=1; next }
+        $1 ~ /^[0-9]+$/ && $2 == "sleep" && NF == 2 { next }
+        { unknown=1 }
+        END { exit !(found && !unknown) }
+    ' <<< "$processes" || { echo "Worker is not idle"; exit 4; }
+    [[ $(timeout 6s docker inspect --format "$fmt" "$cid") == "$snapshot" ]]
+    timeout 32s docker stop --time 18 "$cid"
+    active=$(timeout 6s docker ps -q --no-trunc --filter "id=$cid")
+    [[ -z $active ]]
+    echo PP3_PREVIOUS_PEER_STOPPED
+    ;;
   pp3-info)
     [[ $pp == 3 && $mode == triple ]] || exit 2
     grep -q Qwen2ForCausalLM "$model/config.json"
