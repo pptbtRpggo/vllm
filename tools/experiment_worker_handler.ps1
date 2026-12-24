@@ -87,6 +87,18 @@ if ($EdgeShard) {
 
 $Job = Get-Content -LiteralPath $Request -Raw -Encoding UTF8 | ConvertFrom-Json
 switch ($Job.parameters.action) {
+    "hccn_up" {
+        $Cards = $Job.parameters.cards -join ","
+        if ($Job.parameters.host -cne "53" -or $Cards -cnotmatch '\A[237](,[237]){0,2}\z') {
+            throw "Invalid maintenance host or NPU IDs"
+        }
+        $Ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
+        $Login = Find-ExperimentSshTarget $Ssh "experiment-head" "141.147.135.53"
+        if (!$Login) { throw "Missing SSH login for 53" }
+        $Script = Get-Content -LiteralPath (Join-Path $PSScriptRoot "experiment_status.sh") -Encoding ASCII
+        $Script | & $Ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 $Login "tr -d '\015' | timeout 150s bash -s -- link_up 53 $Cards"
+        exit $LASTEXITCODE
+    }
     "pp4_archive" {
         if ($Job.parameters.host -cne "53") { throw "Invalid archive host" }
         $Ssh = (Get-Command ssh.exe -ErrorAction Stop).Source

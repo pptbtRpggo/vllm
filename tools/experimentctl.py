@@ -7,6 +7,7 @@ import binascii
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 if __package__:
@@ -87,7 +88,12 @@ def change(repo, *, item=None, cancel=None):
         compare = api(app.CODE, f"/compare/{sha}...{branch}?per_page=1")
         if compare["behind_by"] or compare["status"] not in ("ahead", "identical"):
             raise ValueError("Publish the project revision to ysy/hetero-pp-v023 first")
-    path = "/contents/" + app.TASKS
+    link_up = item and item["parameters"].get("action") == "hccn_up"
+    if link_up:
+        app.validate_link_up(item["parameters"])
+        if status.get("hccn_up") != 1 or status.get("release", {}).get("protocol") != 2:
+            raise ValueError("Wait for the managed link-up worker")
+    path = "/contents/" + (app.UP_TASKS if link_up else app.TASKS)
     prior = api(repo, f"{path}?ref={app.QUEUE}", missing=True)
     spec = json.loads(app.decode_blob(prior)) if prior else {"jobs": [], "cancel": []}
     payload = {"branch": app.QUEUE}
@@ -142,6 +148,9 @@ def main():
     query.add_argument("probe", choices=["inventory", "live_status", "hccn_links"])
     query.add_argument("host", choices=["53", "55", "63"])
     query.add_argument("--cards", type=int, nargs="+")
+    up = commands.add_parser("link-up", help="Bring up idle DOWN ports on host 53")
+    up.add_argument("id")
+    up.add_argument("--cards", type=int, nargs="+", required=True, choices=[2, 3, 7])
     commands.add_parser("cancel").add_argument("id")
     args = parser.parse_args()
     if (args.action == "status" or args.apply) and (
@@ -156,7 +165,14 @@ def main():
             parser.error("Expected an exact job ID")
         request = {"cancel": args.id}
     else:
-        if args.action == "query":
+        if args.action == "link-up":
+            params = dict(
+                action="hccn_up",
+                host="53",
+                cards=args.cards,
+                expires=int(time.time()) + 7200,
+            )
+        elif args.action == "query":
             params = {"action": args.probe, "host": args.host}
             if args.cards is not None:
                 params["cards"] = args.cards
@@ -164,6 +180,8 @@ def main():
             params = json.loads(
                 sys.stdin.read() if args.plan == "-" else Path(args.plan).read_bytes()
             )
+            if params.get("action") == "hccn_up":
+                parser.error("Use link-up for port maintenance")
         request = {"item": job(args.id, params, getattr(args, "source", None))}
     if args.apply:
         print(change(args.repo, **request))

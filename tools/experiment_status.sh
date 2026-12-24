@@ -1,10 +1,71 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-# Installed read-only probes for a selected PP host.
+# Installed read-only probes and a separate, explicit link-up command.
 set -euo pipefail
 export LC_ALL=C
 run=$1 node=$2
+if [[ $run == link_up ]]; then
+    [[ $# == 3 && $node == 53 && $3 =~ ^[237](,[237]){0,2}$ ]] || exit 2
+    [[ $(hostname -s) == *-53 ]] || { echo "Unexpected host"; exit 2; }
+    IFS=, read -r -a cards <<< "$3"
+    seen=,
+    for card in "${cards[@]}"; do
+        [[ $seen != *",$card,"* ]] || exit 2
+        seen+="$card,"
+    done
+    # Never pass a PATH-resolved executable to sudo.
+    tool=/usr/bin/hccn_tool
+    if [[ ! -x $tool ]]; then tool=/usr/local/Ascend/driver/tools/hccn_tool; fi
+    [[ -x $tool ]] || { echo "Missing hccn_tool"; exit 2; }
+    port_state() {
+        local value
+        value=$(timeout 4s "$tool" -i "$1" -link -g </dev/null 2>&1) || return 1
+        if [[ $value =~ ^[[:space:]]*link[[:space:]_]+status[[:space:]]*:[[:space:]]*(UP|DOWN)[[:space:]]*$ ]]; then
+            echo "${BASH_REMATCH[1]}"
+        else
+            return 1
+        fi
+    }
+    idle_npu() {
+        # Require a healthy physical card, zero AI Core use, low HBM and no process.
+        timeout 8s npu-smi info </dev/null | awk -v n="$1" '
+            $1=="|" && $2==n && $3=="910B4-1" && $5=="OK" { line=NR+1 }
+            NR==line && $6~/^0$/ && $10~/^[0-9]+$/ && $10+0<4000 && $12=="65536" { ok=1 }
+            $0 ~ ("No running processes found in NPU " n "[[:space:]]*[|]$") { idle=1 }
+            END { exit !(ok && idle) }'
+    }
+    failed=0
+    for card in "${cards[@]}"; do
+        before=$(port_state "$card") || before=UNKNOWN
+        printf 'card=%s before=%s\n' "$card" "$before"
+        if [[ $before == UP ]]; then continue; fi
+        if [[ $before != DOWN ]] || ! idle_npu "$card"; then
+            echo "card=$card skipped=busy-or-unknown"
+            failed=1
+            continue
+        fi
+        # Only use pre-existing authorization for this exact command. Never prompt.
+        cmd=("$tool" -i "$card" -link -s up)
+        if ((EUID != 0)) && command -v sudo >/dev/null &&
+            timeout 3s sudo -n -l -- "${cmd[@]}" </dev/null >/dev/null 2>&1; then
+            cmd=(sudo -n -- "${cmd[@]}")
+        fi
+        rc=0
+        timeout 6s "${cmd[@]}" </dev/null 2>&1 || rc=$?
+        for delay in 1 2 3; do
+            sleep "$delay"
+            after=$(port_state "$card") || after=UNKNOWN
+            if [[ $after == UP ]]; then break; fi
+        done
+        printf 'card=%s set_rc=%s after=%s\n' "$card" "$rc" "$after"
+        if [[ $after == UP ]]; then
+            timeout 3s "$tool" -i "$card" -speed -g </dev/null || :
+        fi
+        if [[ $after != UP || $rc != 0 ]]; then failed=1; fi
+    done
+    exit "$failed"
+fi
 if [[ $run == pp4_archive ]]; then
     [[ $# == 2 && $node == 53 ]] || exit 2
     # Follow the project log export path for image-owned mktemp directories.

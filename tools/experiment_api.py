@@ -59,6 +59,7 @@ TASKS = "tasks/current.json"
 PAIR_TASKS = "tasks/parallel.json"
 COMPARISONS = "tasks/comparisons.json"
 LINK_TASKS = "tasks/hccn_links.json"
+UP_TASKS = "tasks/hccn_up.json"
 LOG = worker.logger
 ACTIONS = {
     "smoke",
@@ -92,6 +93,22 @@ def protect(value, decrypt=False):
         ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(dst.data))
 
 
+def validate_link_up(params):
+    """Only an explicit, expiring request can start a port on the PP head."""
+    cards = params.get("cards")
+    if (
+        set(params) != {"action", "host", "cards", "expires"}
+        or params["action"] != "hccn_up"
+        or params["host"] != "53"
+        or type(params["expires"]) is not int
+        or not isinstance(cards, list)
+        or not 1 <= len(cards) <= 3
+        or any(type(i) is not int or i not in (2, 3, 7) for i in cards)
+        or len(cards) != len(set(cards))
+    ):
+        raise ValueError("Link up requires distinct cards from 2, 3, 7 on host 53")
+
+
 def parse_tasks(raw):
     """Validate the controller's explicit experiment list before dispatch."""
     spec = json.loads(raw)
@@ -102,7 +119,11 @@ def parse_tasks(raw):
         if not job["id"].startswith("job-plan-"):
             raise ValueError("Plan IDs must use a separate namespace")
         params = job["parameters"]
-        if params.get("action") in ACTIONS:
+        if params.get("action") == "hccn_up":
+            if job["commit"] != vlm.SOURCE:
+                raise ValueError("Link up cannot select source code")
+            validate_link_up(params)
+        elif params.get("action") in ACTIONS:
             if job["commit"] != vlm.SOURCE:
                 raise ValueError("Queries cannot select a different source")
             validate_query(params)
@@ -134,7 +155,7 @@ def read_managed_tasks(api, cache):
     changed = False
     jobs = []
     cancelled = set()
-    for path in (TASKS, PAIR_TASKS, COMPARISONS, LINK_TASKS):
+    for path in (TASKS, PAIR_TASKS, COMPARISONS, LINK_TASKS, UP_TASKS):
         prior, etag = previous.get(path, (None, ""))
         data, tag = read_tasks(api, etag, path)
         if data is None:
@@ -144,6 +165,11 @@ def read_managed_tasks(api, cache):
         elif data != prior:
             changed = True
         entries, stops = data
+        if any(
+            (j["parameters"]["action"] == "hccn_up") != (path == UP_TASKS)
+            for j in entries
+        ) or (path == UP_TASKS and stops):
+            raise ValueError("Link up requires the dedicated maintenance queue")
         if path == LINK_TASKS and (
             stops or any(j["parameters"]["action"] != "hccn_links" for j in entries)
         ):
@@ -392,7 +418,19 @@ def run_job(folder, job, experiment=None):
             ]
             if job["parameters"]["action"] == "recent_experiments":
                 cmd.append("-ModelPaths")
-            code = worker.stream_handler(cmd, folder, log)
+            if job["parameters"]["action"] == "hccn_up":
+                # Never classify a port change as a concurrent read-only query.
+                params = job["parameters"]
+                validate_link_up(params)
+                status["parameters"] = params
+                with (folder.parent / "vlm.lock").open("a+b") as lock:
+                    worker.lock_worker(lock)
+                    if not 0 < params["expires"] - time.time() <= 7200:
+                        log.write_text("Expired link request. No SSH attempted.\n")
+                        raise ValueError("Invalid maintenance window")
+                    code = worker.stream_handler(cmd, folder, log)
+            else:
+                code = worker.stream_handler(cmd, folder, log)
             if job["parameters"]["action"] == "live_status":
                 suffixes = [f"pair-{status['host']}"]
                 suffixes.extend((f"local-{status['host']}", "eval"))
@@ -1003,6 +1041,7 @@ class Monitor:
             "worker_build": "pp-edge-core-2",
             "source_updates": 1,
             "hccn_links": 1,
+            "hccn_up": 1,
             "pp4_archive": 1,
             "plans_waiting": [
                 j["id"]

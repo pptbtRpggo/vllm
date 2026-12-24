@@ -882,6 +882,10 @@ class DualProject(Project):
         self.parallel: dict = {"jobs": [], "cancel": []}
 
     def contents(self, branch, path, etag=""):
+        if branch == app.QUEUE and path == app.UP_TASKS:
+            spec = getattr(self, "maintenance", {"jobs": [], "cancel": []})
+            obj = response(json.dumps(spec).encode())
+            return (None if etag == obj["sha"] else obj), obj["sha"]
         if branch == app.QUEUE and path == app.LINK_TASKS:
             spec = getattr(self, "links", {"jobs": [], "cancel": []})
             obj = response(json.dumps(spec).encode())
@@ -1546,3 +1550,163 @@ def test_read_only_pp4_archive(tmp_path):
     (stage,) = profile["stages"]
     assert profile["nl"] == 48 and stage["warm"] == stage["n"] == 1
     assert stage["rows"][0][1] == 4300
+
+
+def port_request(**kwargs):
+    return ctl.job(
+        "job-plan-port-test",
+        dict(
+            {
+                "action": "hccn_up",
+                "host": "53",
+                "cards": [2, 3, 7],
+                "expires": int(app.time.time()) + 1000,
+            },
+            **kwargs,
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"host": "55"},
+        {"cards": []},
+        {"cards": [2, 2]},
+        {"cards": [6]},
+        {"cards": [2.0]},
+        {"cards": [True]},
+        {"cards": ["7"]},
+        {"expires": True},
+        {"command": "down"},
+    ],
+)
+def test_port_allowlist(fields):
+    with pytest.raises(ValueError):
+        port_request(**fields)
+
+
+def test_port_maintenance_is_serial(tmp_path):
+    api = DualProject()
+    request = port_request()
+    api.maintenance = {"jobs": [request], "cancel": []}
+    m = app.Monitor(api, tmp_path, Immediate())
+    m.release = {"protocol": 2}
+    assert m.process_control()
+    assert m.ready_jobs(2, False) == []
+    assert m.ready_jobs(2, True, [pair_job("a", 1, 0, 3)["parameters"]]) == []
+    assert m.ready_jobs(0, True) == [request]
+    with pytest.raises(app.ApiError):
+        app.validate_query(request["parameters"])
+    api.spec["jobs"] = [request]
+    with pytest.raises(ValueError, match="maintenance queue"):
+        app.read_managed_tasks(api, {})
+
+
+def test_port_expiry_and_lock(tmp_path, monkeypatch):
+    calls = []
+
+    def record_call(*args):
+        calls.append(args)
+        return 0
+
+    monkeypatch.setattr(app.worker, "stream_handler", record_call)
+    folder = tmp_path / "request"
+    folder.mkdir()
+    app.worker.write_json(folder / "status.json", {"id": "job-plan-port-test"})
+    assert app.run_job(folder, port_request(expires=1))["status"] == "failed"
+    with (tmp_path / "vlm.lock").open("a+b") as lock:
+        app.worker.lock_worker(lock)
+        assert app.run_job(folder, port_request())["status"] == "failed"
+    assert not calls
+    assert app.run_job(folder, port_request())["status"] == "passed"
+    assert len(calls) == 1
+
+
+def test_port_cli_preview(monkeypatch):
+    cmd = [sys.executable, ctl.__file__, "link-up", ID, "--cards", "2", "3"]
+    task = json.loads(subprocess.check_output(cmd))["item"]
+    assert task["parameters"]["cards"] == [2, 3]
+    monkeypatch.setattr(ctl, "read_status", lambda _: {"project_tasks": 1})
+    with pytest.raises(ValueError, match="link-up worker"):
+        ctl.change("unused", item=task)
+
+
+@pytest.mark.skipif(not shutil.which("pwsh"), reason="PowerShell unavailable")
+@pytest.mark.parametrize("mode", ["good", "busy", "unhealthy", "no-change", "denied"])
+def test_port_bring_up_ssh(tmp_path, mode):
+    tools = Path(app.__file__).parent
+    handler = tmp_path / "experiment_worker_handler.ps1"
+    shutil.copy(tools / handler.name, handler)
+    sh = tools / "experiment_status.sh"
+    # This fixture never calls a real NPU, SSH or sudo.
+    fake = sh.read_text().replace("/usr/bin/hccn_tool", "./hccn_tool")
+    (tmp_path / sh.name).write_text(fake)
+    app.worker.write_json(tmp_path / "request.json", port_request())
+    for cmd, body in {
+        "ssh.exe": r"""
+if [ "$1" = -G ]; then echo 'hostname 141.147.135.53'; exit; fi
+case "$*" in *"experiment-head tr "*"bash -s -- link_up 53 2,3,7") ;; *) exit 10 ;; esac
+tr -d '\015' | bash -s -- link_up 53 2,3,7
+""",
+        "hostname": "echo npu-53",
+        "timeout": 'shift; exec "$@"',
+        "sleep": "exit 0",
+        "sudo": "exit 1",
+        "npu-smi": """
+for i in 2 3 7; do
+    state=OK
+    if [ "$MODE" = unhealthy ]; then state=WARN; fi
+    echo "| $i 910B4-1 | $state | 100 40 0 / 0 |"
+    echo "| 0 | 0000:41:00.0 | 0 0 / 0 3196 / 65536 |"
+    if [ "$MODE" != busy ]; then echo "| No running processes found in NPU $i |"; fi
+done
+""",
+        "hccn_tool": """
+echo "$@" >> calls
+case "$3 $4" in
+  "-link -g")
+    if [ "$2" = 3 ] || [ -f "$2.up" ]; then echo 'link status: UP'
+    else echo 'link status: DOWN'; fi ;;
+  "-link -s")
+    [ "$5" = up ] || exit 2
+    if [ "$MODE" = denied ]; then exit 1; fi
+    if [ "$MODE" = good ]; then touch "$2.up"; fi ;;
+  "-speed -g") echo 'Speed: 100000 Mb/s' ;;
+  *) exit 3 ;;
+esac
+""",
+    }.items():
+        file = tmp_path / cmd
+        file.write_text("#!/bin/sh\n" + body)
+        file.chmod(0o700)
+    proc = subprocess.run(
+        [
+            "pwsh",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(handler),
+            str(tmp_path),
+            str(tmp_path / "request.json"),
+            str(tmp_path),
+        ],
+        env=dict(
+            os.environ, PATH=str(tmp_path) + os.pathsep + os.environ["PATH"], MODE=mode
+        ),
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == (0 if mode == "good" else 1), (proc.stdout, proc.stderr)
+    calls = (tmp_path / "calls").read_text().splitlines()
+    writes = [c for c in calls if " -s " in c]
+    if mode in ("busy", "unhealthy"):
+        assert not writes
+    else:
+        assert writes == ["-i 2 -link -s up", "-i 7 -link -s up"]
+        assert calls.count("-i 7 -link -g") >= 2
+        assert (
+            "after=UP" in proc.stdout if mode == "good" else "after=DOWN" in proc.stdout
+        )
