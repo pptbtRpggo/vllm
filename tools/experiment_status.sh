@@ -47,6 +47,22 @@ if [[ $run == pp3_inventory ]]; then
         echo "PP3 recent device 7 conflicts"
         timeout 4s dmesg | grep -i 'conflict open udevid' |
             grep -E '(^|[^0-9])7([^0-9]|$)' | tail -5 || :
+        echo "PP3 driver namespace table"
+        ns=/proc/uda/namespace_node
+        if [[ -r $ns ]]; then
+            timeout 4s head -c 8192 "$ns" || :
+        else
+            # Read the driver's public diagnostic file from a fresh container.
+            # No host mounts, mapped devices, host namespaces or network.
+            img=quay.io/ascend/vllm-ascend:v0.23.0-310p-openeuler
+            local_id=$(timeout 3s docker image inspect --format '{{.Id}}' "$img" || :)
+            if [[ $local_id =~ ^sha256:[a-f0-9]{64}$ ]]; then
+                timeout 9s docker run --rm --network none --read-only \
+                    --entrypoint /usr/bin/head "$local_id" -c 8192 "$ns" || :
+            fi
+        fi
+        echo "PP3 existing worker process names"
+        timeout 4s docker top hetero-pp-worker -eo pid,ppid,etime,comm | head -35 || :
         echo "PP3 chip 1 virtual device state"
         timeout -k 1s 7s npu-smi info -t info-vnpu -i 32800 -c 1 | head -15 || :
     fi
