@@ -140,6 +140,27 @@ PIN_C
   sha256sum pp4-net/pin.so
 }
 
+if [[ $action == pp4-network-only && $mode == pair ]]; then
+  # Run from a fresh empty directory. No models, drivers, or NPU devices
+  # are mounted in either of the containers used by this check.
+  trap 'rm -f -- pp4-net/pin.so; rmdir pp4-net 2>/dev/null || :; cd ..; rmdir "$run" || :' EXIT
+  pp=4 transport=gloo api=18187
+  pp4_network
+  if [[ $host == 53 ]]; then
+    for p in /usr/local/bin/npu-smi /usr/local/Ascend/driver/version.info \
+        /usr/local/dcmi /usr/local/Ascend/driver/lib64; do
+      ls -ld "$p" || :
+    done
+    timeout 8s find /usr/local/Ascend/driver /usr/local/dcmi /usr/local/bin \
+      /usr/local/sbin /usr/bin /usr/sbin -maxdepth 4 \
+      \( -name 'npu-smi*' -o -name 'version.info*' -o -name 'libdcmi.so*' \) \
+      -exec ls -ld {} + 2>/dev/null || :
+  else
+    pp4_build_pin
+  fi
+  action=pp4-gloo-probe
+fi
+
 case "$action" in
   pp4-info)
     [[ $pp == 4 && $mode == pair ]] || exit 2

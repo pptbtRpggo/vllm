@@ -1218,7 +1218,34 @@ class Experiment:
                 finally:
                     if proc.poll() is None:
                         proc.terminate()
-        return int(failed)
+        if failed:
+            return 1
+        return self.check_pp4_collective()
+
+    def check_pp4_collective(self):
+        """Use the real data path, even when the NPU driver is unavailable."""
+        if not self.run.startswith("vlm-") or not lower_hex(self.run[4:], 12):
+            raise ValueError("Unexpected network check directory")
+        raw = Path(__file__).with_name("vlm_edge_node.sh").read_bytes()
+
+        def run(node):
+            cmd = (
+                f"umask 077 && mkdir {self.run} && cd {self.run} && "
+                f"timeout 135s bash -s -- pp4-network-only {node} pair"
+            )
+            return subprocess.run(
+                self.command(node, cmd), input=raw.replace(b"\r\n", b"\n"),
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=150
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(run, ("53", "55")))
+        for result in results:
+            print(result.stdout.decode("utf-8", "replace"), flush=True)
+        return int(any(
+            r.returncode or b"PP4_GLOO_OK" not in r.stdout.splitlines()
+            for r in results
+        ))
 
     def check_cancel(self):
         if self.job_dir and (self.job_dir / "cancel.json").is_file():

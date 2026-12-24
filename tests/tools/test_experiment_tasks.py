@@ -1754,3 +1754,23 @@ esac
         assert (
             "after=UP" in proc.stdout if mode == "good" else "after=DOWN" in proc.stdout
         )
+
+
+def test_pp4_collective_requires_both_receipts(tmp_path, monkeypatch):
+    exp = vlm.Experiment(tmp_path, "a", "b")
+
+    def fake_ssh(node, cmd):
+        assert cmd.endswith(f"pp4-network-only {node} pair")
+        return [node]
+
+    def run(cmd, input, **kwargs):
+        assert b'pp4-gloo-probe)' in input
+        out = b"PP4_GLOO_OK\n" if cmd[0] in verified else b"no response"
+        return vlm.subprocess.CompletedProcess(cmd, 0, stdout=out)
+
+    verified = {"53"}
+    monkeypatch.setattr(exp, "command", fake_ssh)
+    monkeypatch.setattr(vlm.subprocess, "run", run)
+    assert exp.check_pp4_collective() == 1
+    verified.add("55")
+    assert exp.check_pp4_collective() == 0
