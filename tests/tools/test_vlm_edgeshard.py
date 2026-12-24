@@ -897,3 +897,6 @@ def test_pp3_old_docker_checks_local_image(tmp_path):
         raw = subprocess.check_output(cmd, env=env, cwd=run, text=True, timeout=4)
         assert ("--pull" in raw) == (host == "53")
         assert ("sha256:" + "a" * 64 in raw) == (host == "63")
+        assert ("seccomp=unconfined" in raw) == (host == "63")
+        assert "--cap-drop ALL" in raw and "--security-opt no-new-privileges" in raw
+        assert "--device" not in raw and "--mount" not in raw

@@ -269,7 +269,9 @@ case "$action" in
           nic=enp189s0f2 rank=1
           image=$(docker image inspect --format '{{.Id}}' "$image")
           [[ $image =~ ^sha256:[a-f0-9]{64}$ ]]
-          opts=(--network host)
+          # Match the existing 310P launcher for thread creation in Gloo.
+          # This CPU-only probe still has no NPU, volumes or capabilities.
+          opts=(--network host --security-opt seccomp=unconfined)
           ;;
         *) exit 2 ;;
       esac
