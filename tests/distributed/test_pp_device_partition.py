@@ -164,3 +164,59 @@ def test_offline_device_selection_uses_serving_traces_and_keeps_pool_memory(tmp_
         device_selection=True,
     )
     assert again.cost_ms == plan.cost_ms
+
+
+def test_selected_terminal_moves_head_and_memory_without_double_charging():
+    from vllm.distributed.pp_device_partition import select_profile_devices
+    from vllm.distributed.pp_partition import partition_layers
+
+    a, b = [replace(k, profiled_pp_size=2) for k in costs([1, 5])]
+    a = replace(a, t_head_ms=None, t_final_norm_ms=None, t_comm_out_ms=1)
+    b = replace(b, t_fixed_ms=3.5, t_head_ms=None, head_in_fixed_cost=True)
+    stages = [{"layers": 2}, {"layers": 2}]
+    for capacity in [9, 10]:
+        memory = _profile(
+            [
+                _device(0, capacity, [1] * 4, first_stage_bytes=2),
+                _device(1, 10, [1] * 4, last_stage_bytes=4),
+            ]
+        )
+        fixed = partition_layers(
+            [a, b], objective="latency", min_pp_size=2, memory_profile=memory
+        )
+        chosen, info = select_profile_devices(fixed, stages)
+        if capacity == 9:
+            assert chosen.partitions == [3, 1]
+            assert chosen.cost_ms == fixed.cost_ms
+            assert not info["output_role_moved"]
+        else:
+            assert chosen.partitions == [4]
+            assert chosen.device_order == (0,)
+            assert chosen.cost_ms == 4 + 0.5 + 2 + 3 + 1
+            assert chosen.to_dict()["memory_usage"][0]["headroom_bytes"] == 0
+            assert info["unused_profile_ranks"] == [1]
+        assert memory.devices[0].last_stage_bytes == 0
+
+
+def test_bypass_requires_link_and_return_cost_can_change_last_device():
+    from vllm.distributed.pp_device_partition import select_profile_devices
+    from vllm.distributed.pp_partition import partition_layers
+
+    c = [replace(k, t_comm_out_ms=1, profiled_pp_size=3) for k in costs([1, 10, 1])]
+    c[0] = replace(c[0], max_layers=3)
+    memory = _profile([_device(i, 7, [1] * 6, last_stage_bytes=3) for i in range(3)])
+    fixed = partition_layers(
+        c, objective="latency", min_pp_size=3, memory_profile=memory
+    )
+    stages = [{"layers": 2, "node_ip": str(r)} for r in range(3)]
+    assert select_profile_devices(fixed, stages)[0].device_order == (0, 1, 2)
+    chosen, details = select_profile_devices(fixed, stages, extra_links_ms={(0, 2): 1})
+    assert chosen.device_order == (0, 2)
+    assert details["selected_stages"][1]["node_ip"] == "2"
+    assert chosen.rank_costs[0].comm_source == "supplied_link"
+    alt, _ = select_profile_devices(fixed, stages, token_return_ms=[0, 2, 100])
+    assert alt.device_order == (0, 1)
+    assert alt.cost_ms == alt.to_dict()["predicted_sequential_ms"]
+    assert alt.token_return_ms == 2
+    with pytest.raises(ValueError, match="return cost"):
+        select_profile_devices(fixed, stages, token_return_ms=[0, -1, 0])

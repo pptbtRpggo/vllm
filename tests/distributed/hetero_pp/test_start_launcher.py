@@ -29,6 +29,14 @@ def model(tmp_path):
     return path
 
 
+@pytest.mark.parametrize(
+    "mode", [(), ("--profile-ttft", "12"), ("--profile-closed-loop", "12:150")]
+)
+def test_device_selection_requires_plain_profile(model, mode):
+    result = invoke(model, "--device-selection", *mode)
+    assert result.returncode != 0 and "--device-selection" in result.stderr
+
+
 def test_profile_host_sync_reaches_the_real_profile_subprocess(model):
     result = invoke(model, "--profile", "--profile-compute-timing", "host-sync")
     assert result.returncode == 0, result.stderr

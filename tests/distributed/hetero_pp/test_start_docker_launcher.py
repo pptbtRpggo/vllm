@@ -18,6 +18,39 @@ ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / "examples/online_serving/hetero_pp/start_hetero_pp_docker.sh"
 
 
+def test_device_replan_does_not_need_npus_or_scenarios(tmp_path):
+    trace = tmp_path / "old trace"
+    result = subprocess.run(
+        [
+            "bash",
+            str(SCRIPT),
+            "--replan-devices",
+            str(trace),
+            "--link-ms",
+            "0,2,3.2",
+            "--return-ms",
+            "0,0.3,0.4",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    command = shlex.split(result.stdout)
+    assert "--device" not in command
+    assert command[command.index("--network") + 1] == "none"
+    assert f"type=bind,src={trace},dst={trace},readonly" in command
+    assert command[-7:] == [
+        "examples.online_serving.hetero_pp.replan_devices",
+        str(trace),
+        "/work/devices_results",
+        "--link-ms",
+        "0,2,3.2",
+        "--return-ms",
+        "0,0.3,0.4",
+    ]
+
+
 def test_offline_replan_needs_only_trace_and_scenarios(tmp_path):
     logs = tmp_path / "new logs"
     trace = tmp_path / "captured trace"
@@ -205,7 +238,10 @@ def invoke(environment, *arguments):
         ("141.147.135.54", ("--head", "53", "--peer", "54"), ["6"], "1", "2"),
     ],
 )
-@pytest.mark.parametrize("profile", [(), ("--profile",), ("--profile-ttft", "48")])
+@pytest.mark.parametrize(
+    "profile",
+    [(), ("--profile",), ("--profile-ttft", "48"), ("--profile", "--device-selection")],
+)
 def test_pp2_vnpu_docker_launches_the_correct_local_ranks(
     environment, local, topology, devices, rank, nnodes, profile
 ):
@@ -268,6 +304,9 @@ def test_pp2_vnpu_docker_launches_the_correct_local_ranks(
         assert command[-1].endswith("profile_edgeshard.sh")
         assert launch["profile_environment"]["PROFILE_NNODES"] == nnodes
         assert launch["profile_environment"]["PROFILE_PP_SIZE"] == "2"
+        assert launch["profile_environment"]["PROFILE_DEVICE_SELECTION"] == (
+            "1" if "--device-selection" in profile else "0"
+        )
         assert launch["profile_environment"].get("PROFILE_TTFT_CONCURRENCY") == (
             "48" if "--profile-ttft" in profile else None
         )

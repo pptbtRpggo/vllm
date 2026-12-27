@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Profile CPU/Gloo or native HCCL PP, then plan a fixed-order layer split.
+"""Profile CPU/Gloo or native HCCL PP, then plan a layer split.
 
 Collection admits fixed PP4, Gloo PP3 and native HCCL PP2 with per-layer measurements.
 The controller writes a
@@ -1211,6 +1211,42 @@ def write_profile_result(plan, dump_dir, output_json=None, *, workload_kind=None
     return path
 
 
+def write_device_selection(
+    fixed,
+    stages,
+    directory,
+    output_json=None,
+    *,
+    extra_links_ms=None,
+    token_return_ms=None,
+):
+    """Write a planning artifact separately from a launchable fixed-size plan."""
+    from vllm.distributed.pp_device_partition import select_profile_devices
+
+    selected, details = select_profile_devices(
+        fixed, stages, extra_links_ms=extra_links_ms, token_return_ms=token_return_ms
+    )
+    path = Path(output_json) if output_json else directory / "device_selection.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write(
+        path,
+        {
+            **selected.to_dict(),
+            **details,
+            "profile_manifest_sha256": _sha(directory / "profile_manifest.json"),
+            "workload": "prefill",
+        },
+    )
+    print(f"全卡对照 {fixed.partitions}，预测 {details['fixed_cost_ms']:.4f} ms")
+    print(f"原 rank 顺序 {list(selected.device_order)}，分层 {selected.partitions}")
+    print(f"未选 rank {details['unused_profile_ranks']}，选卡结果 {path}")
+    if token_return_ms is None:
+        print("没有生成 token 的回传计时，未计入该项。")
+    if details["output_role_moved"]:
+        print("输出层已迁移，耗时按原末卡估算。")
+    return selected
+
+
 def profile_pp_partition(
     *,
     dump_dir=None,
@@ -1247,7 +1283,7 @@ def profile_pp_partition(
     staggered=False,
     ttft_calibration=False,
 ):
-    """Collect/validate bound staged traces and optionally run fixed-order DP."""
+    """Collect validated traces and plan on all devices or a selected subset."""
     topology = _load_topology(hetero_plan)
     pp_size = len(topology["stages"])
     transports = {"gloo": _TRANSPORT, "hccl": _NATIVE_TRANSPORT}
@@ -1271,9 +1307,12 @@ def profile_pp_partition(
         raise ValueError("unknown compute timing")
     if collect_only and skip_run:
         raise ValueError("--collect-only cannot be combined with --skip-run")
+    if device_selection and (
+        objective != "latency" or workload_kind != "prefill" or collect_only
+    ):
+        raise ValueError("--device-selection needs a prefill latency planning run")
     if (
         compute_model != "layer-measured"
-        or device_selection
         or fit_trace_dirs
         or min_pp_size not in (None, pp_size)
         or max_pp_size not in (None, pp_size)
@@ -1400,6 +1439,8 @@ def profile_pp_partition(
         device_selection=False,
         layer_aggregation=layer_aggregation,
     )
+    if device_selection:
+        return write_device_selection(plan, topology["stages"], directory, output_json)
     write_profile_result(plan, directory, output_json, workload_kind=workload_kind)
     recommendation = copy.deepcopy(topology)
     for stage, count in zip(recommendation["stages"], plan.partitions):
@@ -1472,6 +1513,11 @@ def _native_trace_off_args(
 
 def format_serve_command(plan: PPPartitionPlan, dump_dir=None) -> str:
     """Generate the dedicated trace-off entrypoint from the bound runtime scope."""
+    if plan.device_order:
+        return (
+            "选卡方案仅供规划，原 rank 编号不等于物理卡号。"
+            "请按照 selected_stages 重新部署并实测。"
+        )
     if dump_dir is None:
         return (
             "Use the bound profile directory to generate the trace-off "
@@ -1606,6 +1652,11 @@ def add_cli_args(parser):
     parser.add_argument("--trace-dir", type=str)
     parser.add_argument("--output-json", type=str)
     parser.add_argument("--collect-only", action="store_true")
+    parser.add_argument(
+        "--device-selection",
+        action="store_true",
+        help="Select a subset of profiled devices for prefill latency.",
+    )
     parser.add_argument("--skip-run", action="store_true")
     parser.add_argument(
         "--compute-timing",
@@ -1738,6 +1789,7 @@ def run_from_cli_args(args):
         compute_model=args.compute_model,
         layer_aggregation=args.layer_aggregation,
         collect_only=args.collect_only,
+        device_selection=getattr(args, "device_selection", False),
         comm_timing=getattr(args, "comm_timing", None),
         compute_timing=getattr(args, "compute_timing", None),
         pp_transport=getattr(args, "pp_transport", None),

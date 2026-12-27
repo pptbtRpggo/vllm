@@ -407,7 +407,7 @@ def test_timing_table_rejects_missing_or_invalid_device_intervals(tmp_path, defe
 
 @pytest.mark.parametrize("collect_exit", [0, 42])
 @pytest.mark.parametrize("pp_size, nnodes", [(4, 2), (3, 3), (2, 1), (2, 2)])
-@pytest.mark.parametrize("ttft", [False, True, "closed"])
+@pytest.mark.parametrize("ttft", [False, True, "closed", "selection"])
 def test_profile_automatically_summarizes_only_after_success(
     tmp_path, collect_exit, pp_size, nnodes, ttft
 ):
@@ -453,6 +453,7 @@ def test_profile_automatically_summarizes_only_after_success(
             "PROFILE_MAX_NUM_SEQS": "8",
             "PROFILE_TTFT_CONCURRENCY": "48" if ttft is True else "",
             "PROFILE_CLOSED_LOOP": "12:150" if ttft == "closed" else "",
+            "PROFILE_DEVICE_SELECTION": "1" if ttft == "selection" else "0",
             "PROFILE_OUTPUT_TOKENS": "8" if ttft == "closed" else "",
         },
         capture_output=True,
@@ -490,6 +491,10 @@ def test_profile_automatically_summarizes_only_after_success(
         assert len(captured) == 2 and len(summaries) == 1
         if ttft == "closed":
             assert "examples.online_serving.hetero_pp.replan_ttft" in captured[1]
+        elif ttft == "selection":
+            assert "--device-selection" not in captured[0]
+            assert "--skip-run" in captured[1] and "--device-selection" in captured[1]
+            assert captured[1].endswith("/device_selection.json")
         elif ttft:
             assert "examples.online_serving.hetero_pp.profile_ttft" in captured[1]
             assert "--requests 150 --concurrency 48 --objective p90" in captured[1]
@@ -497,6 +502,8 @@ def test_profile_automatically_summarizes_only_after_success(
         else:
             assert "--skip-run" in captured[1]
             assert "--objective latency --workload prefill" in captured[1]
+            assert "--device-selection" not in captured[1]
+            assert captured[1].endswith("/latency_plan.json")
             assert f"--pipeline-parallel-size {pp_size}" in captured[1]
         assert "stage0->1" in result.stdout
         assert ("stage1->2" in result.stdout) == (pp_size >= 3)

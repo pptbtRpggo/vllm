@@ -456,13 +456,23 @@ if [[ -n "${PROFILE_TTFT_CONCURRENCY:-}" ]]; then
   echo "两种分层回测沿用同一正式部署配置。本轮已核对 --max-num-batched-tokens $tokens --max-num-seqs $slots"
   exit 0
 fi
+selection=()
+result="$TRACE/latency_plan.json"
+if [[ ${PROFILE_DEVICE_SELECTION:-0} == 1 ]]; then
+  selection=(--device-selection)
+  result="$TRACE/device_selection.json"
+fi
 echo '3/3 仅以 prefill latency 做离线 DP 推荐（不占 NPU）'
 "$PY" -m vllm.entrypoints.cli.main pp-profile \
   --hetero-plan "$PLAN" --trace-dir "$TRACE" --pp-transport "$PROFILE_TRANSPORT" \
   --pipeline-parallel-size "$PROFILE_PP_SIZE" \
   --skip-run --objective latency --workload prefill \
-  --output-json "$TRACE/latency_plan.json" 2>&1 | tee -a "$TRACE.log"
+  ${selection[@]+"${selection[@]}"} --output-json "$result" 2>&1 | tee -a "$TRACE.log"
 
 echo "采集与规划完成：$TRACE"
-echo "推荐配置：$TRACE/recommended_hetero_plan.json"
+if [[ ${PROFILE_DEVICE_SELECTION:-0} == 1 ]]; then
+  echo "选卡及分层推荐：$result"
+else
+  echo "推荐配置：$TRACE/recommended_hetero_plan.json"
+fi
 echo '推荐方案仍需重新加载、验证输出并测性能；不是已验证的性能最优方案。'

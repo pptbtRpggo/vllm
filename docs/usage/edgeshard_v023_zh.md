@@ -18,7 +18,7 @@ CPU/Gloo 入口支持两机各两卡的 PP4 和三机各一卡的 PP3，使用 T
 每张卡对应一个 Ray actor，设备顺序由启动参数确定。代码准入允许
 `LlamaForCausalLM` / `Qwen2ForCausalLM` 的普通 dense 文本模型；
 本轮实际只验证 CodeLlama-7B-Instruct / Llama，没有 Qwen2 实机验收。
-不在这条入口中做设备子集选择、设备重排、改变 PP 数量、PD、量化、LoRA 或图执行。
+默认按给定卡数和顺序切分。可通过下方开关减少参与设备。PD、量化、LoRA 和图执行仍不在此入口范围内。
 入口显式拒绝列举的自定义 tokenizer、HF、注意力和加载参数。
 本轮只验证本文的基础配置集合；完整 EngineArgs JSON 留档不等于生成器会通用重放
 所有 EngineArgs，也不能据此保证任意 additional_config、LoRA 等自定义组合可用。
@@ -51,6 +51,43 @@ export VLLM_USE_V2_MODEL_RUNNER=0
 `TRACE` 是本地结果目录，不要求共享存储。各 worker 先在本机相同容器路径写记录，
 采集结束后 controller 通过已有 Ray/EngineCore RPC 收回缺失的 rank 原始文件与完成回执，
 核对 SHA 后才发布完整 manifest。每 rank 导出上限 64 MiB，超限报错并保留原件。
+
+## 可选的设备选择
+
+在原有采样命令的每一端加上 `--profile --device-selection`，只写一次 `--profile`。
+采样阶段仍使用全部设备。普通 `--profile` 保留原来的全卡分层。
+选卡只优化 prefill latency，不能与 `--profile-ttft` 或 `--profile-closed-loop` 同用。
+
+有完整采样目录时，直接在一端离线重算，不占用 NPU。
+
+```bash
+bash examples/online_serving/hetero_pp/start_hetero_pp_docker.sh --replan-devices "$TRACE"
+```
+
+打开输出目录的 `device_selection.json`。其中 `fixed_partitions` 是全卡对照，
+`device_order` 是原采样中的 rank，`partitions` 是对应层数。
+`selected_stages` 给出原主机和限核比例，`unused_profile_ranks` 列出未选卡。
+rank 是原流水线序号，实际卡号要从原来的 `--devices` 映射读取。
+
+- 源设备固定为 rank 0。每个选中设备承担一段连续层，显存检查包含 KV 和首尾权重。
+- 默认只有相邻卡的有向传输实测值，因此可提前结束。若实测 0 到 2 可直传，
+  离线重算时可增加 `--link-ms 0,2,3.5`，其中 3.5 是示例毫秒数。
+  支持多次指定，不允许覆盖已有边。没有直连测量的边不会参与搜索。
+- `--return-ms 0,0.1,0.2,0.3` 可按原 rank 顺序提供各末卡到源卡的 token
+  回传耗时，示例单位为毫秒。省略时不计此项。输出层迁移的时间用原末卡估计，
+  没有单列输出头耗时时用末卡固定开销超过其他卡中位数的部分估计。
+- 输出为规划结果。不会自动修改运行中的服务。实际 TTFT 需要重新部署并压测。
+
+部署时移除 profiling 开关，保留原来的模型、预算、KV 参数和网络设置，
+按推荐替换设备、层数和算力参数。下表中的物理卡号为示例。
+
+| 方案 | 两端共同参数 | 本机设备 |
+| --- | --- | --- |
+| 双机 Gloo 2＋1 | `--pp-size 3 --two-plus-one --transport gloo --layers 17,17,14 --npu-core-fractions 1,1,1/3` | head 用 `--devices 0,1`，peer 用 `--devices 0` |
+| 910B 单卡 | `--pp-size 1 --layers 28 --npu-core-fractions 1/7` | 仅在源主机用 `--devices 0`，省略 peer |
+
+2＋1 要提供 head 和 peer 地址，不传 middle。两端默认都是 910B。
+原生多机 HCCL 的每机卡数仍须相等。单卡沿用原生 worker 初始化，无跨卡传输。
 
 ## 2. 先采集：只收真实测量，不立即选层数
 
@@ -397,8 +434,7 @@ payload 字节数。DONE 只在实际接收完成后发送；错误身份、丢�
 不能把旧 trace 改标为新测量。分析时完整配对记为 `paired_ack`，
 规划器来源记为 `measured_serving_ack`，每条 hop 只加入一次成本；
 `pp_partition_plan.json` 的 rank 成本中可检查该来源和 `t_comm_out_ms`。
-两种口径不能混在一轮或多个拟合 trace 中。新模式目前只用于固定设备顺序切层，
-不用于设备子集选择或设备重排。
+两种口径不能混在一轮或多个拟合 trace 中。ACK 可用于设备选择，未采集的直连边需要另行提供实测值。
 
 READY/DONE 会改变 profiling 的握手和部分重叠。推荐分区仍须在 trace-off 模式
 重新部署，核对输出 IDs，并另测 TTFT/TPOT/吞吐。没有启用 tracing 的服务不增加

@@ -109,6 +109,23 @@ def test_ack_controller_provenance_offline_dp_and_environment_restore(
         dump_dir=tmp_path, hetero_plan=topology(), skip_run=True
     )
     assert all(r.comm_source == "measured_serving_ack" for r in plan.rank_costs[:-1])
+    old = (tmp_path / "recommended_hetero_plan.json").read_bytes()
+    selected = module.profile_pp_partition(
+        dump_dir=tmp_path, hetero_plan=topology(), skip_run=True, device_selection=True
+    )
+    result = json.loads((tmp_path / "device_selection.json").read_text())
+    assert result["fixed_partitions"] == plan.partitions
+    assert result["device_order"] == list(selected.device_order)
+    assert result["predicted_cost_ms"] <= plan.cost_ms + 1e-8
+    assert "selected_stages" in module.format_serve_command(selected, tmp_path)
+    assert old == (tmp_path / "recommended_hetero_plan.json").read_bytes()
+    from examples.online_serving.hetero_pp.replan_devices import main
+
+    offline = tmp_path / "replanned"
+    main([str(tmp_path), str(offline)])
+    assert json.loads((offline / "device_selection.json").read_text()) == result
+    with pytest.raises(ValueError, match="duplicate link"):
+        main([str(tmp_path), str(offline), "--link-ms", "0,2,1", "--link-ms", "0,2,1"])
     with pytest.raises(ValueError, match="communication timing"):
         module.profile_pp_partition(
             dump_dir=tmp_path,

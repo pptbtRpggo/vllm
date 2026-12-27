@@ -82,6 +82,8 @@ class PPPartitionPlan:
     memory_profile: PPMemoryProfile | None = None
     # Original profiling device IDs, in selected pipeline order.
     device_order: tuple[int, ...] = ()
+    # Optional cost of returning the sampled token to the source (EdgeShard Eq. 6).
+    token_return_ms: float | None = None
 
     @property
     def cost_model(self) -> str:
@@ -119,7 +121,13 @@ class PPPartitionPlan:
             else None,
             "predicted_stage_compute_ms": stage_compute,
             "predicted_sequential_ms": sum(stage_compute)
-            + sum(c.t_comm_out_ms or 0.0 for c in self.rank_costs[:-1]),
+            + sum(c.t_comm_out_ms or 0.0 for c in self.rank_costs[:-1])
+            + (self.token_return_ms or 0.0),
+            **(
+                {"token_return_ms": self.token_return_ms}
+                if self.token_return_ms is not None
+                else {}
+            ),
             "cost_kind": (
                 (
                     "mean_stage_occupancy_ms"
@@ -583,8 +591,6 @@ def plan_from_trace_dir(
         }
         if len(timing) != 1:
             raise ValueError("profiles mix communication timing methods across runs")
-        if timing == {"ack"} and device_selection:
-            raise ValueError("ACK profiles currently require fixed device order")
         if compute_model == "shape-affine" and any(
             row.get("profile_device_id", rank) != rank
             for traces in trace_sets
@@ -618,6 +624,11 @@ def plan_from_trace_dir(
         return partition_devices(
             costs,
             links,
+            link_source=(
+                "measured_serving_ack"
+                if timing == {"ack"}
+                else "measured_serving_overlap"
+            ),
             objective=objective,
             num_layers=num_layers,
             min_pp_size=min_pp_size,

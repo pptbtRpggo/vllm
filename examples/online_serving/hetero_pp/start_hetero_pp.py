@@ -151,6 +151,11 @@ def argument_parser():
         help="采集并生成 EdgeShard DP 推荐，不启动 API",
     )
     parser.add_argument(
+        "--device-selection",
+        action="store_true",
+        help="与 --profile 同用，按 prefill latency 联合选卡和分层",
+    )
+    parser.add_argument(
         "--profile-ttft",
         type=int,
         metavar="C",
@@ -276,6 +281,10 @@ def validate_options(args):
         ):
             raise ValueError("--profile-ttft 的并发数、请求数和输出长度须为正整数")
         args.profile = True
+    if args.device_selection and (
+        not args.profile or args.profile_ttft is not None or args.profile_closed_loop
+    ):
+        raise ValueError("--device-selection 仅与普通 --profile 同用")
     if args.profile_dataset is not None:
         if not args.profile or args.profile_closed_loop or args.chat_template:
             raise ValueError(
@@ -635,6 +644,7 @@ def profile_head_command(args, role):
         "PROFILE_TRANSPORT": args.transport,
         "PROFILE_NNODES": str(len(node_layout(args))),
         "PROFILE_PP_SIZE": str(args.pp_size),
+        "PROFILE_DEVICE_SELECTION": "1" if args.device_selection else "0",
     }
     environment.update(
         {

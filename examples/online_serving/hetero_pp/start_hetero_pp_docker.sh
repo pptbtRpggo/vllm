@@ -12,6 +12,8 @@ peer="${PEER_IP:-${PEER_LAST:-}}"
 head_soc="" peer_soc="" middle="" middle_soc="" transport="" pp_size=4 two_plus_one=false
 model="${HOST_MODEL_DIR:-}"
 profile_dataset=""
+device_selection=false
+other_planner=false
 log_dir="${HOST_LOG_DIR:-${HOME:?需要 HOME 或 HOST_LOG_DIR}/vllm_hetero_pp_logs}"
 image_910b="${IMAGE_910B:-quay.io/ascend/vllm-ascend:v0.23.0-openeuler}"
 image_310p="${IMAGE_310P:-quay.io/ascend/vllm-ascend:v0.23.0-310p-openeuler}"
@@ -57,6 +59,8 @@ usage() {
   --npu-core-fractions LIST
                        每个 stage 一个核心比例，例如三机 PP3 用 1,1/2,1
   --profile           Gloo 或 HCCL：head 采集/打印统计/生成 DP，不启动 API
+  --device-selection  与 --profile 同用，按 prefill latency 联合选卡和分层
+  --replan-devices DIR  用已有采样离线选卡，可附 --link-ms 0,2,3.5 和 --return-ms 0,0.2,0.3
   --profile-dataset FILE   训练 JSONL，使用原生对话模板，TTFT 输出上限默认 1024
   --profile-ttft C    按并发 C 回放候选分层，默认优化 P90 TTFT
   --ttft-metric p90|p99|mean  --profile-requests N（默认 150） --output-tokens N（默认 1）
@@ -105,8 +109,10 @@ die() { echo "错误：$*" >&2; exit 2; }
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd -- "$script_dir/../../.." && pwd)"
 
-if [[ ${1:-} == --replan-ttft ]]; then
-  [[ -n ${2:-} && $2 != -* ]] || die '--replan-ttft 需要已有的 edgeshard_... 采样目录'
+if [[ ${1:-} == --replan-ttft || ${1:-} == --replan-devices ]]; then
+  [[ -n ${2:-} && $2 != -* ]] || die "$1 需要已有的 edgeshard_... 采样目录"
+  replan=ttft
+  if [[ $1 == --replan-devices ]]; then replan=devices; fi
   # The collection container may own this directory with mode 0700. Docker's
   # bind mount and the offline reader check it under the original image user.
   trace="$2"
@@ -120,6 +126,15 @@ if [[ ${1:-} == --replan-ttft ]]; then
   mixed_mount=()
   interpreter=python
   while (($#)); do
+    if [[ $replan == devices ]]; then
+      case "$1" in
+        --link-ms|--return-ms)
+          [[ -n ${2:-} && $2 != -* ]] || die "$1 缺少参数"
+          replan_args+=("$1" "$2"); shift 2; continue ;;
+        --dry-run|--image|--python|--log-dir) ;;
+        *) die "--replan-devices 不支持 $1" ;;
+      esac
+    fi
     case "$1" in
       --dry-run) dry_run=true ;;
       --closed-loop|--explain-batches|--exact-model|--fit-dispatch) replan_args+=("$1") ;;
@@ -172,28 +187,28 @@ if [[ ${1:-} == --replan-ttft ]]; then
     esac
     shift
   done
-  [[ -n "${scenarios[*]-}" ]] || die '至少指定一组 并发数:总请求数，例如 96:300'
+  [[ $replan == devices || -n "${scenarios[*]-}" ]] || die '至少指定一组 并发数:总请求数，例如 96:300'
   [[ "$log_dir" == /* ]] || log_dir="$(pwd -P)/$log_dir"
   [[ "$repo$trace$log_dir" != *,* ]] || die 'Docker 挂载路径不能含逗号'
   image="${image:-$image_910b}"
   [[ "$image" != -* ]] || die '无效镜像名'
-  result="$log_dir/ttft_replan_preview"
+  result="$log_dir/${replan}_replan_preview"
   if ! "$dry_run"; then
     (umask 077; mkdir -p -- "$log_dir")
-    result="$(mktemp -d "$log_dir/ttft_replan_XXXXXX")"
+    result="$(mktemp -d "$log_dir/${replan}_replan_XXXXXX")"
     echo "宿主机结果目录：$result"
   fi
   command=(docker run --rm --network none
     -e HOME=/tmp -e TORCH_DEVICE_BACKEND_AUTOLOAD=0
     --mount "type=bind,src=$repo,dst=/work/vllm,readonly" -w /work/vllm
     --mount "type=bind,src=$trace,dst=$trace,readonly"
-    --mount "type=bind,src=$result,dst=/work/ttft_results"
+    --mount "type=bind,src=$result,dst=/work/${replan}_results"
     ${host_mount[@]+"${host_mount[@]}"}
     ${lengths_mount[@]+"${lengths_mount[@]}"}
     ${calibration_mount[@]+"${calibration_mount[@]}"}
     ${mixed_mount[@]+"${mixed_mount[@]}"}
-    --entrypoint "$interpreter" "$image" -m examples.online_serving.hetero_pp.replan_ttft
-    "$trace" /work/ttft_results "${scenarios[@]}" ${replan_args[@]+"${replan_args[@]}"})
+    --entrypoint "$interpreter" "$image" -m "examples.online_serving.hetero_pp.replan_$replan"
+    "$trace" "/work/${replan}_results" ${scenarios[@]+"${scenarios[@]}"} ${replan_args[@]+"${replan_args[@]}"})
   if "$dry_run"; then printf '%q ' "${command[@]}"; echo; exit 0; fi
   exec "${command[@]}"
 fi
@@ -209,11 +224,13 @@ while (($#)); do
       gloo_links="$2"; shift 2 ;;
     --two-plus-one) two_plus_one=true; forward+=("$1"); shift ;;
     --profile) profile=true; shift ;;
+    --device-selection) device_selection=true; forward+=("$1"); shift ;;
     --profile-dataset)
       [[ -f "${2:-}" && -r "$2" && "$2" != *,* ]] || die '--profile-dataset 需要可读 JSONL'
       profile_dataset="$(cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")"
       forward+=("--profile-dataset" "/work/pp_training.jsonl"); shift 2 ;;
     --profile-closed-loop)
+      other_planner=true
       [[ ${2:-} =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]] || die '--profile-closed-loop 需要 并发数:请求数'
       profile=true; forward+=("$1" "$2"); shift 2 ;;
     --ttft-metric)
@@ -223,6 +240,7 @@ while (($#)); do
       [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die "$1 需要正整数"
       forward+=("$1" "$2"); shift 2 ;;
     --profile-ttft)
+      other_planner=true
       [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || die '--profile-ttft 需要正整数并发数'
       profile=true; forward+=("--profile-ttft" "$2"); shift 2 ;;
     --verify-overlap) verify_overlap=true; shift ;;
@@ -308,6 +326,9 @@ if [[ "$transport" == hccl ]]; then
   [[ "$head_soc" == 910b && "$peer_soc" == 910b ]] || die 'HCCL 只支持两边 910B；异构请用 gloo'
 fi
 
+if "$device_selection" && { ! "$profile" || "$other_planner"; }; then
+  die '--device-selection 仅与普通 --profile 同用'
+fi
 if "$profile"; then
   "$debug_shell" && die '--profile 和 --shell 不能同时使用'
   if [[ -n "$trace_root" ]]; then
