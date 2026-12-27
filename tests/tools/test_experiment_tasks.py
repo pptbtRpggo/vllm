@@ -464,6 +464,46 @@ def test_selected_inventory_only(tmp_path, host):
     assert len(trace.read_text().splitlines()) == 1
 
 
+@pytest.mark.parametrize(
+    ("rc", "expected"),
+    [(0, "present"), (1, "unknown"), (2, "not_matched")],
+)
+def test_53_permission_probe_lists_only(tmp_path, rc, expected):
+    script = Path(app.__file__).with_name("experiment_status.sh").read_text("ascii")
+    probe = script[script.index("vnpu53_policy()"):script.index("run=$1 node=$2")]
+    sudo = tmp_path / "sudo"
+    sudo.write_text(
+        '#!/bin/sh\necho "$@" >> "$TRACE"\n'
+        'echo "    (root) NOPASSWD: /private/irrelevant"\n'
+        'if [ "$CASE" = 1 ]; then exit 1; fi\n'
+        'if [ "$CASE" = 0 ]; then echo "    (root) NOPASSWD: $TOOL"; fi\n'
+    )
+    sudo.chmod(0o700)
+    timer = tmp_path / "timeout"
+    timer.write_text('#!/bin/sh\nshift\nexec "$@"\n')
+    timer.chmod(0o700)
+    tool = tmp_path / "npu-smi"
+    tool.mkdir()
+    trace = tmp_path / "calls"
+    probe = probe.replace("/usr/local/sbin/npu-smi", '"$TOOL"')
+    result = subprocess.run(
+        ["bash", "-ec", "set -uo pipefail\n" + probe + "\nvnpu53_policy"],
+        env=dict(
+            os.environ, PATH=str(tmp_path) + os.pathsep + os.environ["PATH"],
+            TRACE=str(trace), TOOL=str(tool), CASE=str(rc),
+        ),
+        timeout=3, check=True, capture_output=True, text=True,
+    )
+    assert "kind=directory" in result.stdout
+    assert f"direct_nopasswd={expected}" in result.stdout
+    assert "irrelevant" not in result.stdout + result.stderr
+    assert trace.read_text().splitlines() == [
+        "-n -l",
+        f"-n -l -- {tool} set -t create-vnpu -i 5 -c 0 -f vir10_3c_16g",
+        f"-n -l -- {tool} set -t create-vnpu -i 5 -c 0 -f vir10_3c_32g",
+    ]
+
+
 def test_pp3_inventory_slow_device(tmp_path):
     entry = Path(app.__file__).with_name("experiment_status.sh")
     (tmp_path / "timeout").write_text(

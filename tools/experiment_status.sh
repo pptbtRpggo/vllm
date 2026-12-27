@@ -90,10 +90,39 @@ DSMI_C
   done
 )
 # END PP4 DSMI
+vnpu53_policy() {
+    # Check the specific card 5 command with sudo's list mode. No set is run.
+    local tool=/usr/local/sbin/npu-smi kind rc template listed
+    if [[ -d $tool ]]; then kind=directory
+    elif [[ -f $tool && -x $tool ]]; then kind=executable
+    elif [[ -e $tool ]]; then kind=not_executable
+    else kind=missing_or_inaccessible
+    fi
+    printf 'VNPU53 uid=%s path=%s kind=%s\n' "$EUID" "$tool" "$kind"
+    if ! command -v sudo >/dev/null; then echo 'VNPU53 sudo=missing'; return; fi
+    # A missing binary can prevent command-specific lookup. In that case
+    # still check for the exact standalone grant. Never log other rules.
+    if listed=$(timeout 4s sudo -n -l </dev/null 2>/dev/null | awk -v tool="$tool" '
+        NF == 3 && $1 == "(root)" && $2 == "NOPASSWD:" && $3 == tool { grant=1 }
+        END { print grant ? "present" : "not_matched" }
+    '); then
+        echo "VNPU53 direct_nopasswd=$listed"
+    else
+        echo 'VNPU53 direct_nopasswd=unknown'
+    fi
+    for template in vir10_3c_16g vir10_3c_32g; do
+        rc=0
+        timeout 4s sudo -n -l -- "$tool" set -t create-vnpu -i 5 -c 0 -f "$template" \
+            </dev/null >/dev/null 2>&1 || rc=$?
+        echo "VNPU53 card=5 template=$template sudo_list_rc=$rc"
+    done
+}
+
 run=$1 node=$2
 if [[ $run == pp3_inventory ]]; then
     [[ $# == 2 && $node =~ ^(53|55|63)$ ]] || exit 2
     echo "PP3 node=$node"
+    if [[ $node == 53 ]]; then vnpu53_policy; fi
     ip -o -4 addr show | awk '$4 ~ /^(141\.147\.135\.|192\.168\.(23|24)\.)/ {print $2, $4}'
     for nic in enp61s0f0 enp61s0f3 enp189s0f2; do
         if [[ -r /sys/class/net/$nic/speed ]]; then
