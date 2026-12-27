@@ -484,7 +484,9 @@ def test_pp3_inventory_slow_device(tmp_path):
         assert proc.returncode == expected
         assert ("65s npu-smi info" in proc.stdout) == (node == "63")
         assert ("npu-smi info -l" in proc.stdout) == (node == "63")
-        assert ("npu-smi info -m" in proc.stdout) == (node == "63")
+        assert ("npu-smi info -m" in proc.stdout) == (node in ("55", "63"))
+        assert ("info -t template-info" in proc.stdout) == (node == "55")
+        assert ("info-vnpu -i 7 -c 0" in proc.stdout) == (node == "55")
         assert ("health -i 16 -c 1" in proc.stdout) == (node == "63")
         assert ("usages -i 64 -c 1" in proc.stdout) == (node == "63")
         assert "health -i 32 -c 0" not in proc.stdout
