@@ -240,9 +240,10 @@ vnpu_create_one 4 164 vir05_1c_16g
     "state,template,accepted",
     [(0, "vir10_3c_32g", True), (1, "vir10_3c_32g", False), (0, "vir05_1c_16g", False)],
 )
-def test_cleanup_requires_exact_idle_instance(state, template, accepted):
+@pytest.mark.parametrize("memory", ["", " 32512 |"])
+def test_cleanup_requires_exact_idle_instance(state, template, accepted, memory):
     rows = (
-        f"| 148 | 0 | 000000000000 | {state} | {template} |\n"
+        f"| 148 | 0 | 000000000000 | {state} | {template} |{memory}\n"
         "| 149 | 0 | 000000000000 | 0 | vir10_3c_32g |\n"
     )
     proc = subprocess.run(

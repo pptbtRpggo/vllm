@@ -28,10 +28,11 @@ vnpu_idle() {
 }
 
 vnpu_matches() {
-  # Require template, ID and unused status in the SAME npu-smi record.
+  # New drivers append Memory-Avail(MB) after the template. Match the ID,
+  # unused status and template in one record in either format.
   awk -F'|' -v id="$1" -v t="$2" '
     {gsub(/[[:space:]]/, "")}
-    NF==7 && $2==id && $5=="0" && $6==t {ok=1}
+    (NF==7 || NF==8) && $2==id && $5=="0" && $6==t {ok=1}
     END {exit !ok}'
 }
 
@@ -82,7 +83,11 @@ vnpu_create_one() {
   trap 'exit 130' INT TERM HUP
   ((vnpu_interrupt == 0)) || exit 130
   reply=$(vnpu_smi info -t info-vnpu -i "$card" -c 0) || die "无法读回 $vid"
-  vnpu_matches "$vid" "$template" <<< "$reply" || die "$vid 模板或占用状态不匹配"
+  if ! vnpu_matches "$vid" "$template" <<< "$reply"; then
+    printf '%s\n' "$reply" >&2
+    die "$vid 模板或占用状态不匹配"
+  fi
+  echo "已创建并核对本轮 vNPU $vid ($template)" >&2
 }
 
 vnpu_devices() {
