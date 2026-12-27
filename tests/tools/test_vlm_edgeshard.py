@@ -92,6 +92,14 @@ def test_profile_entry(tmp_path, host, mode, devices):
     env = dict(os.environ, PATH=f"{work}:{os.environ['PATH']}")
     call = subprocess.check_output(cmd, cwd=work, env=env, text=True, timeout=10)
     assert "--profile --profile-dataset" in call and "--profile-ttft" not in call
+    probe = cmd[:3] + ["55", "local", "3,5", "14,14"]
+    variant = dict(env, VNPU55="1000,950,900")
+    virtual = subprocess.check_output(probe, cwd=work, env=variant, text=True)
+    assert "--vnpu-fractions 1/2,1/4 --create-vnpus" in virtual
+    assert "--simulate-hbm-bandwidth 1000,950,900" in virtual
+    assert "--transport gloo" in virtual and "--npu-core-fractions" not in virtual
+    with pytest.raises(subprocess.CalledProcessError):
+        subprocess.check_output(cmd, cwd=work, env=variant)
     assert "--pp-size 2 --transport hccl" in call
     assert "--npu-core-fractions 1/7,1/14" in call
     assert ("--peer" in call) == (mode == "pair")
@@ -1003,3 +1011,30 @@ def test_pp4_eos_inputs_and_cap(net, monkeypatch):
     entries = v.source_entries(source)
     assert v.source_digest(entries) == sha
     assert entries[main][1].count(b'"--long-prefill-token-threshold", "128"') == 1
+
+
+def test_vnpu55_pinned_profile():
+    params = dict(
+        action="vlm_edgeshard",
+        topology="local",
+        stage="profile",
+        local_host="55",
+        vnpu55=[3, 4],
+        source_sha256="c" * 64,
+        hbm_gbps=[1000, 950, 900],
+    )
+    job = dict(id="job-plan-vnpu55-001", commit="a" * 40, parameters=params)
+    assert v.validate_job(job) == params
+    for patch in (
+        dict(local_host="53"),
+        dict(vnpu55=[4, 4]),
+        dict(vnpu55=[3, 8]),
+        dict(stage="matrix"),
+        dict(stage="full"),
+        dict(topology="pair"),
+        dict(hbm_gbps=["x", 10, 20]),
+        dict(hbm_gbps=[100]),
+        dict(vnpu55=[True, 4]),
+    ):
+        with pytest.raises(ValueError):
+            v.validate_job(dict(job, parameters=params | patch))

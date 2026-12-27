@@ -45,7 +45,7 @@ if [[ $run == pp3_inventory ]]; then
                 else
                     echo "$tool template query rc=$?"
                 fi
-                printf '%s\\n' "$out" | head -25 || :
+                printf '%s\n' "$out" | head -25 || :
             fi
         done
         if [[ -n $privileged_smi ]]; then smi=$privileged_smi; fi

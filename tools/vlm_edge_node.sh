@@ -607,6 +607,22 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
     if [[ $mode == pair ]]; then args+=(--peer "$peer_ip"); fi
     if [[ $pp == 3 ]]; then args+=("${net_args[@]}"); fi
     if [[ $pp == 3 && $action == serve ]]; then args+=(--chat-template /work/vllm/pp3_chat.jinja); fi
+    if [[ -n ${VNPU55:-} ]]; then
+      [[ $host == 55 && $mode == local && $pp == 2 && $action == profile &&
+         $cards =~ ^[0-7],[0-7]$ && ${cards:0:1} != "${cards:2:1}" &&
+         $layers == 14,14 && ! -f bench.conf ]] || exit 2
+      transport=gloo
+      args=(--pp-size 2 --transport gloo --model "$model" --devices "$cards"
+            --name "$name" --layers 14,14 --log-dir "$dir" --head "$head_ip"
+            --vnpu-fractions 1/2,1/4 --create-vnpus --gpu-memory-utilization 0.9
+            --max-model-len 4096 --max-num-batched-tokens 8192 --max-num-seqs 16
+            --block-size 128 --num-gpu-blocks-override 512
+            --api-port "$api" --ray-port "$master" --startup-timeout 900)
+      if [[ $VNPU55 != native ]]; then
+        [[ $VNPU55 =~ ^[0-9]+([.][0-9]+)?(,[0-9]+([.][0-9]+)?){2}$ ]] || exit 2
+        args+=(--simulate-hbm-bandwidth "$VNPU55")
+      fi
+    fi
     if [[ $transport == hccl ]]; then args+=(--seed 7); fi
     if [[ $pp == 4 ]]; then
       args+=(--head-soc 910b --peer-soc 910b)

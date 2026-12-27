@@ -914,6 +914,29 @@ def validate_job(job):
         keys.add("source_sha256")
     elif job["commit"] != SOURCE:
         raise ValueError("Expected the installed source or an explicit source digest")
+    if "vnpu55" in params:
+        cards = params["vnpu55"]
+        if (
+            params.get("stage") != "profile"
+            or params.get("topology") != "local"
+            or params.get("local_host") != "55"
+            or "source_sha256" not in params
+            or not isinstance(cards, list)
+            or len(cards) != 2
+            or not all(type(card) is int and 0 <= card <= 7 for card in cards)
+            or cards[0] == cards[1]
+        ):
+            raise ValueError("Expected two distinct physical cards for 55 profiling")
+        keys.update(("vnpu55", "local_host"))
+        if "hbm_gbps" in params:
+            values = params["hbm_gbps"]
+            if (
+                not isinstance(values, list)
+                or len(values) != 3
+                or not all(type(x) in (float, int) and 10 <= x <= 10000 for x in values)
+            ):
+                raise ValueError("Expected three bandwidths in GB/s")
+            keys.add("hbm_gbps")
     if params.get("stage") == "matrix":
         validate_matrix(params)
         keys.update(("runs", "eval_count"))
@@ -1398,7 +1421,7 @@ class Experiment:
             phase=phase,
             timestamp=time.time(),
             plans=self.plans,
-            core_fractions=self.core_fractions,
+            core_fractions=None if "vnpu55" in self.workload else self.core_fractions,
             recommendations=self.recommendations,
             npus=self.devices,
             head=self.head,
@@ -1668,6 +1691,13 @@ class Experiment:
                     if not valid:
                         raise ValueError("Unsupported PP2 core fractions")
                     env = f"NPU_CORE_FRACTIONS={self.core_fractions} "
+                    if "vnpu55" in self.workload:
+                        if action != "profile" or mode != "local" or host != "55":
+                            raise ValueError(
+                                "Only 55 local vNPU profiling is supported"
+                            )
+                        rates = self.workload.get("hbm_gbps", [])
+                        env = "VNPU55=" + (",".join(map(str, rates)) or "native") + " "
                     if action == "ttft":
                         args += " " + str(self.fixed_output_tokens or 1024)
                 cmd = (
@@ -1789,11 +1819,17 @@ class Experiment:
         raise RuntimeError(f"Not enough usable idle NPUs on {host}")
 
     def profile(self, mode):
-        hosts = ["53"] if mode == "local" else ["53", "55"]
+        hosts = [self.head] if mode == "local" else ["53", "55"]
         self.status(mode + "-checking")
-        self.devices[mode] = {host: self.select_devices(host, mode) for host in hosts}
+        if "vnpu55" in self.workload:
+            required = ",".join(map(str, self.workload["vnpu55"]))
+            self.devices[mode] = {
+                self.head: self.select_devices(self.head, mode, required=required)
+            }
+        else:
+            self.devices[mode] = {h: self.select_devices(h, mode) for h in hosts}
         with self.running(mode, "profile"):
-            self.plans[mode] = layers(self.node("53", mode, "plan"))
+            self.plans[mode] = layers(self.node(self.head, mode, "plan"))
         self.status(mode + "-recommendation", layers=self.plans[mode])
         for host in hosts:
             self.archive(host, mode + "-profile", f"results/{mode}/profile-14-14")
@@ -2502,6 +2538,11 @@ class Experiment:
             ):
                 raise ValueError("Source request does not match execution")
         self.eval_count = (resume or {}).get("eval_count", 400)
+        if source_job and "vnpu55" in params:
+            self.head = "55"
+            self.workload.update(vnpu55=params["vnpu55"], vnpu_fractions="1/2,1/4")
+            if "hbm_gbps" in params:
+                self.workload["hbm_gbps"] = params["hbm_gbps"]
         if stage == "matrix":
             self.head = "55" if topology == "triple" else resume.get("local_host", "53")
             self.pair_lane = resume.get("pair_lane")
