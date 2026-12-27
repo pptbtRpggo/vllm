@@ -4,6 +4,87 @@
 # Installed read-only probes and a separate, explicit link-up command.
 set -euo pipefail
 export LC_ALL=C
+# BEGIN PP4 DSMI
+# The 53 host can have the Ascend host driver but no npu-smi installation.
+# Use only read-only, unprivileged DSMI calls. Never emulate npu-smi output.
+pp4_dsmi_inventory() (
+  set -eu -o pipefail
+  local lib=/usr/local/Ascend/driver/lib64/driver/libdrvdsmi_host.so
+  [[ -f $lib && -r $lib ]] || { echo 'DSMI driver unavailable'; exit 3; }
+  local tmp fmt mapped card vid busy
+  tmp=$(mktemp -d)
+  trap 'rm -f -- "$tmp/query"; rmdir "$tmp"' EXIT
+  timeout 8s cc -std=c99 -O2 -Wall -Werror -x c - -o "$tmp/query" -ldl <<'DSMI_C'
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+/* dsmi_common_interface.h, Ascend 910 */
+struct hbm {
+    uint64_t size;
+    uint32_t freq;
+    uint64_t used;
+    int temp;
+    unsigned bandwidth;
+    char reserved[256];
+};
+int main(int argc, char **argv) {
+    if (argc != 2) return 3;
+    void *h = dlopen(argv[1], RTLD_NOW);
+    if (!h) { fprintf(stderr,"%s\n",dlerror()); return 3; }
+    int (*logic)(unsigned, unsigned *) = dlsym(h,"dsmi_get_logicid_from_phyid");
+    int (*phys)(unsigned, unsigned *) = dlsym(h,"dsmi_get_phyid_from_logicid");
+    int (*health)(int, unsigned *) = dlsym(h,"dsmi_get_device_health");
+    int (*hbm)(int, struct hbm *) = dlsym(h,"dsmi_get_hbm_info");
+    int (*util)(int, int, unsigned *) = dlsym(h,"dsmi_get_device_utilization_rate");
+    if (!logic || !phys || !health || !hbm || !util) {
+        fprintf(stderr,"DSMI missing queries: map=%d reverse=%d health=%d hbm=%d util=%d\n",
+                !logic,!phys,!health,!hbm,!util);
+        return 3;
+    }
+    for (unsigned p=0; p<8; ++p) {
+        unsigned i=~0u, back=~0u, state=~0u, usage=~0u;
+        struct hbm b={0};
+        int rc=logic(p,&i);
+        if (rc || i>7 || phys(i,&back) || back!=p) {
+            printf("DSMI physical=%u mapping rc=%d logical=%u back=%u\n",p,rc,i,back);
+            continue;
+        }
+        int a=health(i,&state), m=hbm(i,&b), u=util(i,2,&usage);
+        printf("DSMI physical=%u logical=%u rc=%d,%d,%d health=%u util=%u hbm=%llu/%llu\n",
+               p,i,a,m,u,state,usage,(unsigned long long)b.used,(unsigned long long)b.size);
+        /* Accept only the expected full-card capacity, in MiB or KiB. */
+        unsigned scale = b.size >= 60000u*1024 ? 1024 : 1;
+        if (!a && !m && !u && !state && !usage && b.size>=60000u*scale &&
+            b.size<=66000u*scale && b.used>0 && b.used<4096u*scale)
+            printf("DSMI_CANDIDATE %u\n",p);
+    }
+    return 0;
+}
+DSMI_C
+  local sample
+  sample=$(timeout 13s "$tmp/query" "$lib")
+  printf '%s\n' "$sample"
+  fmt='{{range .HostConfig.Devices}}{{println .PathOnHost}}{{end}}'
+  mapped=$(timeout 6s docker ps -q | xargs -r timeout 8s docker inspect --format "$fmt")
+  command -v fuser >/dev/null || { echo 'Missing process check'; exit 3; }
+  for card in {0..7}; do
+    [[ -c /dev/davinci$card ]] || continue
+    grep -Fxq "DSMI_CANDIDATE $card" <<< "$sample" || continue
+    if grep -Fxq "/dev/davinci$card" <<< "$mapped"; then
+      echo "PP4 mapped $card"; continue
+    fi
+    busy=0
+    for ((vid=100+16*card; vid<=115+16*card; vid++)); do
+      if [[ -e /dev/vdavinci$vid ]]; then busy=1; fi
+    done
+    (( busy == 0 )) || continue
+    if timeout 3s fuser -s "/dev/davinci$card"; then continue
+    else [[ $? == 1 ]] || exit 3; fi
+    echo "PP4_DSMI_IDLE $card"
+  done
+)
+# END PP4 DSMI
 run=$1 node=$2
 if [[ $run == pp3_inventory ]]; then
     [[ $# == 2 && $node =~ ^(53|55|63)$ ]] || exit 2
@@ -133,6 +214,10 @@ if [[ $run == pp3_inventory ]]; then
         else
             echo "chip map rc=$?"
         fi
+    fi
+    if [[ $node == 53 ]] && ! command -v npu-smi >/dev/null; then
+        pp4_dsmi_inventory
+        exit 0
     fi
     command -v npu-smi || exit 3
     timeout -k 3s "${limit}s" npu-smi info && exit 0

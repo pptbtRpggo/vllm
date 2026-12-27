@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import random
 import secrets
 import subprocess
@@ -393,6 +394,11 @@ def workload_bundle(
         elif pp4:
             # Retokenize on the host with the exact checkpoint and serving template.
             files["pp4.json"] = json.dumps(pp4).encode()
+            if vnpu:
+                # Share the same read-only 53 probe with the inventory query.
+                script = Path(__file__).with_name("experiment_status.sh").read_text()
+                snippet = script.split("# BEGIN PP4 DSMI\n")[1].split("# END PP4 DSMI")[0]
+                files["node.sh"] = snippet.encode() + files["node.sh"]
             metadata.update(pp4=pp4["transport"], long_prefill_token_threshold=chunk)
             if "max_output_tokens" in pp4:
                 files["source.tar"], sha = pp4_chunk_source(
@@ -402,7 +408,7 @@ def workload_bundle(
                     trial_source_sha256=sha,
                     max_output_tokens=512,
                     ignore_eos=False,
-                    latency_cut_source="previous-profile",
+                    latency_cut_source="fresh-profile" if vnpu else "previous-profile",
                 )
             if pp4["transport"] == "gloo":
                 files["source.tar"], sha = pp4_gloo_source(files["source.tar"])
@@ -434,7 +440,7 @@ def workload_bundle(
         token_budget=budget,
         extra_input_tokens=None if length_trial else extra,
         max_model_len=4608,
-        kv_blocks=None if vnpu else 3456,
+        kv_blocks=(1536 if pp4 else None) if vnpu else 3456,
         train_sha256=train_sha,
         base_eval_sha256=hashlib.sha256(files["eval_150.jsonl"]).hexdigest(),
         eval_sha256=eval_sha,
@@ -547,6 +553,24 @@ def validate_pp4(params):
     if eos:
         del expected["fixed_output_tokens"]
         expected["runs"] = pp4_runs(transport, [17, 17, 13, 1])
+    if "vnpu55" in params:
+        cut = params.get("vnpu_baseline")
+        rates = params.get("hbm_gbps")
+        if (
+            not eos
+            or transport != "gloo"
+            or cut not in ("16,16,11,5", "17,16,11,4", "17,17,10,4")
+            or not lower_hex(params.get("source_sha256"))
+            or not isinstance(rates, list)
+            or len(rates) != 3
+            or not all(type(x) in (float, int) and 10 <= x <= 10000 for x in rates)
+        ):
+            raise ValueError("Expected the Gloo PP4 vNPU latency profile")
+        del expected["core_fractions"]
+        expected.update(
+            vnpu55=devices["55"], vnpu_baseline=cut, hbm_gbps=rates,
+            source_sha256=params["source_sha256"], runs=[],
+        )
     if json.dumps(params, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise ValueError("Wrong PP4 project controls")
 
@@ -918,6 +942,9 @@ def validate_job(job):
         keys.add("source_sha256")
     elif job["commit"] != SOURCE:
         raise ValueError("Expected the installed source or an explicit source digest")
+    if "vnpu55" in params and "pp4" in params:
+        validate_pp4(params)
+        return params
     if "vnpu55" in params:
         cards = params["vnpu55"]
         if (
@@ -1229,8 +1256,8 @@ def layers(raw):
     return ",".join(map(str, counts))
 
 
-def read_pp4(archive, transport, addresses, *, pp3_uniform=None):
-    """Read a verified equal-stage latency profile on the project topology."""
+def read_pp4(archive, transport, addresses, *, pp3_uniform=None, vnpu_plan=None):
+    """Read a verified latency profile on the project topology."""
 
     def read(name):
         (member,) = (m for m in archive if m.isfile() and m.name.endswith("/" + name))
@@ -1264,6 +1291,21 @@ def read_pp4(archive, transport, addresses, *, pp3_uniform=None):
     cut = [s["layers"] for s in stages]
     ips = [addresses[h] for h in nodes]
     reports = meta["startup_reports"]
+    if vnpu_plan is not None:
+        uniform = list(map(int, vnpu_plan["vnpu_baseline"].split(",")))
+        cores = "1,1,1,1"
+        limits.update(max_num_seqs=42, num_gpu_blocks_override=1536)
+        full, half, quarter = vnpu_plan["hbm_gbps"]
+        if (
+            triple or transport != "gloo"
+            or [r.get("vnpu_cube_cores") for r in reports[2:]] != [10, 5]
+            or any(
+                [r.get("vnpu_fraction", "1") for r in rows] != ["1","1","1/2","1/4"]
+                or [r.get("hbm_gbps") for r in rows[2:]] != [[full, half], [full, quarter]]
+                for rows in (observed, stages, reports)
+            )
+        ):
+            raise ValueError("Unverified PP4 vNPU configuration")
     if (
         not exit_info["profile_and_planning_completed"]
         or exit_info["returncode"]
@@ -1391,6 +1433,9 @@ def cases(mode, plan):
 def idle_cards(info):
     free = []
     for line in info.splitlines():
+        if re.fullmatch(rb"PP4_DSMI_IDLE [0-7]", line):
+            free.append(line[-1:])
+            continue
         _, marker, tail = line.partition(b"No running processes found in NPU ")
         if marker and tail.strip(b"| ").strip() in [str(i).encode() for i in range(8)]:
             free.append(tail.strip(b"| ").strip())
@@ -1720,7 +1765,11 @@ class Experiment:
                         raise ValueError("Unsupported PP2 core fractions")
                     env = f"NPU_CORE_FRACTIONS={self.core_fractions} "
                     if "vnpu55" in self.workload:
-                        if (
+                        if self.workload.get("pp4"):
+                            if (action != "profile" or mode != "pair"
+                                    or split != self.workload["vnpu_baseline"]):
+                                raise ValueError("Expected two-host PP4 profiling")
+                        elif (
                             action not in ("profile", "serve")
                             or mode != "local"
                             or host != "55"
@@ -1805,7 +1854,8 @@ class Experiment:
                     clean = False
                 raw = log.read_bytes()
                 self.publish(log.name, raw)
-                if action == "serve" and "vnpu55" in self.workload:
+                if (host == "55" and "vnpu55" in self.workload
+                        and (action == "serve" or self.workload.get("pp4"))):
                     for card in self.workload["vnpu55"]:
                         vid = 100 + 16 * card
                         if f"Destroy vnpu {vid} success".encode() not in raw:
@@ -2381,7 +2431,8 @@ class Experiment:
             raise ValueError("Wrong CodeLlama input lengths")
         self.workload.update(eval_sha256=prepared["sha256"], input_stats=prepared)
         self.node("53", "pair", "wait-ports", timeout=160)
-        if pinned is not None:
+        virtual = "vnpu55" in self.workload
+        if pinned is not None and not virtual:
             # The two controls are rerun from scratch. Only the split is reused.
             self.checkpoint = pinned["checkpoint"]
             runs = (
@@ -2393,17 +2444,21 @@ class Experiment:
             return runs
         if resume:
             return self.pp4_resume(transport, resume)
-        with self.running("pair", "profile", "12,12,12,12"):
+        split = self.workload.get("vnpu_baseline", "12,12,12,12")
+        self.plans["pair"] = split
+        with self.running("pair", "profile", split):
             self.check_cancel()
         self.status("pair-reading-latency")
         for host in ("53", "55"):
-            self.archive(host, "pair-profile", "results/pair/profile-12-12-12-12")
+            self.archive(host, "pair-profile", "results/pair/profile-" + split.replace(",", "-"))
         with tarfile.open(
             self.out / f"{self.run}-pair-profile-53.tar.gz", "r:gz"
         ) as src:
-            cut, self.checkpoint = read_pp4(src, transport, addresses)
+            cut, self.checkpoint = read_pp4(
+                src, transport, addresses, vnpu_plan=self.workload if virtual else None
+            )
         self.recommendations["latency"] = cut
-        runs = pp4_runs(transport, cut)
+        runs = [] if virtual else pp4_runs(transport, cut)
         self.status("pair-latency-recommended", runs=runs)
         return runs
 
@@ -2578,6 +2633,12 @@ class Experiment:
         if source_job and "vnpu55" in params:
             self.head = "55"
             self.workload.update(vnpu55=params["vnpu55"], vnpu_fractions="1/2,1/4")
+            if "pp4" in params:
+                self.workload.update(
+                    vnpu_fractions="1,1,1/2,1/4",
+                    vnpu_baseline=params["vnpu_baseline"],
+                    profile_max_num_seqs=42,
+                )
             if "hbm_gbps" in params:
                 self.workload["hbm_gbps"] = params["hbm_gbps"]
         if stage == "matrix":

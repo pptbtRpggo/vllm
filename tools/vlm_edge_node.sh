@@ -67,6 +67,11 @@ if [[ -f bench.conf && $action =~ ^(serve|profile|ttft|prepare|rank|bench)$ ]]; 
   fi
 fi
 device_inventory() {
+  if [[ $host == 53 && $pp == 4 && $transport == gloo ]] &&
+      ! command -v npu-smi >/dev/null && declare -F pp4_dsmi_inventory >/dev/null; then
+    pp4_dsmi_inventory
+    return
+  fi
   if [[ $host != 63 ]]; then
     timeout 15s npu-smi info
     return
@@ -104,7 +109,10 @@ device_inventory() {
 }
 
 is_idle() {
-  if [[ $host == 63 ]]; then
+  if [[ $host == 53 && $pp == 4 && $transport == gloo ]] &&
+      ! command -v npu-smi >/dev/null && declare -F pp4_dsmi_inventory >/dev/null; then
+    grep -Fxq "PP4_DSMI_IDLE $1"
+  elif [[ $host == 63 ]]; then
     grep -Fxq "PP3_IDLE_DEVICE $1"
   else
     grep -Eq "No running processes found in NPU $1([^0-9]|$)"
@@ -577,7 +585,12 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
                 --gloo-links "192.168.23.29,192.168.23.28,192.168.24.25,192.168.24.35")
     elif [[ $pp == 4 ]]; then
       [[ $mode == pair && $cards =~ ^[0-7],[0-7]$ && $layers =~ ^[0-9]+(,[0-9]+){3}$ ]]
-      [[ "$transport:$fractions" == hccl:1,1,1/4,1/8 || "$transport:$fractions" == gloo:1,1,1/3,1/6 ]]
+      if [[ -n ${VNPU55:-} ]]; then
+        [[ $transport == gloo && $action == profile && $context == 4608 && $budget == 16384 &&
+           ($layers == 16,16,11,5 || $layers == 17,16,11,4 || $layers == 17,17,10,4) ]] || exit 2
+      else
+        [[ "$transport:$fractions" == hccl:1,1,1/4,1/8 || "$transport:$fractions" == gloo:1,1,1/3,1/6 ]]
+      fi
       pp4_network
     else
       case "$fractions" in
@@ -608,23 +621,35 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
     if [[ $pp == 3 ]]; then args+=("${net_args[@]}"); fi
     if [[ $pp == 3 && $action == serve ]]; then args+=(--chat-template /work/vllm/pp3_chat.jinja); fi
     if [[ -n ${VNPU55:-} ]]; then
-      [[ $host == 55 && $mode == local && $pp == 2 &&
-         $cards =~ ^[0-7],[0-7]$ && ${cards:0:1} != "${cards:2:1}" ]] || exit 2
-      transport=gloo
-      args=(--pp-size 2 --transport gloo --model "$model" --devices "$cards"
-            --name "$name" --layers "$layers" --log-dir "$dir" --head "$head_ip"
-            --vnpu-fractions 1/2,1/4 --create-vnpus --gpu-memory-utilization 0.9
-            --block-size 128 --api-port "$api" --ray-port "$master" --startup-timeout 900)
-      if [[ $action == profile && $layers == 14,14 && ! -f bench.conf ]]; then
-        args+=(--max-model-len 4096 --max-num-batched-tokens 8192
-               --max-num-seqs 16 --num-gpu-blocks-override 512)
-      elif [[ $action == serve && -f bench.conf && $context == 4608 && $budget == 16384 &&
-              ($layers == 14,14 || $layers == 27,1) ]]; then
-        # The full-card 3456-block cache cannot fit into the 16 GiB slice.
-        # Size each deployment from actual free memory during engine startup.
-        args+=(--max-model-len "$context" --max-num-batched-tokens "$budget" --max-num-seqs 96)
+      if [[ $pp == 4 ]]; then
+        [[ $action == profile && $mode == pair && $transport == gloo &&
+           $VNPU55 != native && $active_pp == 4 && ${cards:0:1} != "${cards:2:1}" ]] || exit 2
+        # 42 sequences of up to 36 KV blocks fit in the reserved 1536 blocks.
+        args=(--pp-size 4 --transport gloo --model "$model" --devices "$cards"
+              --name "$name" --layers "$layers" --log-dir "$dir" --head "$head_ip" --peer "$peer_ip"
+              --vnpu-fractions 1,1,1/2,1/4 --create-vnpus --gpu-memory-utilization 0.9
+              --block-size 128 --api-port "$api" --master-port "$master" --startup-timeout 900
+              --max-model-len "$context" --max-num-batched-tokens "$budget"
+              --max-num-seqs 42 --num-gpu-blocks-override 1536)
       else
-        exit 2
+        [[ $host == 55 && $mode == local && $pp == 2 &&
+           $cards =~ ^[0-7],[0-7]$ && ${cards:0:1} != "${cards:2:1}" ]] || exit 2
+        transport=gloo
+        args=(--pp-size 2 --transport gloo --model "$model" --devices "$cards"
+              --name "$name" --layers "$layers" --log-dir "$dir" --head "$head_ip"
+              --vnpu-fractions 1/2,1/4 --create-vnpus --gpu-memory-utilization 0.9
+              --block-size 128 --api-port "$api" --ray-port "$master" --startup-timeout 900)
+        if [[ $action == profile && $layers == 14,14 && ! -f bench.conf ]]; then
+          args+=(--max-model-len 4096 --max-num-batched-tokens 8192
+                 --max-num-seqs 16 --num-gpu-blocks-override 512)
+        elif [[ $action == serve && -f bench.conf && $context == 4608 && $budget == 16384 &&
+                ($layers == 14,14 || $layers == 27,1) ]]; then
+          # The full-card 3456-block cache cannot fit into the 16 GiB slice.
+          # Size each deployment from actual free memory during engine startup.
+          args+=(--max-model-len "$context" --max-num-batched-tokens "$budget" --max-num-seqs 96)
+        else
+          exit 2
+        fi
       fi
       if [[ $VNPU55 != native ]]; then
         [[ $VNPU55 =~ ^[0-9]+([.][0-9]+)?(,[0-9]+([.][0-9]+)?){2}$ ]] || exit 2
@@ -794,7 +819,7 @@ PY
         [[ ${#plans[@]} == 1 ]]
         cat "${plans[0]}"'
     else
-      [[ $4 =~ ^(ttft-14-14|profile-14-14|profile-10-9-9|profile-10-10-8|profile-12-12-12-12|serve-28|serve-[0-9]+(-[0-9]+){1,3}|\.)$ ]]
+      [[ $4 =~ ^(ttft-14-14|profile-14-14|profile-10-9-9|profile-10-10-8|profile-12-12-12-12|profile-16-16-11-5|profile-17-16-11-4|profile-17-17-10-4|serve-28|serve-[0-9]+(-[0-9]+){1,3}|\.)$ ]]
       # shellcheck disable=SC2016
       timeout 480s "${reader[@]}" -ec 'tar czf - "$1"' bash "$4"
     fi

@@ -1110,3 +1110,28 @@ def test_vnpu55_matrix_preserves_real_devices_and_hbm(tmp_path):
         )
         for flag in ("--profile", "--npu-core-fractions", "--num-gpu-blocks-override"):
             assert flag not in args
+
+
+def test_vnpu_pp4_requires_fresh_profile(monkeypatch):
+    trial = dict(chunk=128)
+    frozen = json.dumps([trial, [10]], sort_keys=True, separators=(",", ":"))
+    monkeypatch.setattr(v, "PP4_INPUT_128", hashlib.sha256(frozen.encode()).hexdigest())
+    cfg = dict(transport="gloo", max_output_tokens=512, lengths=[10], checkpoint=None)
+    spec = dict(
+        action="vlm_edgeshard", stage="matrix", topology="pair",
+        pp4=cfg, length_trial=trial, runs=[], eval_count=150,
+        token_budget=16384, extra_input_tokens=0, pair_lane=1,
+        devices={"53": [1, 2], "55": [3, 4]}, vnpu55=[3, 4],
+        vnpu_baseline="16,16,11,5", hbm_gbps=[1000, 950, 900],
+        source_sha256="a" * 64,
+    )
+    job = dict(id="job-plan-vnpu-pp4", commit="a" * 40, parameters=spec)
+    assert v.validate_job(job) == spec
+    for change in (
+        dict(vnpu55=[4, 3]), dict(hbm_gbps=[0, 1, 2]), dict(vnpu_baseline="12,12,12,12"),
+        dict(core_fractions="1,1,1/2,1/4"), dict(runs=v.pp4_runs("gloo")),
+        dict(pp4=dict(cfg, transport="hccl", checkpoint="a" * 64)),
+        dict(stage="profile"), dict(source_sha256=None),
+    ):
+        with pytest.raises(ValueError):
+            v.validate_job(dict(job, parameters=dict(spec, **change)))
