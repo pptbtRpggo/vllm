@@ -70,9 +70,17 @@ class HeteroPPExecutor(Executor):
                 raise ValueError("PP overlap verification requires online PP mode")
             profile_env["VLLM_HETERO_PP_VERIFY_OVERLAP"] = "1" if verify_overlap else ""
             os.environ["VLLM_PP_LAYER_PARTITION"] = self.plan.partition
-            validate_runtime(self.vllm_config, len(self.plan.stages))
+            validate_runtime(
+                self.vllm_config, len(self.plan.stages), vnpu=self.plan.has_vnpu
+            )
             architectures = self.model_config.hf_config.architectures
-            if architectures not in (["LlamaForCausalLM"], ["Qwen2ForCausalLM"]):
+            if architectures not in (
+                ["LlamaForCausalLM"],
+                ["Qwen2ForCausalLM"],
+            ) and not (
+                self.plan.has_vnpu
+                and architectures == ["Qwen2VLForConditionalGeneration"]
+            ):
                 raise ValueError(
                     "first backend admits LlamaForCausalLM/Qwen2ForCausalLM only"
                 )

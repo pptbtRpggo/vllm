@@ -65,7 +65,7 @@ class PipelineActor:
         cfg.parallel_config.worker_cls = worker_cls
         cfg.parallel_config.distributed_executor_backend = "ray"
         cfg.parallel_config.rank = rank
-        validate_runtime(cfg, len(plan.stages))
+        validate_runtime(cfg, len(plan.stages), vnpu=plan.has_vnpu)
         from vllm.utils.import_utils import resolve_obj_by_qualname
 
         selected = resolve_obj_by_qualname(worker_cls)
@@ -88,9 +88,17 @@ class PipelineActor:
         self.wrapper.worker._hetero_verify_overlap = (
             os.environ.get("VLLM_HETERO_PP_VERIFY_OVERLAP") == "1"
         )
+        if stage.vnpu_fraction != "1":
+            import torch
+
+            from vllm.distributed.hetero_pp.vnpu import check_capacity, read_cores
+
+            total = torch.npu.mem_get_info()[1]
+            check_capacity(stage.vnpu_fraction, total)
+            cores = read_cores(stage.vnpu_fraction)
         self.call("load_model", (), {})
         runner = self.wrapper.worker.model_runner
-        model = runner.model
+        model = getattr(runner.model, "language_model", runner.model)
         wanted = plan.layer_ranges[rank]
         actual = (
             getattr(model, "start_layer", None),
@@ -141,6 +149,17 @@ class PipelineActor:
             sources=sources,
             world_backend=str(torch.distributed.get_backend()),
         )
+        if stage.vnpu_fraction != "1":
+            from vllm.distributed.hetero_pp.vnpu import HBMDelay
+
+            report["vnpu_fraction"] = stage.vnpu_fraction
+            report["vnpu_memory_bytes"] = total
+            report["vnpu_cube_cores"] = cores
+            if stage.hbm_gbps:
+                delay = HBMDelay.for_decoder(model, wanted, stage)
+                self.wrapper.worker._hetero_hbm_delay = delay
+                report["hbm_gbps"] = stage.hbm_gbps
+                report["hbm_decoder_bytes"] = delay.decoder_bytes
         if stage.npu_core_fraction != "1":
             report["npu_core_limit"] = self.wrapper.worker._hetero_npu_core_limit
         if plan.gloo_links:

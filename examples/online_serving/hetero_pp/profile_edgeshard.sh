@@ -94,7 +94,7 @@ if (manifest.get("complete") is not True
         or manifest.get("comm_timing") != "ack"):
     raise ValueError("速率统计需要完整的 PP ACK profile manifest")
 pp_size = manifest.get("engine_config", {}).get("pipeline_parallel_size", 4)
-supported = (2, 4) if transport == "native_hccl" else (3, 4)
+supported = (2, 4) if transport == "native_hccl" else (2, 3, 4)
 if type(pp_size) is not int or pp_size not in supported:
     raise ValueError("不支持的 profile stage 数")
 
@@ -196,7 +196,8 @@ for rank, rows in enumerate(by_rank):
             continue
         compute_samples.append(dict(
             item=f"stage{rank}", kind="compute", phase=phase, step=step,
-            elapsed_ms=elapsed, compute_timing=compute_timing,
+            elapsed_ms=elapsed + record.get("hbm_wait_ms", 0),
+            hbm_wait_ms=record.get("hbm_wait_ms", 0), compute_timing=compute_timing,
             execute_compute_ms=execute, sample_compute_ms=sample,
             execute_device_ms=record.get("execute_device_ms"),
             sample_device_ms=record.get("sample_device_ms"),
@@ -264,6 +265,8 @@ for row in timing_summary:
           f"{row['samples']:5d} {numbers}")
 print("-" * 90)
 print(f"compute_timing={compute_timing}")
+if any(s["hbm_wait_ms"] for s in compute_samples):
+    print("阶段总耗时已加上 HBM 模拟等待，原始执行和采样耗时单列，见 CSV。")
 if compute_timing == "host-sync":
     print("compute=execute+sample 的同步主机区间和，含 CPU 提交/同步成本；每层边界同步。")
 else:
@@ -339,6 +342,7 @@ case "$PROFILE_TRANSPORT" in
   gloo)
     [[ -n "$RAY_ADDRESS" ]] || { echo '请设置 RAY_ADDRESS=head_IP:端口。' >&2; exit 2; }
     export RAY_ADDRESS
+    if [[ ${PROFILE_VNPU:-0} == 1 ]]; then engine_transport+=(--language-model-only); fi
     ;;
   hccl)
     [[ -n "${PROFILE_MASTER_ADDR:-}" && -n "${PROFILE_MASTER_PORT:-}" ]] ||

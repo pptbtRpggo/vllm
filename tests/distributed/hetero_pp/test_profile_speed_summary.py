@@ -508,3 +508,30 @@ def test_profile_automatically_summarizes_only_after_success(
         assert "stage0->1" in result.stdout
         assert ("stage1->2" in result.stdout) == (pp_size >= 3)
         assert ("stage2->3" in result.stdout) == (pp_size == 4)
+
+
+def test_vnpu_pp2_gloo_summary_separates_wait_from_compute(tmp_path):
+    directory = tmp_path / "vnpu"
+    write_trace(directory, pp_size=2)
+    path = directory / "profile_manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["transport"] = "cpu_gloo"
+    for name in manifest["raw_files"]:
+        trace = directory / name
+        rows = [
+            dict(json.loads(line), transport="cpu_gloo", hbm_wait_ms=2.5)
+            for line in trace.read_text().splitlines()
+        ]
+        trace.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        manifest["raw_files"][name] = hashlib.sha256(trace.read_bytes()).hexdigest()
+    path.write_text(json.dumps(manifest))
+    result = run_summary(directory)
+    assert result.returncode == 0, result.stderr
+    assert "HBM" in result.stdout
+    with (directory / "stage_compute_samples.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert rows
+    for row in rows:
+        raw = float(row["execute_compute_ms"]) + float(row["sample_compute_ms"])
+        assert float(row["hbm_wait_ms"]) == 2.5
+        assert float(row["elapsed_ms"]) == pytest.approx(raw + 2.5)

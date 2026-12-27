@@ -273,6 +273,11 @@ class StagingWorkerMixin(ProfileWorkerMixin):
                 if profiler is not None
                 else self._execute_overlap_forward(scheduler_output, invoke)
             )
+            delay = getattr(self, "_hetero_hbm_delay", None)
+            if delay is not None:
+                stats = delay.apply(scheduler_output.total_num_scheduled_tokens)
+                if step is not None:
+                    step.metadata.update(stats)
             if (
                 self.rank < self.parallel_config.world_size - 1
                 and scheduler_output.total_num_scheduled_tokens

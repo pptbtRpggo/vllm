@@ -1,0 +1,44 @@
+# 用 910B4-1 的 vNPU 跑 EdgeShard
+
+这里按每张物理卡 64 GiB、20 个 Cube 核设计。启动前核对驱动列出的模板。
+整卡仍可使用原来的 `--npu-core-fractions`，不要和下面的参数混用。
+
+| PP 阶段比例 | 模板 | Cube 核 | 标称显存 |
+| --- | --- | ---: | ---: |
+| 1/2 | `vir10_3c_32g` | 10 | 32 GiB |
+| 1/4 | `vir05_1c_16g` | 5 | 16 GiB |
+
+## 在两张空闲卡上临时创建
+
+下面用物理卡 3、4 举例。需要当前用户有相应的 npu-smi 查询、创建和回收权限。
+把 `MODEL` 设为宿主机模型目录。先带 `--dry-run` 查看映射，实际执行时去掉它。
+
+```bash
+bash examples/online_serving/hetero_pp/start_hetero_pp_docker.sh \
+  --model "$MODEL" --pp-size 2 --devices 3,4 --layers 14,14 \
+  --vnpu-fractions 1/2,1/4 --create-vnpus \
+  --max-model-len 4096 --max-num-seqs 16 --max-num-batched-tokens 8192 \
+  --gpu-memory-utilization 0.9 --block-size 128 --profile --dry-run
+```
+
+若管理员已分配专用实例，把 `--create-vnpus` 替换成 `--vnpu-ids ID0,ID1`。
+ID 按本机 `--devices` 顺序填写。预分配模式不创建、不回收实例。临时模式在正常退出和可捕获的中断后核对本轮创建记录、设备节点和占用状态，再逐个回收。
+若进程被强杀、设备仍被占用或身份变化，需管理员检查残留。
+
+模板模式使用 Gloo 和 Ray。Qwen2-VL 仅跑语言模型部分。
+两台机器分别指定共同的 `--head`、`--peer`、分层和全局比例，本机独立指定卡号。
+例如 PP4 的 `--vnpu-fractions 1,1,1/2,1/4` 在首台使用两张整卡，在末台使用两张虚拟卡。
+同机两卡必须同为整卡或同为虚拟卡。正式服务去掉 `--profile`，将 `--layers` 改为推荐值。
+
+## 可选的 HBM 模拟
+
+默认不补时。另加 `--simulate-hbm-bandwidth FULL,HALF,QUARTER`，
+三个数依次是整卡、半卡、四分之一卡的实测带宽，单位为十进制 GB/s。
+请使用同一方法标定。驱动的实际带宽不变。
+
+每步有 1 到 186 个调度 token 时，按本地 decoder 权重读取一次估算。
+以 GB 为单位的权重大小乘以 `max(0, 1/目标带宽 - 1/实测带宽)` 得到等待秒数。
+目标带宽为整卡带宽乘以模板比例。较大批次跳过补时。这个阈值是模拟假设。
+输出的 `hbm_target_ms`、`hbm_wait_ms` 分别是目标与实等时间。
+原始设备计时独立保留。阶段统计和 EdgeShard 每层代价只计一次实际等待。
+若所有批都超过阈值，模拟等待全部为零。此选项用于普通 EdgeShard profiling 和对应服务。

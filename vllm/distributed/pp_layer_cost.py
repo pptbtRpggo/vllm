@@ -66,7 +66,9 @@ def phase_mean(groups, getter):
 
 def _mean_layer_ms(row):
     """One microbatch's mean across its local decoder layers, waits included."""
-    return statistics.mean(row["layer_compute_ms"].values())
+    times = row["layer_compute_ms"].values()
+    wait = _duration(row.get("hbm_wait_ms", 0), field="hbm_wait_ms", row=row)
+    return statistics.mean(times) + wait / len(times)
 
 
 def _validate_trace_layout(trace_sets, num_layers):

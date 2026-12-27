@@ -134,7 +134,8 @@ class NativeWorkerMixin(ProfileWorkerMixin):
         )
         pp_size = len(plan.stages)
         if (
-            any(s.soc != "910B" for s in plan.stages)
+            plan.has_vnpu
+            or any(s.soc != "910B" for s in plan.stages)
             or parallel.nnodes != len(plan.nodes)
             or parallel.tensor_parallel_size != 1
             or parallel.pipeline_parallel_size != pp_size

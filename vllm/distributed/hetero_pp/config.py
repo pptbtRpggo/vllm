@@ -24,6 +24,8 @@ class Stage:
     soc: str
     layers: int
     npu_core_fraction: str = "1"
+    vnpu_fraction: str = "1"
+    hbm_gbps: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -39,12 +41,18 @@ class PipelinePlan:
             raise ValueError("unknown pipeline plan fields")
         raw = value.get("stages", [])
         mode = value.get("validation_mode", "mixed")
-        small_modes = ("910b_pp1", "910b_pp2", "gloo_pp3", "gloo_two_plus_one")
+        small_modes = (
+            "gloo_pp2",
+            "910b_pp1",
+            "910b_pp2",
+            "gloo_pp3",
+            "gloo_two_plus_one",
+        )
         if mode not in ("mixed", "910b_only", "explicit", *small_modes):
             raise ValueError("unknown validation_mode")
         if mode == "910b_pp1" and len(raw) != 1:
             raise ValueError("910B PP1 requires one stage")
-        if mode == "910b_pp2" and len(raw) != 2:
+        if mode in ("910b_pp2", "gloo_pp2") and len(raw) != 2:
             raise ValueError("910B PP2 requires two stages")
         if mode in ("gloo_pp3", "gloo_two_plus_one") and len(raw) != 3:
             raise ValueError("Gloo PP3 requires three stages")
@@ -52,7 +60,11 @@ class PipelinePlan:
             raise ValueError("first backend requires four stages")
         stages = []
         for item in raw:
-            if set(item) - {"npu_core_fraction"} != {"node_ip", "soc", "layers"}:
+            if set(item) - {"npu_core_fraction", "vnpu_fraction", "hbm_gbps"} != {
+                "node_ip",
+                "soc",
+                "layers",
+            }:
                 raise ValueError(
                     "stage requires node_ip, soc, layers and optional npu_core_fraction"
                 )
@@ -69,9 +81,38 @@ class PipelinePlan:
                 fraction = 0
             if not 0 < fraction <= 1:
                 raise ValueError("npu_core_fraction must be a string in (0, 1]")
+            template = item.get("vnpu_fraction", "1")
+            if template not in ("1", "1/2", "1/4"):
+                raise ValueError("invalid vNPU fraction")
+            speeds = item.get("hbm_gbps")
+            if speeds is not None and (
+                template == "1"
+                or not isinstance(speeds, (tuple, list))
+                or len(speeds) != 2
+                or not all(
+                    type(x) in (float, int) and math.isfinite(x) and x > 0
+                    for x in speeds
+                )
+            ):
+                raise ValueError("vNPU needs positive full and measured HBM GB/s")
             stages.append(
-                Stage(item["node_ip"], item["soc"], item["layers"], str(fraction))
+                Stage(
+                    item["node_ip"],
+                    item["soc"],
+                    item["layers"],
+                    str(fraction),
+                    template,
+                    tuple(speeds) if speeds else None,
+                )
             )
+        virtual = any(s.vnpu_fraction != "1" for s in stages)
+        if virtual and (
+            mode not in ("gloo_pp2", "910b_only")
+            or any(s.soc != "910B" or s.npu_core_fraction != "1" for s in stages)
+        ):
+            raise ValueError("vNPU requires Gloo on 910B without CANN quotas")
+        if mode == "gloo_pp2" and not virtual:
+            raise ValueError("Gloo PP2 requires a vNPU stage")
         if sum(s.layers for s in stages) != total_layers:
             raise ValueError("stage layers must sum to model hidden layers")
         if mode == "910b_pp1" and stages[0].soc != "910B":
@@ -133,6 +174,10 @@ class PipelinePlan:
         return cls(tuple(stages), float(timeout), mode, links)
 
     @property
+    def has_vnpu(self):
+        return any(s.vnpu_fraction != "1" for s in self.stages)
+
+    @property
     def layer_ranges(self):
         end = 0
         result = []
@@ -173,7 +218,7 @@ def worker_for_soc_name(name):
     raise ValueError(f"unsupported local ACL SoC: {name!r}")
 
 
-def validate_runtime(cfg, size):
+def validate_runtime(cfg, size, *, vnpu=False):
     p, m = cfg.parallel_config, cfg.model_config
     # The platform populates additional_config before constructing Executor.
     # Admit only the exact observed defaults, not arbitrary enabled fusions.
@@ -202,7 +247,12 @@ def validate_runtime(cfg, size):
         "eager": m.enforce_eager,
         "no quantization": m.quantization is None,
         "generate": m.runner_type == "generate",
-        "text only": not m.is_multimodal_model,
+        "text only": not m.is_multimodal_model
+        or (
+            vnpu
+            and m.multimodal_config.language_model_only
+            and m.hf_config.architectures == ["Qwen2VLForConditionalGeneration"]
+        ),
         "no sleep": not m.enable_sleep_mode,
         "synchronous scheduling": cfg.scheduler_config.async_scheduling is False,
         "MRv1": not cfg.use_v2_model_runner,

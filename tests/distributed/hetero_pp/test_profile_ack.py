@@ -180,6 +180,7 @@ def exchange(rank, rendezvous, directory, scenario, size):
 @pytest.mark.parametrize(
     "size,scenario",
     [
+        (2, "profile"),
         (3, "split_profile"),
         (3, "profile"),
         (4, "normal"),
@@ -221,7 +222,7 @@ def test_ack_uses_real_data_path_and_rejects_wrong_identity(size, scenario):
                 assert sent["end_ns"] >= sent["start_ns"]
                 assert sent["start_ns"] >= sent["ready_end_ns"]
                 assert received["done_start_ns"] >= received["data_ready_ns"]
-        hop = rows[1][0]["send_ack"]
+        hop = rows[min(1, size - 2)][0]["send_ack"]
         if scenario == "late_peer":
             assert hop["ready_end_ns"] - hop["ready_start_ns"] >= 80_000_000
         if scenario == "delayed_copy":

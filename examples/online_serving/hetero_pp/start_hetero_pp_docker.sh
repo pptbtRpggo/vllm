@@ -23,6 +23,7 @@ ray_port="${RAY_PORT:-16379}" api_port="${SERVICE_PORT:-8000}"
 master_port="${MASTER_PORT:-29501}"
 layers="${PP_LAYERS:-}"
 npu_core_fractions=""
+vnpu_fractions="" vnpu_ids="" hbm_bandwidth="" create_vnpus=false
 gloo_links=""
 interface="" dry_run=false debug_shell=false profile=false verify_overlap=false trace_root=""
 forward=()
@@ -56,6 +57,10 @@ usage() {
   --master-port PORT   HCCL/mp 主端端口，默认 29501，两边一致；不启动 Ray
   --api-port PORT      默认 8000；gloo 在 head 回环监听，hccl 在所有网卡监听
   --layers LIST        每个 stage 一个层数；双机 910B→310P 默认 18,18,6,6，其他组合均分
+  --vnpu-fractions LIST   910B4-1 Gloo，按全局 stage 顺序，例如 1/2,1/4
+  --vnpu-ids LIST         已分配给自己的本机虚拟卡 ID，按 --devices 顺序
+  --create-vnpus          仅在指定空闲整卡上创建临时实例，退出时回收
+  --simulate-hbm-bandwidth FULL,HALF,QUARTER  实测 GB/s，按小批的权重读量补时
   --npu-core-fractions LIST
                        每个 stage 一个核心比例，例如三机 PP3 用 1,1/2,1
   --profile           Gloo 或 HCCL：head 采集/打印统计/生成 DP，不启动 API
@@ -225,6 +230,15 @@ while (($#)); do
     --two-plus-one) two_plus_one=true; forward+=("$1"); shift ;;
     --profile) profile=true; shift ;;
     --device-selection) device_selection=true; forward+=("$1"); shift ;;
+    --create-vnpus) create_vnpus=true; shift ;;
+    --vnpu-fractions|--vnpu-ids|--simulate-hbm-bandwidth)
+      [[ -n "${2:-}" && "$2" != -* ]] || die "$1 缺少参数"
+      case "$1" in
+        --vnpu-fractions) vnpu_fractions=$2 ;;
+        --vnpu-ids) vnpu_ids=$2 ;;
+        --simulate-hbm-bandwidth) hbm_bandwidth=$2 ;;
+      esac
+      shift 2 ;;
     --profile-dataset)
       [[ -f "${2:-}" && -r "$2" && "$2" != *,* ]] || die '--profile-dataset 需要可读 JSONL'
       profile_dataset="$(cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")"
@@ -296,10 +310,39 @@ elif [[ -n "$middle" || -n "$middle_soc" ]]; then
   die '--middle 和 --middle-soc 仅用于三机 PP3'
 fi
 head_soc="$(normalize_soc "${head_soc:-910b}")"
+if [[ -n "$vnpu_fractions" ]]; then
+  [[ "$pp_size" =~ ^(2|4)$ && "${transport:-gloo}" == gloo &&
+     "$head_soc" == 910b && "$peer_soc" != 310p && "$debug_shell" == false &&
+     -z "$npu_core_fractions" && -n "$devices" ]] ||
+    die 'vNPU 需要 PP2/PP4、910B、Gloo 和显式 --devices，不能叠加 CANN 限核或 --shell'
+  [[ "$vnpu_fractions" =~ ^(1|1/2|1/4)(,(1|1/2|1/4))+$ && "$vnpu_fractions" == */* ]] ||
+    die '--vnpu-fractions 只接受 1、1/2、1/4，至少一个 vNPU'
+  IFS=, read -r -a ratios <<< "$vnpu_fractions"
+  [[ "${#ratios[@]}" == "$pp_size" ]] || die '--vnpu-fractions 需要每个 stage 一个比例'
+  if [[ "$pp_size" == 4 || -z "$peer" ]]; then
+    for ((j=0; j<pp_size; j+=2)); do
+      if [[ "${ratios[j]}" == 1 && "${ratios[j+1]}" != 1 ||
+            "${ratios[j]}" != 1 && "${ratios[j+1]}" == 1 ]]; then
+        die '同一台机器不能同时挂载整卡与 vNPU'
+      fi
+    done
+  fi
+  transport=gloo peer_soc="${peer_soc:-910b}"
+  forward+=(--vnpu-fractions "$vnpu_fractions")
+  if [[ -n "$hbm_bandwidth" ]]; then
+    if ! [[ "$other_planner" == false && "$hbm_bandwidth" =~ ^[0-9]+([.][0-9]+)?(,[0-9]+([.][0-9]+)?){2}$ ]] ||
+      ! awk -F, '$1>0 && $2>0 && $3>0 {ok=1} END {exit !ok}' <<< "$hbm_bandwidth"; then
+      die 'HBM 补时需要三个正数，仅支持服务或普通 --profile'
+    fi
+    forward+=(--simulate-hbm-bandwidth "$hbm_bandwidth")
+  fi
+elif [[ -n "$vnpu_ids$hbm_bandwidth" || "$create_vnpus" == true ]]; then
+  die '请先指定 --vnpu-fractions'
+fi
 single_node=false
 if [[ "$pp_size" == 1 || "$pp_size" == 2 ]]; then
   transport="${transport:-hccl}"
-  [[ "$transport" == hccl ]] || die "PP$pp_size 使用原生 HCCL"
+  [[ "$transport" == hccl || -n "$vnpu_fractions" ]] || die "PP$pp_size 使用原生 HCCL"
   if [[ -z "$peer" ]]; then single_node=true; fi
 else
   transport="${transport:-gloo}"
@@ -309,6 +352,7 @@ if [[ -z "$peer_soc" ]]; then
   if [[ "$transport" == hccl ]]; then peer_soc=910b; else peer_soc=310p; fi
 fi
 peer_soc="$(normalize_soc "$peer_soc")"
+[[ -z "$vnpu_fractions" || "$peer_soc" == 910b ]] || die 'vNPU 只支持 910B'
 if [[ -n "$npu_core_fractions" ]]; then
   if "$debug_shell"; then
     die '--npu-core-fractions 需要服务或 profiling，不能和 --shell 一起用'
@@ -471,9 +515,14 @@ command=(docker run --rm --name "$name" --net=host --shm-size=1g)
 if [[ "$local_soc" == 310p ]]; then command+=(--security-opt seccomp=unconfined); fi
 if [[ -t 0 && -t 1 ]]; then command+=(-it); fi
 fi
-for device in "${local_devices[@]}"; do
-  command+=(--device "/dev/davinci$device")
-done
+if [[ -n "$vnpu_fractions" ]]; then
+  source "$script_dir/vnpu.sh"
+  vnpu_devices
+else
+  for device in "${local_devices[@]}"; do
+    command+=(--device "/dev/davinci$device")
+  done
+fi
 command+=(--device /dev/davinci_manager --device /dev/hisi_hdc)
 # Some 310P installations do not expose this node; never create a substitute.
 if [[ -c /dev/devmm_svm ]]; then command+=(--device /dev/devmm_svm); fi
@@ -552,4 +601,9 @@ else
 fi
 echo "宿主机本轮日志：$run_dir/start；目录和日志文件将允许宿主机用户读取。" >&2
 fi
-exec "${command[@]}"
+if "$create_vnpus"; then
+  # Keep the launcher alive so its EXIT trap can verify and release owned IDs.
+  "${command[@]}"
+else
+  exec "${command[@]}"
+fi

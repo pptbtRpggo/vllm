@@ -41,7 +41,7 @@ from check_cpu_gloo import (
 
 def argument_parser():
     parser = argparse.ArgumentParser(
-        description="Ascend PP 与 EdgeShard：PP4、Gloo PP3、原生 PP2 或单卡部署"
+        description="Ascend PP 与 EdgeShard：PP4、Gloo PP3、原生或 vNPU PP2、单卡部署"
     )
     parser.add_argument("--head", help="主端 IPv4；单机可省略")
     parser.add_argument("--peer", help="另一个节点 IPv4；单机省略")
@@ -81,6 +81,11 @@ def argument_parser():
     )
     parser.add_argument(
         "--layers", help="各 stage 层数；原 910B→310P 默认 18,18,6,6，其他组合均分"
+    )
+    parser.add_argument("--vnpu-fractions", type=parse_npu_core_fractions)
+    parser.add_argument(
+        "--simulate-hbm-bandwidth",
+        help="实测 GB/s，按整卡、半卡、四分之一卡的顺序，逗号分隔",
     )
     parser.add_argument(
         "--npu-core-fractions",
@@ -295,6 +300,32 @@ def validate_options(args):
             raise ValueError("--profile-dataset 需要 JSONL 文件")
         if args.profile_ttft is not None and args.output_tokens is None:
             args.output_tokens = 1024
+    if args.vnpu_fractions:
+        if (
+            args.pp_size not in (2, 4)
+            or len(args.vnpu_fractions) != args.pp_size
+            or not set(args.vnpu_fractions) <= {"1", "1/2", "1/4"}
+            or all(f == "1" for f in args.vnpu_fractions)
+        ):
+            raise ValueError(
+                "--vnpu-fractions 按 PP2/PP4 的各 stage 指定 1、1/2 或 1/4"
+            )
+        if not args.peer or args.pp_size == 4:
+            for i in range(0, args.pp_size, 2):
+                if args.vnpu_fractions[i : i + 2].count("1") == 1:
+                    raise ValueError("同一台机器不能同时挂载整卡与 vNPU")
+        if args.npu_core_fractions or args.transport == "hccl":
+            raise ValueError("vNPU 使用 Gloo，不叠加 CANN 限核")
+        args.transport = "gloo"
+        args.peer_soc = args.peer_soc or "910b"
+        if (args.head_soc or "910b", args.peer_soc) != ("910b", "910b"):
+            raise ValueError("vNPU 模板需要 910B")
+    if args.simulate_hbm_bandwidth is not None:
+        if not args.vnpu_fractions or args.profile_ttft or args.profile_closed_loop:
+            raise ValueError("HBM 补时仅适用于 vNPU 服务或 EdgeShard --profile")
+        speeds = tuple(map(float, args.simulate_hbm_bandwidth.split(",")))
+        if len(speeds) != 3 or not all(math.isfinite(x) and x > 0 for x in speeds):
+            raise ValueError("--simulate-hbm-bandwidth 需要三个正数，单位 GB/s")
     args.transport = args.transport or ("hccl" if args.pp_size <= 2 else "gloo")
     if args.two_plus_one:
         if (
@@ -322,7 +353,7 @@ def validate_options(args):
     elif args.middle or args.middle_soc:
         raise ValueError("--middle 和 --middle-soc 仅用于三机 PP3")
     args.head_soc = args.head_soc or ("310p" if args.pp_size == 3 else "910b")
-    if args.pp_size == 2 and args.transport != "hccl":
+    if args.pp_size == 2 and args.transport != "hccl" and not args.vnpu_fractions:
         raise ValueError("PP2 使用原生 HCCL")
     if (args.pp_size == 4 or args.peer) and (not args.head or not args.peer):
         raise ValueError("双机模式需要 --head 和 --peer")
@@ -432,7 +463,7 @@ def validate_options(args):
     config = json.loads((args.model / "config.json").read_text())
     architecture = config.get("architectures")
     if architecture == ["Qwen2VLForConditionalGeneration"]:
-        if args.transport != "hccl":
+        if args.transport != "hccl" and not args.vnpu_fractions:
             raise ValueError("Qwen2-VL 当前支持原生 HCCL PP")
         text = config.get("text_config") or config
         total = text.get("num_hidden_layers", config.get("num_hidden_layers"))
@@ -504,7 +535,17 @@ def make_launch(args, node_ip, python, environment, output=None):
         for stage, ratio in zip(plan["stages"], args.npu_core_fractions, strict=True):
             if ratio != "1":
                 stage["npu_core_fraction"] = ratio
-    if args.pp_size <= 2:
+    if args.vnpu_fractions:
+        for stage, ratio in zip(plan["stages"], args.vnpu_fractions, strict=True):
+            if ratio == "1":
+                continue
+            stage["vnpu_fraction"] = ratio
+            if args.simulate_hbm_bandwidth:
+                full, half, quarter = map(float, args.simulate_hbm_bandwidth.split(","))
+                stage["hbm_gbps"] = [full, half if ratio == "1/2" else quarter]
+    if args.pp_size == 2 and args.vnpu_fractions:
+        plan["validation_mode"] = "gloo_pp2"
+    elif args.pp_size <= 2:
         plan["validation_mode"] = f"910b_pp{args.pp_size}"
     elif args.two_plus_one:
         plan["validation_mode"] = "gloo_two_plus_one"
@@ -572,6 +613,8 @@ def make_launch(args, node_ip, python, environment, output=None):
             "--port",
             str(args.api_port),
         ]
+        if args.vnpu_fractions:
+            serve.append("--language-model-only")
         # Omitted options must reach vLLM as omitted, so model/platform defaults
         # remain authoritative instead of duplicating them in this launcher.
         options = {
@@ -652,6 +695,8 @@ def profile_head_command(args, role):
             for name, default, key in _PROFILE_OPTIONS
         }
     )
+    if args.vnpu_fractions:
+        environment["PROFILE_VNPU"] = "1"
     if args.profile_dataset is not None:
         environment["PROFILE_DATASET"] = str(args.profile_dataset)
     if args.profile_ttft is not None:

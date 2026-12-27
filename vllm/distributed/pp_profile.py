@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Profile CPU/Gloo or native HCCL PP, then plan a layer split.
 
-Collection admits fixed PP4, Gloo PP3 and native HCCL PP2 with per-layer measurements.
+Collection admits PP4, Gloo PP3 and PP2 (native HCCL or virtual NPUs on Gloo).
 The controller writes a
 bound manifest; offline planning refuses unbound old traces. A DP result is a
 candidate under measured-cost and supplied-memory assumptions, not a measured
@@ -15,6 +15,7 @@ import copy
 import dataclasses
 import hashlib
 import json
+import math
 import os
 import random
 import shlex
@@ -51,9 +52,9 @@ _NATIVE_TRANSPORT = "native_hccl"
 
 
 def _validate_profile_topology_size(pp_size, transport):
-    supported = (2, 4) if transport == "hccl" else (3, 4)
+    supported = {"gloo": (2, 3, 4), "hccl": (2, 4)}.get(transport, (3, 4))
     if pp_size not in supported:
-        raise ValueError("profiling requires PP4, Gloo PP3 or native HCCL PP2")
+        raise ValueError("profiling requires PP4, Gloo PP3 or PP2")
 
 
 def _sha(path: Path) -> str:
@@ -820,6 +821,10 @@ def _validate_startup(reports, topology, config, transport=_TRANSPORT) -> str | 
             raise ValueError(
                 f"rank {rank} startup does not match profile topology/model/transport"
             )
+        if report.get("vnpu_fraction", "1") != stage.get("vnpu_fraction", "1") or (
+            list(report.get("hbm_gbps", ())) != stage.get("hbm_gbps", [])
+        ):
+            raise ValueError(f"rank {rank} vNPU configuration differs from plan")
         fraction = str(Fraction(stage.get("npu_core_fraction", "1")))
         if "gloo_links" in topology:
             from vllm.distributed.hetero_pp.config import adjacent_data_peers
@@ -937,7 +942,18 @@ def _validate_flush(
         ):
             raise ValueError(f"rank {rank} trace count differs from flush")
         stop = end + topology["stages"][rank]["layers"]
+        simulated = "hbm_gbps" in topology["stages"][rank]
         for row in rows:
+            for key in ("hbm_wait_ms", "hbm_target_ms"):
+                if (key in row) != simulated or (
+                    simulated
+                    and (
+                        type(row[key]) not in (int, float)
+                        or not math.isfinite(row[key])
+                        or row[key] < 0
+                    )
+                ):
+                    raise ValueError(f"rank {rank} invalid HBM timing field {key}")
             if row.get("compute_timing", "event") != compute_mode:
                 raise ValueError("rank raw compute timing mismatch")
             if compute_mode == "host-sync":
@@ -986,7 +1002,10 @@ def _load_bound_manifest(directory, topology, transport=None):
         or expected_transport not in (_TRANSPORT, _NATIVE_TRANSPORT)
         or manifest.get("transport") != expected_transport
         or (
-            (expected_transport == _NATIVE_TRANSPORT or len(topology["stages"]) == 3)
+            (
+                expected_transport == _NATIVE_TRANSPORT
+                or len(topology["stages"]) in (2, 3)
+            )
             and manifest.get("comm_timing") != "ack"
         )
         or manifest.get("topology_sha256") != _digest(topology)
@@ -1291,15 +1310,21 @@ def profile_pp_partition(
         raise ValueError("unknown PP transport")
     transport = transports.get(pp_transport, _TRANSPORT)
     _validate_profile_topology_size(pp_size, pp_transport)
+    if pp_size == 2 and (transport == _TRANSPORT) != (
+        topology.get("validation_mode") == "gloo_pp2"
+    ):
+        raise ValueError("PP2 profile transport does not match topology")
     if transport == _NATIVE_TRANSPORT:
+        if any("vnpu_fraction" in s for s in topology["stages"]):
+            raise ValueError("vNPU profile requires Gloo")
         if any(s["soc"] != "910B" for s in topology["stages"]):
             raise ValueError("native HCCL profiling requires 910B devices")
         if comm_timing == "shared-clock":
             raise ValueError("native HCCL profiling requires ACK timing")
         comm_timing = "ack"
-    elif pp_size == 3:
+    elif pp_size in (2, 3):
         if comm_timing == "shared-clock":
-            raise ValueError("cross-host Gloo PP3 profiling requires ACK timing")
+            raise ValueError("Gloo PP2/PP3 profiling requires ACK timing")
         comm_timing = "ack"
     if comm_timing not in (None, "shared-clock", "ack"):
         raise ValueError("unknown communication timing")
@@ -1602,6 +1627,8 @@ def format_serve_command(plan: PPPartitionPlan, dump_dir=None) -> str:
         "--dtype",
         scope["dtype"],
     ]
+    if any("vnpu_fraction" in stage for stage in raw["stages"]):
+        command.append("--language-model-only")
     for key in (
         "revision",
         "quantization",
