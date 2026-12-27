@@ -348,7 +348,7 @@ def pp4_gloo_source(raw, *, triple=False):
 
 
 def workload_bundle(
-    blob, budget, extra, lane=None, length_trial=None, pp4=None, pp3=None
+    blob, budget, extra, lane=None, length_trial=None, pp4=None, pp3=None, *, vnpu=False
 ):
     """Prepare identical training, warmup and evaluation inputs for both hosts."""
     with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as pkg:
@@ -413,7 +413,9 @@ def workload_bundle(
                 )
         else:
             sample = extended_rows(sample, length_trial["eval"], tokens=exact)
-            files["source.tar"], sha = length_trial_source(files["source.tar"], chunk)
+            files["source.tar"], sha = pp4_chunk_source(
+                files["source.tar"], "gloo" if vnpu else "hccl", chunk
+            )
             metadata.update(long_prefill_token_threshold=chunk, trial_source_sha256=sha)
     elif extra == 2048:
         train, sample = extended_rows(train), extended_rows(sample)
@@ -432,7 +434,7 @@ def workload_bundle(
         token_budget=budget,
         extra_input_tokens=None if length_trial else extra,
         max_model_len=4608,
-        kv_blocks=3456,
+        kv_blocks=None if vnpu else 3456,
         train_sha256=train_sha,
         base_eval_sha256=hashlib.sha256(files["eval_150.jsonl"]).hexdigest(),
         eval_sha256=eval_sha,
@@ -735,9 +737,11 @@ def validate_matrix(params):
         params["measure_only"] is not True
         or (not local_trial and "pair_lane" not in params)
         or "token_budget" not in params
-        or any(
-            key in params
-            for key in ("ttft", "edgeshard", "compare_edgeshard", "source_sha256")
+        or any(key in params for key in ("ttft", "edgeshard", "compare_edgeshard"))
+        or ("source_sha256" in params and "vnpu55" not in params)
+        or (
+            "vnpu55" in params
+            and (params.get("devices") != {"55": params["vnpu55"]} or not local_trial)
         )
     ):
         raise ValueError("Measurement-only runs require a pinned PP2 matrix")
@@ -917,7 +921,7 @@ def validate_job(job):
     if "vnpu55" in params:
         cards = params["vnpu55"]
         if (
-            params.get("stage") != "profile"
+            params.get("stage") not in ("profile", "matrix")
             or params.get("topology") != "local"
             or params.get("local_host") != "55"
             or "source_sha256" not in params
@@ -938,7 +942,31 @@ def validate_job(job):
                 raise ValueError("Expected three bandwidths in GB/s")
             keys.add("hbm_gbps")
     if params.get("stage") == "matrix":
+        if "vnpu55" in params:
+            expected = keys | {
+                "measure_only",
+                "devices",
+                "runs",
+                "length_trial",
+                "eval_count",
+                "token_budget",
+                "extra_input_tokens",
+                "fixed_output_tokens",
+            }
+            if (
+                set(params) != expected
+                or params.get("measure_only") is not True
+                or not isinstance(params.get("length_trial"), dict)
+                or params["length_trial"].get("chunk") != 0
+                or params.get("fixed_output_tokens") != 32
+                or params.get("token_budget") != 16384
+            ):
+                raise ValueError("Expected the local vNPU PP2 benchmark")
         validate_matrix(params)
+        if "vnpu55" in params and any(
+            run["layers"] not in ([14, 14], [27, 1]) for run in params["runs"]
+        ):
+            raise ValueError("Expected equal or profiled Qwen PP2 split")
         keys.update(("runs", "eval_count"))
         keys.update(
             params.keys()
@@ -1692,10 +1720,12 @@ class Experiment:
                         raise ValueError("Unsupported PP2 core fractions")
                     env = f"NPU_CORE_FRACTIONS={self.core_fractions} "
                     if "vnpu55" in self.workload:
-                        if action != "profile" or mode != "local" or host != "55":
-                            raise ValueError(
-                                "Only 55 local vNPU profiling is supported"
-                            )
+                        if (
+                            action not in ("profile", "serve")
+                            or mode != "local"
+                            or host != "55"
+                        ):
+                            raise ValueError("Only 55 local vNPU PP2 is supported")
                         rates = self.workload.get("hbm_gbps", [])
                         env = "VNPU55=" + (",".join(map(str, rates)) or "native") + " "
                     if action == "ttft":
@@ -1773,7 +1803,14 @@ class Experiment:
                     proc.kill()
                     proc.wait(timeout=10)
                     clean = False
-                self.publish(log.name, log.read_bytes())
+                raw = log.read_bytes()
+                self.publish(log.name, raw)
+                if action == "serve" and "vnpu55" in self.workload:
+                    for card in self.workload["vnpu55"]:
+                        vid = 100 + 16 * card
+                        if f"Destroy vnpu {vid} success".encode() not in raw:
+                            clean = False
+                            print("Check vNPU cleanup", host, vid, flush=True)
             if not clean:
                 raise RuntimeError("Cleanup not confirmed for " + key)
 
@@ -2587,7 +2624,7 @@ class Experiment:
                         ids=json.load(pkg.extractfile("sample_ids.json")),
                     )
             if stage == "matrix" and "token_budget" in resume:
-                blob, self.workload = workload_bundle(
+                blob, metadata = workload_bundle(
                     blob,
                     resume["token_budget"],
                     resume["extra_input_tokens"],
@@ -2595,7 +2632,9 @@ class Experiment:
                     resume.get("length_trial"),
                     resume.get("pp4"),
                     resume.get("pp3"),
+                    vnpu="vnpu55" in self.workload,
                 )
+                self.workload.update(metadata)
                 if custom:
                     with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as pkg:
                         self.status(

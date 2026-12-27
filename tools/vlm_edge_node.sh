@@ -608,16 +608,24 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
     if [[ $pp == 3 ]]; then args+=("${net_args[@]}"); fi
     if [[ $pp == 3 && $action == serve ]]; then args+=(--chat-template /work/vllm/pp3_chat.jinja); fi
     if [[ -n ${VNPU55:-} ]]; then
-      [[ $host == 55 && $mode == local && $pp == 2 && $action == profile &&
-         $cards =~ ^[0-7],[0-7]$ && ${cards:0:1} != "${cards:2:1}" &&
-         $layers == 14,14 && ! -f bench.conf ]] || exit 2
+      [[ $host == 55 && $mode == local && $pp == 2 &&
+         $cards =~ ^[0-7],[0-7]$ && ${cards:0:1} != "${cards:2:1}" ]] || exit 2
       transport=gloo
       args=(--pp-size 2 --transport gloo --model "$model" --devices "$cards"
-            --name "$name" --layers 14,14 --log-dir "$dir" --head "$head_ip"
+            --name "$name" --layers "$layers" --log-dir "$dir" --head "$head_ip"
             --vnpu-fractions 1/2,1/4 --create-vnpus --gpu-memory-utilization 0.9
-            --max-model-len 4096 --max-num-batched-tokens 8192 --max-num-seqs 16
-            --block-size 128 --num-gpu-blocks-override 512
-            --api-port "$api" --ray-port "$master" --startup-timeout 900)
+            --block-size 128 --api-port "$api" --ray-port "$master" --startup-timeout 900)
+      if [[ $action == profile && $layers == 14,14 && ! -f bench.conf ]]; then
+        args+=(--max-model-len 4096 --max-num-batched-tokens 8192
+               --max-num-seqs 16 --num-gpu-blocks-override 512)
+      elif [[ $action == serve && -f bench.conf && $context == 4608 && $budget == 16384 &&
+              ($layers == 14,14 || $layers == 27,1) ]]; then
+        # The full-card 3456-block cache cannot fit into the 16 GiB slice.
+        # Size each deployment from actual free memory during engine startup.
+        args+=(--max-model-len "$context" --max-num-batched-tokens "$budget" --max-num-seqs 96)
+      else
+        exit 2
+      fi
       if [[ $VNPU55 != native ]]; then
         [[ $VNPU55 =~ ^[0-9]+([.][0-9]+)?(,[0-9]+([.][0-9]+)?){2}$ ]] || exit 2
         args+=(--simulate-hbm-bandwidth "$VNPU55")

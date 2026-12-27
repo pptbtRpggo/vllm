@@ -1038,3 +1038,75 @@ def test_vnpu55_pinned_profile():
     ):
         with pytest.raises(ValueError):
             v.validate_job(dict(job, parameters=params | patch))
+
+
+def test_vnpu55_matrix_preserves_real_devices_and_hbm(tmp_path):
+    params = dict(
+        action="vlm_edgeshard",
+        topology="local",
+        stage="matrix",
+        local_host="55",
+        devices={"55": [3, 5]},
+        vnpu55=[3, 5],
+        source_sha256="b" * 64,
+        measure_only=True,
+        eval_count=150,
+        fixed_output_tokens=32,
+        token_budget=16384,
+        extra_input_tokens=0,
+        hbm_gbps=[1000, 900, 830],
+        length_trial=dict(unit="tokens", warmup=[0] * 100, eval=[0] * 150, chunk=0),
+        runs=[
+            dict(layers=[14, 14], parallel=[64]),
+            dict(layers=[27, 1], parallel=[96]),
+        ],
+    )
+    job = dict(id="job-plan-vnpu55-bench-001", commit="a" * 40, parameters=params)
+    assert v.validate_job(job) == params
+    for patch in (
+        dict(devices={"55": [0, 1]}),
+        dict(local_host="53"),
+        dict(profile_after=True),
+        dict(core_fractions="1/7,1/14"),
+        dict(pair_lane=1),
+        dict(runs=[dict(layers=[20, 8], parallel=[96])]),
+    ):
+        with pytest.raises(ValueError):
+            v.validate_job(dict(job, parameters=params | patch))
+    work = tmp_path / "vlm-0123456789ab"
+    entry = work / "examples/online_serving/hetero_pp"
+    entry.mkdir(parents=True)
+    (entry / "start_hetero_pp_docker.sh").write_text('echo "$@"\n')
+    for name, body in {
+        "npu-smi": "echo '" + FREE.decode() + "'",
+        "ss": "exit 0",
+        "timeout": 'if [ "$1" = "-k" ]; then shift 3; else shift; fi; exec "$@"',
+    }.items():
+        stub = work / name
+        stub.write_text("#!/bin/sh\n" + body + "\n")
+        stub.chmod(0o755)
+    for part in ("train", "eval"):
+        (work / f"{part}_bench.jsonl").write_bytes(b"data")
+    digest = hashlib.sha256(b"data").hexdigest()
+    (work / "bench.conf").write_text(f"16384 0 {digest} {digest}\n")
+    node = Path(v.__file__).with_name("vlm_edge_node.sh")
+    for split in ("14,14", "27,1"):
+        env = dict(
+            os.environ, PATH=f"{work}:{os.environ['PATH']}", VNPU55="1000,900,830"
+        )
+        args = subprocess.check_output(
+            ["bash", str(node), "serve", "55", "local", "3,5", split],
+            cwd=work,
+            env=env,
+            text=True,
+        )
+        assert f"--layers {split}" in args
+        assert "--transport gloo" in args
+        assert "--vnpu-fractions 1/2,1/4 --create-vnpus" in args
+        assert "--simulate-hbm-bandwidth 1000,900,830" in args
+        assert (
+            "--max-model-len 4608 --max-num-batched-tokens 16384 --max-num-seqs 96"
+            in args
+        )
+        for flag in ("--profile", "--npu-core-fractions", "--num-gpu-blocks-override"):
+            assert flag not in args
