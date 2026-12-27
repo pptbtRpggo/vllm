@@ -62,7 +62,9 @@ int main(int argc, char **argv) {
     return 0;
 }
 DSMI_C
-  local sample
+  local sample first
+  first=$(timeout 13s "$tmp/query" "$lib")
+  sleep 1
   sample=$(timeout 13s "$tmp/query" "$lib")
   printf '%s\n' "$sample"
   fmt='{{range .HostConfig.Devices}}{{println .PathOnHost}}{{end}}'
@@ -71,8 +73,11 @@ DSMI_C
   for card in {0..7}; do
     [[ -c /dev/davinci$card ]] || continue
     grep -Fxq "DSMI_CANDIDATE $card" <<< "$sample" || continue
+    grep -Fxq "DSMI_CANDIDATE $card" <<< "$first" || continue
+    # Docker mapping alone need not open the NPU. Require low HBM and
+    # zero utilization twice, a free device node, and a real compute probe.
     if grep -Fxq "/dev/davinci$card" <<< "$mapped"; then
-      echo "PP4 mapped $card"; continue
+      echo "PP4 mapped $card"
     fi
     busy=0
     for ((vid=100+16*card; vid<=115+16*card; vid++)); do
@@ -81,7 +86,7 @@ DSMI_C
     (( busy == 0 )) || continue
     if timeout 3s fuser -s "/dev/davinci$card"; then continue
     else [[ $? == 1 ]] || exit 3; fi
-    echo "PP4_DSMI_IDLE $card"
+    echo "PP4_DSMI_PROBE $card"
   done
 )
 # END PP4 DSMI

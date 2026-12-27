@@ -529,10 +529,10 @@ def validate_pp4(params):
     devices = params["devices"]
     if set(devices) != {"53", "55"} or any(
         not isinstance(ids, list)
-        or len(ids) != 2
+        or not (2 <= len(ids) <= (8 if h == "53" and "vnpu55" in params else 2))
         or any(type(i) is not int or i not in range(8) for i in ids)
-        or len(set(ids)) != 2
-        for ids in devices.values()
+        or len(set(ids)) != len(ids)
+        for h, ids in devices.items()
     ):
         raise ValueError("PP4 requires two distinct cards on each host")
     expected = dict(
@@ -1433,7 +1433,7 @@ def cases(mode, plan):
 def idle_cards(info):
     free = []
     for line in info.splitlines():
-        if re.fullmatch(rb"PP4_DSMI_IDLE [0-7]", line):
+        if re.fullmatch(rb"PP4_DSMI_PROBE [0-7]", line):
             free.append(line[-1:])
             continue
         _, marker, tail = line.partition(b"No running processes found in NPU ")
@@ -1879,7 +1879,11 @@ class Experiment:
             ]
             self.publish("triple-inventory-63.log", info)
         cards = available if required is None else required.split(",")
-        if required is not None and (
+        if self.workload.get("vnpu_baseline") and host == "53" and mode == "pair":
+            self.publish("pair-inventory-53.log", info)
+            # Every candidate is locked by paired_cards for this experiment.
+            cards = [c for c in cards if c in available]
+        elif required is not None and (
             len(cards) != count
             or len(set(cards)) != count
             or not set(cards).issubset(available)
@@ -2312,7 +2316,7 @@ class Experiment:
         devices = params.get("devices")
         if params.get("pair_lane"):
             with self.paired_cards(params) as selected:
-                if mode == "pair":
+                if mode == "pair" and "vnpu_baseline" not in params:
                     self.wait_pair_cards(selected)
                 return self.run_matrix(params, mode, hosts, selected)
         return self.run_matrix(params, mode, hosts, devices)

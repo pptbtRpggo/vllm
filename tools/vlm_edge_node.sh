@@ -111,7 +111,7 @@ device_inventory() {
 is_idle() {
   if [[ $host == 53 && $pp == 4 && $transport == gloo ]] &&
       ! command -v npu-smi >/dev/null && declare -F pp4_dsmi_inventory >/dev/null; then
-    grep -Fxq "PP4_DSMI_IDLE $1"
+    grep -Fxq "PP4_DSMI_PROBE $1"
   elif [[ $host == 63 ]]; then
     grep -Fxq "PP3_IDLE_DEVICE $1"
   else
@@ -499,10 +499,19 @@ PY
     if ! is_idle "$card" <<< "$info"; then
       echo "NPU $card no longer idle"; exit 4
     fi
+    if [[ $host == 55 && $pp == 4 && $transport == gloo ]]; then
+      for ((vid=100+16*card; vid<=115+16*card; vid++)); do
+        [[ ! -e /dev/vdavinci$vid ]] || { echo "Existing vNPU on $card"; exit 4; }
+      done
+    fi
     probe_name="$name-probe-$card"
     opts=(--rm --name "$probe_name" --net=host --shm-size=1g
           --device "/dev/davinci$card" --device /dev/davinci_manager --device /dev/hisi_hdc)
     if [[ -c /dev/devmm_svm ]]; then opts+=(--device /dev/devmm_svm); fi
+    if [[ $host == 53 && $pp == 4 && $transport == gloo ]] &&
+        grep -Fxq "PP4_DSMI_PROBE $card" <<< "$info"; then
+      opts+=(-e PP4_REQUIRE_FREE_HBM=1)
+    fi
     chip=ascend910b
     if [[ $host == 63 ]]; then chip=ascend310p; opts+=(--security-opt seccomp=unconfined); fi
     for path in /usr/local/dcmi /usr/local/Ascend/driver/lib64 \
@@ -543,6 +552,12 @@ if count != 1:
             print("ACL error", err, flush=True)
     raise RuntimeError(f"Unexpected NPU visibility: {count}")
 torch.npu.set_device(0)
+import os
+if os.getenv("PP4_REQUIRE_FREE_HBM") == "1":
+    free, total = torch.npu.mem_get_info(0)
+    print("PP4 HBM free/total", free, total, flush=True)
+    if free < 56 * 1024**3 or total < 60 * 1024**3:
+        raise RuntimeError("Expected an unused full device")
 if not torch.npu.get_device_name(0).lower().startswith(sys.argv[1]):
     raise RuntimeError("Unexpected chip type")
 value = torch.tensor([2], dtype=torch.float16, device="npu") + 3

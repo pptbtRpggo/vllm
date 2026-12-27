@@ -1135,3 +1135,21 @@ def test_vnpu_pp4_requires_fresh_profile(monkeypatch):
     ):
         with pytest.raises(ValueError):
             v.validate_job(dict(job, parameters=dict(spec, **change)))
+
+
+def test_pp4_full_cards_skip_busy_and_failed_probes(tmp_path, monkeypatch):
+    exp = v.Experiment(tmp_path, "head", "peer")
+    exp.workload.update(pp4="gloo", vnpu_baseline="16,16,11,5")
+    seen = []
+
+    def node(host, mode, op, card="", **kwargs):
+        if op == "check":
+            return b"PP4_DSMI_PROBE 7\nPP4_DSMI_PROBE 5\nPP4_DSMI_PROBE 4\n"
+        seen.append(card)
+        if card == "7":
+            raise subprocess.CalledProcessError(4, "probe", output=b"busy")
+        return b"NPU_OPEN_OK\n"
+
+    monkeypatch.setattr(exp, "node", node)
+    assert exp.select_devices("53", "pair", "7,6,5,4") == "5,4"
+    assert seen == ["7", "5", "4"]
