@@ -601,8 +601,12 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
     elif [[ $pp == 4 ]]; then
       [[ $mode == pair && $cards =~ ^[0-7],[0-7]$ && $layers =~ ^[0-9]+(,[0-9]+){3}$ ]]
       if [[ -n ${VNPU55:-} ]]; then
-        [[ $transport == gloo && $action == profile && $context == 4608 && $budget == 16384 &&
-           ($layers == 16,16,11,5 || $layers == 17,16,11,4 || $layers == 17,17,10,4) ]] || exit 2
+        [[ $transport == gloo && $context == 4608 && $budget == 16384 ]] || exit 2
+        case "$action:$layers" in
+          profile:16,16,11,5|profile:17,16,11,4|profile:17,17,10,4) ;;
+          serve:17,16,11,4|serve:18,17,9,4|serve:21,25,1,1) ;;
+          *) exit 2 ;;
+        esac
       else
         [[ "$transport:$fractions" == hccl:1,1,1/4,1/8 || "$transport:$fractions" == gloo:1,1,1/3,1/6 ]]
       fi
@@ -637,15 +641,20 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
     if [[ $pp == 3 && $action == serve ]]; then args+=(--chat-template /work/vllm/pp3_chat.jinja); fi
     if [[ -n ${VNPU55:-} ]]; then
       if [[ $pp == 4 ]]; then
-        [[ $action == profile && $mode == pair && $transport == gloo &&
+        [[ ($action == profile || $action == serve) && $mode == pair && $transport == gloo &&
            $VNPU55 != native && $active_pp == 4 && ${cards:0:1} != "${cards:2:1}" ]] || exit 2
         # 42 sequences of up to 36 KV blocks fit in the reserved 1536 blocks.
         args=(--pp-size 4 --transport gloo --model "$model" --devices "$cards"
               --name "$name" --layers "$layers" --log-dir "$dir" --head "$head_ip" --peer "$peer_ip"
               --vnpu-fractions 1,1,1/2,1/4 --create-vnpus --gpu-memory-utilization 0.9
               --block-size 128 --api-port "$api" --master-port "$master" --startup-timeout 900
-              --max-model-len "$context" --max-num-batched-tokens "$budget"
-              --max-num-seqs 42 --num-gpu-blocks-override 1536)
+              --max-model-len "$context" --max-num-batched-tokens "$budget")
+        if [[ $action == profile ]]; then
+          args+=(--max-num-seqs 42 --num-gpu-blocks-override 1536)
+        else
+          # Size the serving cache against actual stage memory, like PP2.
+          args+=(--max-num-seqs 96)
+        fi
       else
         [[ $host == 55 && $mode == local && $pp == 2 &&
            $cards =~ ^[0-7],[0-7]$ && ${cards:0:1} != "${cards:2:1}" ]] || exit 2

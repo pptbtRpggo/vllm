@@ -479,6 +479,41 @@ def pp4_runs(transport, cut=None):
     return runs
 
 
+def vnpu_pp4_matrix(params):
+    """Restrict the paired service to the profiled splits and matched loads."""
+    runs = params.get("runs")
+    if (
+        params.get("measure_only") is not True
+        or params.get("vnpu_baseline") != "17,16,11,4"
+        or not isinstance(runs, list)
+        or not 1 <= len(runs) <= 3
+    ):
+        raise ValueError("Expected a profiled PP4 benchmark")
+    seen = set()
+    widths = set()
+    for run in runs:
+        if not isinstance(run, dict) or set(run) != {"layers", "parallel"}:
+            raise ValueError("Bad PP4 run")
+        cut, sweep = run["layers"], run["parallel"]
+        if (
+            cut not in ([17, 16, 11, 4], [18, 17, 9, 4], [21, 25, 1, 1])
+            or any(type(n) is not int for n in cut)
+            or tuple(cut) in seen
+            or not isinstance(sweep, list)
+            or not sweep
+            or any(type(n) is not int for n in sweep)
+            or len(sweep) != len(set(sweep))
+            or widths.intersection(sweep)
+        ):
+            raise ValueError("Invalid or duplicate PP4 measurement")
+        allowed = {8, 16, 32, 64} if cut == [17, 16, 11, 4] else {12, 24, 48, 96}
+        if not set(sweep) <= allowed:
+            raise ValueError("Wrong concurrency for PP4 split")
+        widths.update(sweep)
+        seen.add(tuple(cut))
+    return runs
+
+
 def validate_pp4(params):
     """Validate the fixed-output study or the separate pinned-cut EOS trial."""
     cfg = params["pp4"]
@@ -515,8 +550,20 @@ def validate_pp4(params):
             or not lower_hex(resume["archives"])
         ):
             raise ValueError("Invalid PP4 continuation")
+    trial = params["length_trial"]
+    serving = "vnpu55" in params and "measure_only" in params
+    if serving:
+        if (
+            not isinstance(trial, dict)
+            or type(trial.get("chunk")) is not int
+            or not 0 <= trial["chunk"] <= 4096
+        ):
+            raise ValueError("Invalid PP4 prefill chunk")
+        # The old digest pins the entire dataset and order, including a
+        # default chunk of 128. Only the per-request chunk is variable.
+        trial = dict(trial, chunk=128)
     frozen = json.dumps(
-        [params["length_trial"], cfg["lengths"]], sort_keys=True, separators=(",", ":")
+        [trial, cfg["lengths"]], sort_keys=True, separators=(",", ":")
     )
     if (
         transport not in PP4_CORES
@@ -571,6 +618,8 @@ def validate_pp4(params):
             vnpu55=devices["55"], vnpu_baseline=cut, hbm_gbps=rates,
             source_sha256=params["source_sha256"], runs=[],
         )
+        if serving:
+            expected.update(measure_only=True, runs=vnpu_pp4_matrix(params))
     if json.dumps(params, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise ValueError("Wrong PP4 project controls")
 
@@ -1766,9 +1815,14 @@ class Experiment:
                     env = f"NPU_CORE_FRACTIONS={self.core_fractions} "
                     if "vnpu55" in self.workload:
                         if self.workload.get("pp4"):
-                            if (action != "profile" or mode != "pair"
-                                    or split != self.workload["vnpu_baseline"]):
-                                raise ValueError("Expected two-host PP4 profiling")
+                            allowed = self.workload.get("profiled_splits")
+                            if mode != "pair" or (
+                                (action != "serve" or split not in allowed)
+                                if allowed
+                                else (action != "profile"
+                                      or split != self.workload["vnpu_baseline"])
+                            ):
+                                raise ValueError("Unapproved PP4 phase or split")
                         elif (
                             action not in ("profile", "serve")
                             or mode != "local"
@@ -2436,6 +2490,13 @@ class Experiment:
         self.workload.update(eval_sha256=prepared["sha256"], input_stats=prepared)
         self.node("53", "pair", "wait-ports", timeout=160)
         virtual = "vnpu55" in self.workload
+        if virtual and self.workload.get("profiled_splits"):
+            if prepared["sha256"] != (
+                "77ca996da9fa4e123a817e318a942cf23906faf4544bde6c96ea697e55386a68"
+            ):
+                raise ValueError("Tokenized PP4 benchmark changed")
+            self.status("pair-pinned-measurements", runs=self.workload["matrix"])
+            return self.workload["matrix"]
         if pinned is not None and not virtual:
             # The two controls are rerun from scratch. Only the split is reused.
             self.checkpoint = pinned["checkpoint"]
@@ -2700,6 +2761,16 @@ class Experiment:
                     vnpu="vnpu55" in self.workload,
                 )
                 self.workload.update(metadata)
+                if "vnpu55" in resume and "pp4" in resume and resume.get("measure_only"):
+                    runs = vnpu_pp4_matrix(resume)
+                    self.workload.update(
+                        matrix=runs,
+                        profiled_splits=[",".join(map(str, r["layers"])) for r in runs],
+                        kv_blocks=None,
+                        max_num_seqs=96,
+                        latency_cut_source="prior-vnpu-profile",
+                    )
+                    self.workload.pop("profile_max_num_seqs", None)
                 if custom:
                     with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as pkg:
                         self.status(

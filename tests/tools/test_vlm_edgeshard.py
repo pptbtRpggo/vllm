@@ -1153,3 +1153,36 @@ def test_pp4_full_cards_skip_busy_and_failed_probes(tmp_path, monkeypatch):
     monkeypatch.setattr(exp, "node", node)
     assert exp.select_devices("53", "pair", "7,6,5,4") == "5,4"
     assert seen == ["7", "5", "4"]
+
+
+def test_vnpu_pp4_measurements_preserve_sample_and_check_splits(monkeypatch):
+    trial = dict(chunk=128, eval_indices=[9, 12])
+    frozen = json.dumps([trial, [10]], sort_keys=True, separators=(",", ":"))
+    monkeypatch.setattr(v, "PP4_INPUT_128", hashlib.sha256(frozen.encode()).hexdigest())
+    cfg = dict(transport="gloo", max_output_tokens=512, lengths=[10], checkpoint=None)
+    runs = [
+        dict(layers=[17, 16, 11, 4], parallel=[8, 16, 32, 64]),
+        dict(layers=[18, 17, 9, 4], parallel=[12, 24, 48, 96]),
+    ]
+    spec = dict(
+        action="vlm_edgeshard", stage="matrix", topology="pair",
+        pp4=cfg, length_trial=dict(trial, chunk=15), runs=runs, eval_count=150,
+        token_budget=16384, extra_input_tokens=0, pair_lane=1,
+        devices={"53": [1, 2], "55": [3, 4]}, vnpu55=[3, 4],
+        vnpu_baseline="17,16,11,4", hbm_gbps=[1000, 950, 900],
+        source_sha256="a" * 64, measure_only=True,
+    )
+    job = dict(id="job-plan-vnpu-pp4", commit="a" * 40, parameters=spec)
+    assert v.validate_job(job) == spec
+    for change in (
+        dict(length_trial=dict(trial, eval_indices=[12, 9])),
+        dict(length_trial=dict(trial, chunk=-1)),
+        dict(runs=[]),
+        dict(runs=[runs[1], runs[1]]),
+        dict(runs=[dict(layers=[17, 16, 11, 4], parallel=[12])]),
+        dict(runs=[dict(layers=[17, 17, 13, 1], parallel=[12])]),
+        dict(runs=[dict(layers=[17, 17, 14], parallel=[12])]),
+        dict(measure_only=False),
+    ):
+        with pytest.raises(ValueError):
+            v.validate_job(dict(job, parameters=dict(spec, **change)))
