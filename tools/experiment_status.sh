@@ -31,18 +31,31 @@ if [[ $run == pp3_inventory ]]; then
     if [[ $node == 55 ]] && smi=$(command -v npu-smi); then
         # This inventory is read-only. sudo -l checks a named command without
         # executing it. Never request credentials or dump the sudoers list.
-        echo "vNPU inventory v2"
+        echo "vNPU inventory v3"
+        privileged_smi=""
+        for tool in /usr/local/sbin/npu-smi /usr/local/bin/npu-smi; do
+            if [[ ! -x $tool ]]; then echo "$tool unavailable"; continue; fi
+            echo "$tool target=$(readlink -f "$tool")"
+            # List permission and execute permission can differ. Only run
+            # read-only info commands with the fixed absolute tool paths.
+            if ((EUID != 0)); then
+                if out=$(timeout 5s sudo -n -- "$tool" info -t template-info </dev/null 2>&1); then
+                    echo "$tool template query rc=0"
+                    if [[ "$out" == *vir* ]]; then privileged_smi=$tool; fi
+                else
+                    echo "$tool template query rc=$?"
+                fi
+                printf '%s\\n' "$out" | head -25 || :
+            fi
+        done
+        if [[ -n $privileged_smi ]]; then smi=$privileged_smi; fi
         vnpu_query() {
-            if [[ $EUID != 0 && $smi == /usr/local/bin/npu-smi ]] &&
-                timeout 3s sudo -n -l -- /usr/local/bin/npu-smi info -t "$@" </dev/null >/dev/null 2>&1; then
-                timeout 6s sudo -n -- /usr/local/bin/npu-smi info -t "$@" </dev/null || :
+            if [[ -n $privileged_smi ]]; then
+                timeout 6s sudo -n -- "$privileged_smi" info -t "$@" </dev/null || :
             else
                 timeout 6s "$smi" info -t "$@" || :
             fi
         }
-        if [[ $EUID != 0 && $smi == /usr/local/bin/npu-smi ]]; then
-            timeout 4s sudo -n -l -- /usr/local/bin/npu-smi info -t template-info </dev/null || echo "sudo query rc=$?"
-        fi
         echo "uid=$(id -u) smi=$smi"
         vnpu_query template-info
         timeout 8s "$smi" info -m || :
