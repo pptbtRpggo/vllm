@@ -972,3 +972,100 @@ def test_pp2_training_mount(environment, tmp_path):
     argv = shlex.split(result.stdout)
     assert f"type=bind,src={source},dst=/work/pp_training.jsonl,readonly" in argv
     assert argv[argv.index("--profile-dataset") + 1] == "/work/pp_training.jsonl"
+
+
+@pytest.mark.parametrize(
+    "node,cards,single",
+    [("53", "1,6", False), ("54", "5", False), ("53", "2", True)],
+)
+def test_selected_stages_launch(environment, node, cards, single):
+    environment["TEST_LOCAL_IP"] = "141.147.135." + node
+    model = Path(environment["TEST_MODEL"])
+    (model / "config.json").write_text(
+        json.dumps(
+            dict(
+                architectures=[
+                    "Qwen2VLForConditionalGeneration" if single else "LlamaForCausalLM"
+                ],
+                num_hidden_layers=28 if single else 48,
+            )
+        )
+    )
+    topology = (
+        ["--pp-size", "1"]
+        if single
+        else ["--pp-size", "3", "--two-plus-one", "--head", "53", "--peer", "54"]
+    )
+    command = subprocess.run(
+        [
+            "bash",
+            str(SCRIPT),
+            *topology,
+            "--devices",
+            cards,
+            "--layers",
+            "28" if single else "17,17,14",
+            "--model",
+            str(model),
+            "--npu-core-fractions",
+            "1/7" if single else "1,1,1/3",
+            "--dry-run",
+        ],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert command.returncode == 0, command.stderr
+    docker = shlex.split(command.stdout)
+    assert [
+        v
+        for v in docker
+        if v.startswith("/dev/davinci") and v != "/dev/davinci_manager"
+    ] == ["/dev/davinci" + card for card in cards.split(",")]
+    inner = docker[docker.index("hetero-pp") + 1 :]
+    inner[inner.index("--model") + 1] = str(model)
+    cmd = subprocess.run(
+        [
+            "bash",
+            str(SCRIPT.with_name("start_hetero_pp.sh")),
+            *inner,
+            "--python",
+            sys.executable,
+            "--dry-run",
+        ],
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert cmd.returncode == 0, cmd.stderr
+    launch = json.loads(cmd.stdout)
+    plan = launch["plan"]
+    assert [s["layers"] for s in plan["stages"]] == ([28] if single else [17, 17, 14])
+    assert plan["stages"][-1]["npu_core_fraction"] == ("1/7" if single else "1/3")
+    if single:
+        assert launch["ray_command"] is None
+        assert plan["validation_mode"] == "910b_pp1"
+    else:
+        assert plan["validation_mode"] == "gloo_two_plus_one"
+        assert [s["node_ip"].split(".")[-1] for s in plan["stages"]] == [
+            "53",
+            "53",
+            "54",
+        ]
+        assert f'--resources={{"NPU":{len(cards.split(","))}}}' in launch["ray_command"]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--pp-size", "1"],
+        ["--pp-size", "3", "--two-plus-one", "--profile"],
+        ["--pp-size", "3", "--two-plus-one", "--transport", "hccl"],
+        ["--pp-size", "3", "--two-plus-one", "--middle", "55"],
+        ["--pp-size", "3", "--two-plus-one", "--devices", "1"],
+    ],
+)
+def test_reject_inconsistent_selected_stages(environment, args):
+    assert invoke(environment, *args, "--dry-run").returncode != 0

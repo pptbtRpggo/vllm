@@ -9,7 +9,7 @@ set -euo pipefail
 IP_PREFIX="${IP_PREFIX:-141.147.135}"
 head="${HEAD_IP:-${HEAD_LAST:-}}"
 peer="${PEER_IP:-${PEER_LAST:-}}"
-head_soc="" peer_soc="" middle="" middle_soc="" transport="" pp_size=4
+head_soc="" peer_soc="" middle="" middle_soc="" transport="" pp_size=4 two_plus_one=false
 model="${HOST_MODEL_DIR:-}"
 profile_dataset=""
 log_dir="${HOST_LOG_DIR:-${HOME:?需要 HOME 或 HOST_LOG_DIR}/vllm_hetero_pp_logs}"
@@ -38,10 +38,11 @@ usage() {
   --peer VALUE         另一个节点 IP 或末段；也可设置 PEER_LAST / PEER_IP
   --middle VALUE       PP3 的中间节点；三个地址按 stage 0、1、2 排列，各一张卡
   --gloo-links A,B左,B右,C   四个数据 IPv4；使用此项时 head/middle/peer 填管理 IP
-  --pp-size 2|3|4      默认 PP4；PP3 用 Gloo；PP2 用 HCCL，省略两端地址表示单机
+  --pp-size 1|2|3|4      默认 PP4；PP3 用 Gloo；PP2 用 HCCL，省略两端地址表示单机
   --head-soc 910b|310p  head 型号，PP3 默认 310p，其他默认 910b
   --middle-soc 910b|310p  PP3 中间卡型号，默认 910b，末端也默认 910b
   --peer-soc 910b|310p  末端型号：双机 PP4 Gloo 默认 310p，其他默认 910b
+  --two-plus-one       双机 Gloo PP3 部署，head 两卡、peer 一卡。单卡用 --pp-size 1
   --transport gloo|hccl PP3/PP4 默认 gloo + Ray；PP2 默认 hccl，原生 mp 仅支持 910B
   --model DIR          本机完整模型目录，挂载到容器 /workspace/model
   --log-dir DIR        宿主机可读日志根目录，默认 $HOME/vllm_hetero_pp_logs
@@ -206,6 +207,7 @@ while (($#)); do
     --gloo-links)
       (($# >= 2)) && [[ -n "$2" && "$2" != --* ]] || die '--gloo-links 缺少数据 IP'
       gloo_links="$2"; shift 2 ;;
+    --two-plus-one) two_plus_one=true; forward+=("$1"); shift ;;
     --profile) profile=true; shift ;;
     --profile-dataset)
       [[ -f "${2:-}" && -r "$2" && "$2" != *,* ]] || die '--profile-dataset 需要可读 JSONL'
@@ -254,13 +256,20 @@ normalize_soc() {
     *) die 'SoC 参数只能是 910b 或 310p' ;;
   esac
 }
-[[ "$pp_size" =~ ^[234]$ ]] || die '--pp-size 只能是 2、3 或 4'
+[[ "$pp_size" =~ ^[1234]$ ]] || die '--pp-size 只能是 1、2、3 或 4'
+if [[ "$pp_size" == 1 ]] && { "$profile" || [[ -n "$peer" ]]; }; then
+  die '单卡仅支持本机 910B 部署'
+fi
 if [[ -n "$gloo_links" ]]; then
   [[ "$pp_size" == 3 && "${transport:-gloo}" == gloo ]] || die '--gloo-links 仅用于三机 Gloo PP3'
   [[ "$gloo_links" =~ ^[^,]+,[^,]+,[^,]+,[^,]+$ ]] || die '--gloo-links 需要 A、B左、B右、C 四个 IPv4'
   forward+=(--gloo-links "$gloo_links")
 fi
-if [[ "$pp_size" == 3 ]]; then
+if "$two_plus_one"; then
+  [[ "$pp_size" == 3 && "${transport:-gloo}" == gloo && -z "$middle$middle_soc$gloo_links" && "$profile" == false ]] ||
+    die '--two-plus-one 仅用于双机 Gloo PP3 部署'
+  peer_soc="${peer_soc:-910b}"
+elif [[ "$pp_size" == 3 ]]; then
   [[ -n "$middle" ]] || die '三机 PP3 需要 --middle'
   [[ "${transport:-gloo}" == gloo ]] || die '三机 PP3 使用 Gloo'
   head_soc="${head_soc:-310p}" middle_soc="$(normalize_soc "${middle_soc:-910b}")"
@@ -270,9 +279,9 @@ elif [[ -n "$middle" || -n "$middle_soc" ]]; then
 fi
 head_soc="$(normalize_soc "${head_soc:-910b}")"
 single_node=false
-if [[ "$pp_size" == 2 ]]; then
+if [[ "$pp_size" == 1 || "$pp_size" == 2 ]]; then
   transport="${transport:-hccl}"
-  [[ "$transport" == hccl ]] || die 'PP2 使用原生 HCCL'
+  [[ "$transport" == hccl ]] || die "PP$pp_size 使用原生 HCCL"
   if [[ -z "$peer" ]]; then single_node=true; fi
 else
   transport="${transport:-gloo}"
@@ -335,15 +344,6 @@ else
     [[ "$middle" != "$head" && "$middle" != "$peer" ]] || die '三机 PP3 需要三个不同的 IP'
   fi
 fi
-if [[ "$pp_size" != 4 ]] && ! "$single_node"; then
-  devices="${devices:-0}"
-  [[ "$devices" =~ ^(0|[1-9][0-9]*)$ ]] || die "PP$pp_size 每端需要一个设备号"
-else
-  devices="${devices:-0,1}"
-  [[ "$devices" =~ ^(0|[1-9][0-9]*),(0|[1-9][0-9]*)$ ]] || die "devices 需为两个设备号，例如 0,1"
-  [[ "${devices%,*}" != "${devices#*,}" ]] || die "两张卡设备号不能相同"
-fi
-IFS=, read -r -a local_devices <<< "$devices"
 coordination_port="$ray_port"
 if [[ "$transport" == hccl ]]; then coordination_port="$master_port"; fi
 for port in "$coordination_port" "$api_port"; do
@@ -355,7 +355,7 @@ if ! "$single_node"; then
   [[ "$coordination_port" != "$api_port" ]] || die "主端通信和 API 不能使用同一端口"
 fi
 if [[ -n "$layers" ]]; then
-  [[ "$layers" =~ ^[1-9][0-9]*(,[1-9][0-9]*)+$ ]] || die "layers 需要逗号分隔的正整数"
+  [[ "$layers" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] || die "layers 需要逗号分隔的正整数"
   IFS=, read -r -a counts <<< "$layers"
   [[ "${#counts[@]}" == "$pp_size" ]] || die "layers 需要 $pp_size 个层数"
 fi
@@ -393,6 +393,20 @@ elif "$owns_peer" && ! "$owns_head" && ! "$owns_middle"; then
 else
   die "本机必须且只能拥有配置节点中的一个 IP（head/peer，PP3 另含 middle）"
 fi
+local_count=1
+if [[ "$pp_size" == 4 ]] || { [[ "$pp_size" == 2 ]] && "$single_node"; } ||
+   { "$two_plus_one" && "$owns_head"; }; then
+  local_count=2
+fi
+if [[ "$local_count" == 1 ]]; then
+  devices="${devices:-0}"
+  [[ "$devices" =~ ^(0|[1-9][0-9]*)$ ]] || die "PP$pp_size 每端需要一个设备号"
+else
+  devices="${devices:-0,1}"
+  [[ "$devices" =~ ^(0|[1-9][0-9]*),(0|[1-9][0-9]*)$ ]] || die "devices 需为两个设备号，例如 0,1"
+  [[ "${devices%,*}" != "${devices#*,}" ]] || die "两张卡设备号不能相同"
+fi
+IFS=, read -r -a local_devices <<< "$devices"
 if [[ "$local_soc" == 910b ]]; then
   image="${image:-$image_910b}"
 else

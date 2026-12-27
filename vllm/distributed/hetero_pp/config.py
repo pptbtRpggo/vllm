@@ -39,13 +39,16 @@ class PipelinePlan:
             raise ValueError("unknown pipeline plan fields")
         raw = value.get("stages", [])
         mode = value.get("validation_mode", "mixed")
-        if mode not in ("mixed", "910b_only", "explicit", "910b_pp2", "gloo_pp3"):
+        small_modes = ("910b_pp1", "910b_pp2", "gloo_pp3", "gloo_two_plus_one")
+        if mode not in ("mixed", "910b_only", "explicit", *small_modes):
             raise ValueError("unknown validation_mode")
+        if mode == "910b_pp1" and len(raw) != 1:
+            raise ValueError("910B PP1 requires one stage")
         if mode == "910b_pp2" and len(raw) != 2:
             raise ValueError("910B PP2 requires two stages")
-        if mode == "gloo_pp3" and len(raw) != 3:
+        if mode in ("gloo_pp3", "gloo_two_plus_one") and len(raw) != 3:
             raise ValueError("Gloo PP3 requires three stages")
-        if mode not in ("gloo_pp3", "910b_pp2") and len(raw) != 4:
+        if mode not in small_modes and len(raw) != 4:
             raise ValueError("first backend requires four stages")
         stages = []
         for item in raw:
@@ -71,6 +74,13 @@ class PipelinePlan:
             )
         if sum(s.layers for s in stages) != total_layers:
             raise ValueError("stage layers must sum to model hidden layers")
+        if mode == "910b_pp1" and stages[0].soc != "910B":
+            raise ValueError("Single-card deployment requires a 910B")
+        if mode == "gloo_two_plus_one" and not (
+            stages[0].node_ip == stages[1].node_ip != stages[2].node_ip
+            and stages[0].soc == stages[1].soc
+        ):
+            raise ValueError("Gloo 2+1 requires two local stages and one remote stage")
         if mode == "910b_pp2" and any(s.soc != "910B" for s in stages):
             raise ValueError("910B PP2 requires two 910B devices")
         expected = ["910B", "910B", "310P", "310P"] if mode == "mixed" else ["910B"] * 4
@@ -103,7 +113,7 @@ class PipelinePlan:
                 raise ValueError(
                     "data IP addresses on different hosts must be distinct"
                 )
-        if mode not in ("gloo_pp3", "910b_pp2") and not (
+        if mode not in small_modes and not (
             stages[0].node_ip == stages[1].node_ip
             and stages[2].node_ip == stages[3].node_ip
             and stages[0].node_ip != stages[2].node_ip

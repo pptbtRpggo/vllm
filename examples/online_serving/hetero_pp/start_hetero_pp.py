@@ -41,17 +41,22 @@ from check_cpu_gloo import (
 
 def argument_parser():
     parser = argparse.ArgumentParser(
-        description="Ascend PP 与 EdgeShard：双机 PP4、三机 Gloo PP3 或单机/双机 PP2"
+        description="Ascend PP 与 EdgeShard：PP4、Gloo PP3、原生 PP2 或单卡部署"
     )
-    parser.add_argument("--head", help="主端 IPv4；单机 PP2 可省略")
-    parser.add_argument("--peer", help="另一个节点 IPv4；单机 PP2 省略")
+    parser.add_argument("--head", help="主端 IPv4；单机可省略")
+    parser.add_argument("--peer", help="另一个节点 IPv4；单机省略")
     parser.add_argument("--middle", help="三机 Gloo PP3 的中间节点 IPv4")
     parser.add_argument(
         "--gloo-links",
         type=parse_gloo_links,
         help="PP3 两段数据链路的 IPv4，按 A、B左、B右、C 排列；三个节点地址用于管理网",
     )
-    parser.add_argument("--pp-size", type=int, choices=(2, 3, 4), default=4)
+    parser.add_argument("--pp-size", type=int, choices=(1, 2, 3, 4), default=4)
+    parser.add_argument(
+        "--two-plus-one",
+        action="store_true",
+        help="Gloo PP3 双机部署，head 两卡，peer 一卡",
+    )
     parser.add_argument(
         "--transport",
         choices=("gloo", "hccl"),
@@ -201,13 +206,13 @@ def parse_npu_core_fractions(value):
         fractions = [Fraction(part.strip()) for part in value.split(",")]
     except (ValueError, ZeroDivisionError):
         raise argparse.ArgumentTypeError(
-            "--npu-core-fractions 需要四个（PP4）、三个（PP3）或两个（PP2）有效比例"
+            "--npu-core-fractions 需要四个（PP4）、三个、两个或一个有效比例"
         ) from None
-    if len(fractions) not in (2, 3, 4) or any(
+    if len(fractions) not in (1, 2, 3, 4) or any(
         not 0 < ratio <= 1 for ratio in fractions
     ):
         raise argparse.ArgumentTypeError(
-            "--npu-core-fractions 需要四个（PP4）、三个（PP3）或两个（PP2）比例，"
+            "--npu-core-fractions 需要四个（PP4）、三个、两个或一个比例，"
             "每项满足 0 < x <= 1"
         )
     return tuple(map(str, fractions))
@@ -219,6 +224,8 @@ def _valid_sha256(value: str) -> bool:
 
 def node_layout(args):
     """Return ordered (address, SoC, number of local stages) entries."""
+    if args.two_plus_one:
+        return [(args.head, args.head_soc, 2), (args.peer, args.peer_soc, 1)]
     if args.pp_size == 3:
         return [
             (args.head, args.head_soc, 1),
@@ -279,10 +286,25 @@ def validate_options(args):
             raise ValueError("--profile-dataset 需要 JSONL 文件")
         if args.profile_ttft is not None and args.output_tokens is None:
             args.output_tokens = 1024
-    args.transport = args.transport or ("hccl" if args.pp_size == 2 else "gloo")
+    args.transport = args.transport or ("hccl" if args.pp_size <= 2 else "gloo")
+    if args.two_plus_one:
+        if (
+            args.pp_size != 3
+            or args.transport != "gloo"
+            or not args.head
+            or not args.peer
+            or args.middle
+            or args.middle_soc
+            or args.gloo_links
+            or args.profile
+        ):
+            raise ValueError("--two-plus-one 仅用于双机 Gloo PP3 部署")
+        args.head_soc = args.head_soc or "910b"
+    if args.pp_size == 1 and (args.peer or args.transport != "hccl" or args.profile):
+        raise ValueError("单卡仅支持本机 910B 部署")
     if args.gloo_links and (args.pp_size != 3 or args.transport != "gloo"):
         raise ValueError("--gloo-links 仅用于三机 Gloo PP3")
-    if args.pp_size == 3:
+    if args.pp_size == 3 and not args.two_plus_one:
         if args.transport != "gloo" or not all((args.head, args.middle, args.peer)):
             raise ValueError("三机 PP3 需要 Gloo 和 --head、--middle、--peer")
         args.middle_soc = args.middle_soc or "910b"
@@ -299,7 +321,7 @@ def validate_options(args):
         args.npu_core_fractions is not None
         and len(args.npu_core_fractions) != args.pp_size
     ):
-        expected = {2: "两个", 3: "三个", 4: "四个"}[args.pp_size]
+        expected = {1: "一个", 2: "两个", 3: "三个", 4: "四个"}[args.pp_size]
         raise ValueError(f"--npu-core-fractions 需要{expected}比例，与 PP stage 数一致")
     if args.verify_overlap and (args.profile or args.transport != "gloo"):
         raise ValueError("--verify-overlap 仅用于 Gloo 在线验证")
@@ -423,7 +445,7 @@ def validate_options(args):
     if len(counts) != args.pp_size or not all(
         s.isascii() and s.isdigit() and int(s) > 0 for s in counts
     ):
-        expected = {2: "两个", 3: "三个", 4: "四个"}[args.pp_size]
+        expected = {1: "一个", 2: "两个", 3: "三个", 4: "四个"}[args.pp_size]
         raise ValueError(f"layers 需为{expected}正整数，与 PP stage 数一致")
     if sum(map(int, counts)) != total:
         raise ValueError("stage 层数之和必须等于模型 num_hidden_layers")
@@ -473,8 +495,10 @@ def make_launch(args, node_ip, python, environment, output=None):
         for stage, ratio in zip(plan["stages"], args.npu_core_fractions, strict=True):
             if ratio != "1":
                 stage["npu_core_fraction"] = ratio
-    if args.pp_size == 2:
-        plan["validation_mode"] = "910b_pp2"
+    if args.pp_size <= 2:
+        plan["validation_mode"] = f"910b_pp{args.pp_size}"
+    elif args.two_plus_one:
+        plan["validation_mode"] = "gloo_two_plus_one"
     elif args.pp_size == 3:
         plan["validation_mode"] = "gloo_pp3"
         if args.gloo_links:
