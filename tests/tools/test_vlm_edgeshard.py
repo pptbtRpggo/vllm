@@ -1183,6 +1183,24 @@ def test_vnpu_pp4_measurements_preserve_sample_and_check_splits(monkeypatch):
         runs=[runs[0], dict(layers=[21, 25, 1, 1], parallel=[12, 24, 48, 96])],
     )
     assert v.validate_job(dict(job, parameters=compact)) == compact
+    retry = dict(
+        compact,
+        pp4=dict(cfg, max_output_tokens=376),
+        length_trial=trial,
+        runs=[
+            dict(layers=[17, 16, 11, 4], parallel=[16]),
+            dict(layers=[18, 17, 9, 4], parallel=[24]),
+        ],
+    )
+    assert v.validate_job(dict(job, parameters=retry)) == retry
+    for patch in (
+        dict(token_budget=16384),
+        dict(length_trial=dict(trial, chunk=512)),
+        dict(pp4=dict(cfg, max_output_tokens=375)),
+        dict(length_trial=dict(trial, eval_indices=[12, 9])),
+    ):
+        with pytest.raises(ValueError):
+            v.validate_job(dict(job, parameters=retry | patch))
     for patch in (
         dict(token_budget=16384),
         dict(length_trial=trial),

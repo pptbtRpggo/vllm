@@ -533,7 +533,7 @@ def validate_pp4(params):
     if eos:
         if (
             type(cfg["max_output_tokens"]) is not int
-            or cfg["max_output_tokens"] != (180 if compact else 512)
+            or (not compact and cfg["max_output_tokens"] != 512)
             or "resume" in cfg
             or "checkpoint" not in cfg
             or (transport == "hccl" and not lower_hex(cfg["checkpoint"]))
@@ -558,7 +558,11 @@ def validate_pp4(params):
             not isinstance(trial, dict)
             or type(trial.get("chunk")) is not int
             or not 0 <= trial["chunk"] <= 4096
-            or (compact and trial["chunk"] != 512)
+            or (
+                compact
+                and (trial["chunk"], cfg.get("max_output_tokens"))
+                not in ((512, 180), (128, 376))
+            )
         ):
             raise ValueError("Invalid PP4 prefill chunk")
         # The old digest pins the entire dataset and order, including a
