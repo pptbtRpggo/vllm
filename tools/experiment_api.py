@@ -204,7 +204,9 @@ def compatible(params, reserved):
     return bool(lane) and all(
         lane != other["pair_lane"]
         and all(
-            set(params["devices"][host]).isdisjoint(other["devices"][host])
+            set(params["devices"].get(host, [])).isdisjoint(
+                other["devices"].get(host, [])
+            )
             for host in ("53", "55")
         )
         for other in reserved

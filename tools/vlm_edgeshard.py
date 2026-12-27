@@ -383,7 +383,9 @@ def workload_bundle(
             files["source.tar"], sha = pp4_gloo_source(files["source.tar"], triple=True)
             metadata.update(
                 pp3="gloo",
-                chat_template_sha256=hashlib.sha256(files["pp3_chat.jinja"]).hexdigest(),
+                chat_template_sha256=hashlib.sha256(
+                    files["pp3_chat.jinja"]
+                ).hexdigest(),
                 long_prefill_token_threshold=0,
                 trial_source_sha256=sha,
                 gloo_links=PP3_LINKS,
@@ -605,8 +607,105 @@ def validate_pp3(params):
         raise ValueError("Wrong PP3 project controls")
 
 
+def validate_selected(params):
+    """Allow only the measured source ranks and their frozen workloads."""
+    devices = params.get("devices")
+    lane = params.get("pair_lane")
+    digest = params.get("source_sha256")
+    if (
+        not lower_hex(digest)
+        or type(lane) is not int
+        or lane not in PAIR_PORTS
+        or not isinstance(devices, dict)
+    ):
+        raise ValueError("Selected devices need pinned source, hosts and a lane")
+    pp4 = "pp4" in params
+    pp3 = "pp3" in params
+    head = params.get("local_host")
+    sizes = {"53": 2, "55": 1} if pp4 else {head: 1}
+    if set(devices) != set(sizes) or any(
+        not isinstance(ids, list)
+        or len(ids) != sizes[host]
+        or any(type(i) is not int or i not in range(8) for i in ids)
+        or len(set(ids)) != len(ids)
+        for host, ids in devices.items()
+    ):
+        raise ValueError("Unexpected selected card allocation")
+    expected = dict(
+        action="vlm_edgeshard",
+        stage="matrix",
+        topology="pair" if pp4 else "local",
+        selected_ranks=[0, 1, 2] if pp4 else [0],
+        eval_count=150,
+        source_sha256=digest,
+        devices=devices,
+        pair_lane=lane,
+        token_budget=16384,
+        extra_input_tokens=0,
+        length_trial=params.get("length_trial"),
+    )
+    if pp4:
+        cfg = params["pp4"]
+        if not isinstance(cfg, dict) or "lengths" not in cfg:
+            raise ValueError("Missing CodeLlama prompt lengths")
+        expected.update(
+            pp4=dict(
+                transport="gloo",
+                lengths=cfg["lengths"],
+                checkpoint=None,
+                max_output_tokens=512,
+            ),
+            runs=[dict(layers=[17, 17, 14], parallel=[24])],
+            core_fractions="1,1,1/3",
+        )
+    else:
+        if head not in ("53", "55") or (pp3 and head != "55"):
+            raise ValueError("Invalid single-card host")
+        if pp3:
+            cfg = params["pp3"]
+            if not isinstance(cfg, dict) or "lengths" not in cfg:
+                raise ValueError("Missing Qwen prompt lengths")
+            expected["pp3"] = dict(uniform=[10, 9, 9], lengths=cfg["lengths"])
+        widths = [12, 24, 48] if pp3 else ([12, 24] if head == "55" else [12, 96])
+        requested = params.get("runs")
+        if (
+            not isinstance(requested, list)
+            or len(requested) != 1
+            or not isinstance(requested[0], dict)
+        ):
+            raise ValueError("Expected one single-card deployment")
+        subset = requested[0].get("parallel")
+        if (
+            not isinstance(subset, list)
+            or not subset
+            or [n for n in widths if n in subset] != subset
+        ):
+            raise ValueError("Unknown single-card concurrency")
+        expected.update(
+            local_host=head,
+            fixed_output_tokens=32,
+            core_fractions="1" if pp3 else "1/7",
+            runs=[dict(layers=[28], parallel=subset)],
+        )
+    length = expected["length_trial"]
+    if pp4 or pp3:
+        frozen = json.dumps(
+            [length, cfg["lengths"]], sort_keys=True, separators=(",", ":")
+        )
+        target = PP4_INPUT_128 if pp4 else PP4_INPUT
+    else:
+        frozen = json.dumps(length, sort_keys=True)
+        target = "2c9df9bced275209a3d2a4ad08ca46a288673843eb303c389f08560ec3d338b9"
+    if hashlib.sha256(frozen.encode()).hexdigest() != target or json.dumps(
+        params, sort_keys=True
+    ) != json.dumps(expected, sort_keys=True):
+        raise ValueError("Changed selected-rank experiment controls")
+
+
 def validate_matrix(params):
     """Check the PP2 workload before allocating a server or contacting SSH."""
+    if "selected_ranks" in params:
+        return validate_selected(params)
     if "pp3" in params or params.get("topology") == "triple":
         return validate_pp3(params)
     if "pp4" in params:
@@ -824,6 +923,7 @@ def validate_job(job):
                 "devices",
                 "pp3",
                 "pp4",
+                "selected_ranks",
                 "fixed_output_tokens",
                 "core_fractions",
                 "edgeshard",
@@ -1557,6 +1657,14 @@ class Experiment:
                     )
                     if mode == "triple":
                         valid = self.core_fractions == PP3_CORES
+                    if self.workload.get("selected_ranks"):
+                        valid = self.core_fractions == (
+                            "1,1,1/3"
+                            if self.workload.get("pp4")
+                            else "1"
+                            if self.workload.get("pp3")
+                            else "1/7"
+                        )
                     if not valid:
                         raise ValueError("Unsupported PP2 core fractions")
                     env = f"NPU_CORE_FRACTIONS={self.core_fractions} "
@@ -1641,6 +1749,8 @@ class Experiment:
 
     def select_devices(self, host, mode, required=None):
         count = 2 if mode == "local" or self.workload.get("pp4") else 1
+        if self.workload.get("selected_ranks"):
+            count = 2 if self.workload.get("pp4") and host == "53" else 1
         info = self.node(host, mode, "check")
         selected = []
         available = idle_cards(info)
@@ -2034,7 +2144,7 @@ class Experiment:
             for devices in self.pair_options(params):
                 with ExitStack() as stack:
                     try:
-                        for host in ("53", "55"):
+                        for host in sorted(devices):
                             for card in sorted(devices[host]):
                                 path = self.work.parent / f"pp-{host}-{card}.lock"
                                 lock_worker(stack.enter_context(path.open("a+b")))
@@ -2079,7 +2189,8 @@ class Experiment:
         devices = params.get("devices")
         if params.get("pair_lane"):
             with self.paired_cards(params) as selected:
-                self.wait_pair_cards(selected)
+                if mode == "pair":
+                    self.wait_pair_cards(selected)
                 return self.run_matrix(params, mode, hosts, selected)
         return self.run_matrix(params, mode, hosts, devices)
 
@@ -2200,7 +2311,11 @@ class Experiment:
         if pinned is not None:
             # The two controls are rerun from scratch. Only the split is reused.
             self.checkpoint = pinned["checkpoint"]
-            runs = pp4_runs(transport, [17, 17, 13, 1])
+            runs = (
+                [dict(layers=[17, 17, 14], parallel=[24])]
+                if self.workload.get("selected_ranks")
+                else pp4_runs(transport, [17, 17, 13, 1])
+            )
             self.status("pair-latency-pinned", runs=runs)
             return runs
         if resume:
@@ -2238,8 +2353,11 @@ class Experiment:
                     self.publish(f"triple-link-{edge}-{h}.log", raw)
                     if b"PP3_GLOO_OK" not in raw.splitlines():
                         raise ValueError(f"Unconfirmed Gloo link {edge} on {h}")
-        self.status("triple-tokenizing")
-        raw = self.node(self.head, "triple", "pp3-input", timeout=360)
+        self.prepare_qwen_inputs("triple")
+
+    def prepare_qwen_inputs(self, mode):
+        self.status(mode + "-tokenizing")
+        raw = self.node(self.head, mode, "pp3-input", timeout=360)
         self.publish("triple-tokenization.log", raw)
         inputs = json.loads(raw.splitlines()[-1])
         if not lower_hex(inputs["sha256"]) or inputs["total"] != 99011:
@@ -2286,7 +2404,11 @@ class Experiment:
         for host in hosts:
             self.check_cancel()
             cards = ",".join(map(str, devices[host])) if devices else None
-            if mode == "triple" and host == "63" and "idle_peer_sha256" in params["pp3"]:
+            if (
+                mode == "triple"
+                and host == "63"
+                and "idle_peer_sha256" in params["pp3"]
+            ):
                 pin = params["pp3"]["idle_peer_sha256"]
                 if not lower_hex(pin) or cards != "7":
                     raise ValueError("Unpinned PP3 peer")
@@ -2439,6 +2561,11 @@ class Experiment:
                             "fixed-sample",
                             ids=json.load(pkg.extractfile("sample_ids.json")),
                         )
+                if "selected_ranks" in resume:
+                    self.workload["selected_ranks"] = resume["selected_ranks"]
+                    if "pp3" in resume:
+                        self.workload["pp3"] = "single"
+                        self.workload.pop("gloo_links", None)
                 self.status("workload-ready")
             hosts = ("53", "55") if "pair" in modes else (self.head,)
             if topology == "triple":
@@ -2449,6 +2576,8 @@ class Experiment:
                 self.upload(host, blob)
             if topology == "triple":
                 self.pp3_preflight()
+            elif self.workload.get("pp3") == "single":
+                self.prepare_qwen_inputs("local")
             if self.workload.get("pp4"):
                 self.status("pair-checking-model-and-network")
                 ips = {}

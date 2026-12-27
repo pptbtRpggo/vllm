@@ -142,6 +142,7 @@ pp4_build_pin() {
   # Compile in the same image, in the private job directory. Only 55 uses
   # this library. No host routes, device permissions or image changes.
   mkdir -m 700 pp4-net
+  # shellcheck disable=SC2016
   timeout 45s docker run --rm -i --network none --pull=never --cap-drop ALL \
     --security-opt no-new-privileges --user "$(id -u):$(id -g)" \
     --mount "type=bind,src=$PWD/pp4-net,dst=/out" --entrypoint /bin/bash \
@@ -352,7 +353,7 @@ finally:
 PROBE
     ;;
   pp4-input|pp3-input)
-    [[ $pp == 4 && $host == 53 && $mode == pair || $pp == 3 && $host == 55 && $mode == triple ]] || exit 2
+    [[ $pp == 4 && $host == 53 && $mode == pair || $pp == 3 && $host == 55 && ($mode == triple || $mode == local) ]] || exit 2
     timeout 300s docker run -i --rm --network none \
       -e TORCH_DEVICE_BACKEND_AUTOLOAD=0 -e HF_HUB_OFFLINE=1 \
       --mount "type=bind,src=$model,dst=/model,readonly" \
@@ -556,12 +557,24 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
     cards=$4 layers=$5
     fractions=${NPU_CORE_FRACTIONS:-1/7,1/14}
     net_args=()
-    if [[ $pp == 3 ]]; then
+    active_pp=$pp
+    if [[ $action == serve && $mode == local && $layers == 28 ]]; then
+      [[ $cards =~ ^[0-7]$ && ( ($pp == 2 && $fractions == 1/7) ||
+         ($pp == 3 && $host == 55 && $fractions == 1) ) ]] || exit 2
+      active_pp=1 transport=hccl
+    elif [[ $pp == 4 && $layers == 17,17,14 && $action == serve ]]; then
+      [[ $mode == pair && $transport == gloo && $fractions == 1,1,1/3 &&
+         ( ($host == 53 && $cards =~ ^[0-7],[0-7]$) ||
+           ($host == 55 && $cards =~ ^[0-7]$) ) ]] || exit 2
+      active_pp=3
+      pp4_network
+      net_args+=(--two-plus-one)
+    elif [[ $pp == 3 ]]; then
       [[ $mode == triple && $cards =~ ^[0-7]$ && $layers =~ ^[0-9]+,[0-9]+,[0-9]+$ ]]
       [[ $fractions == 1,1/6,1 && $action != ttft ]]
       net_args=(--head-soc 910b --middle 141.147.135.53 --middle-soc 910b
                 --peer "$peer_ip" --peer-soc 310p --ray-port "$((api+2500))"
-                --gloo-links 192.168.23.29,192.168.23.28,192.168.24.25,192.168.24.35)
+                --gloo-links "192.168.23.29,192.168.23.28,192.168.24.25,192.168.24.35")
     elif [[ $pp == 4 ]]; then
       [[ $mode == pair && $cards =~ ^[0-7],[0-7]$ && $layers =~ ^[0-9]+(,[0-9]+){3}$ ]]
       [[ "$transport:$fractions" == hccl:1,1,1/4,1/8 || "$transport:$fractions" == gloo:1,1,1/3,1/6 ]]
@@ -585,7 +598,7 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
     done
     dir="$PWD/results/$mode/$action-${layers//,/-}"
     mkdir -p "$dir"
-    args=(--pp-size "$pp" --transport "$transport" --model "$model" --devices "$cards"
+    args=(--pp-size "$active_pp" --transport "$transport" --model "$model" --devices "$cards"
           --name "$name" --layers "$layers" --log-dir "$dir" --head "$head_ip"
           --npu-core-fractions "$fractions" --gpu-memory-utilization 0.9
           --max-model-len "$context" --max-num-batched-tokens "$budget" --max-num-seqs 96
@@ -757,7 +770,7 @@ PY
         [[ ${#plans[@]} == 1 ]]
         cat "${plans[0]}"'
     else
-      [[ $4 =~ ^(ttft-14-14|profile-14-14|profile-10-9-9|profile-10-10-8|profile-12-12-12-12|serve-[0-9]+(-[0-9]+){1,3}|\.)$ ]]
+      [[ $4 =~ ^(ttft-14-14|profile-14-14|profile-10-9-9|profile-10-10-8|profile-12-12-12-12|serve-28|serve-[0-9]+(-[0-9]+){1,3}|\.)$ ]]
       # shellcheck disable=SC2016
       timeout 480s "${reader[@]}" -ec 'tar czf - "$1"' bash "$4"
     fi
@@ -796,7 +809,7 @@ PY
     exit 8
     ;;
   bench)
-    [[ $host == "$head" && $4 =~ ^(equal|edge|split-[1-9][0-9]?(-[1-9][0-9]?){1,3})$ ]] || exit 2
+    [[ $host == "$head" && $4 =~ ^(equal|edge|split-28|split-[1-9][0-9]?(-[1-9][0-9]?){1,3})$ ]] || exit 2
     [[ $5 =~ ^([1-9][0-9]?|100)$ ]] || exit 2
     if [[ $4 == split-* && $6 == eval && ${7:-} != 150 ]]; then exit 2; fi
     target="$mode-$4-$5"
