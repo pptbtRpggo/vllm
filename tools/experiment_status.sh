@@ -31,22 +31,39 @@ if [[ $run == pp3_inventory ]]; then
     if [[ $node == 55 ]] && smi=$(command -v npu-smi); then
         # This inventory is read-only. sudo -l checks a named command without
         # executing it. Never request credentials or dump the sudoers list.
-        echo "vNPU inventory v1"
+        echo "vNPU inventory v2"
+        vnpu_query() {
+            if [[ $EUID != 0 && $smi == /usr/local/bin/npu-smi ]] &&
+                timeout 3s sudo -n -l -- /usr/local/bin/npu-smi info -t "$@" </dev/null >/dev/null 2>&1; then
+                timeout 6s sudo -n -- /usr/local/bin/npu-smi info -t "$@" </dev/null || :
+            else
+                timeout 6s "$smi" info -t "$@" || :
+            fi
+        }
+        if [[ $EUID != 0 && $smi == /usr/local/bin/npu-smi ]]; then
+            timeout 4s sudo -n -l -- /usr/local/bin/npu-smi info -t template-info </dev/null || echo "sudo query rc=$?"
+        fi
         echo "uid=$(id -u) smi=$smi"
-        timeout 8s "$smi" info -t template-info || :
+        vnpu_query template-info
         timeout 8s "$smi" info -m || :
         for card in {0..7}; do
             echo "vNPU card=$card"
-            timeout 4s "$smi" info -t info-vnpu -i "$card" -c 0 || :
+            vnpu_query info-vnpu -i "$card" -c 0
             for template in vir10_3c_32g vir05_1c_16g; do
-                if [[ $EUID == 0 ]] || timeout 2s sudo -n -l -- "$smi" set -t create-vnpu -i "$card" -c 0 -f "$template" >/dev/null 2>&1; then
+                if [[ $EUID == 0 ]] || timeout 2s sudo -n -l -- "$smi" set -t create-vnpu -i "$card" -c 0 -f "$template" -v "$((100 + 16*card))" </dev/null >/dev/null 2>&1; then
                     echo "create_policy=$template allowed"
                 else
                     echo "create_policy=$template unconfirmed"
                 fi
             done
         done
-        for f in /dev/vdavinci[0-9]*; do [[ ! -c "$f" ]] || echo "$f"; done
+        for f in /dev/vdavinci[0-9]*; do
+            [[ -c $f ]] || continue
+            ls -ln "$f"
+            # Do not include user container names or any environment variables.
+            docker ps -q | xargs -r docker inspect --format '{{range .HostConfig.Devices}}{{println .PathOnHost}}{{end}}' |
+                awk -v dev="$f" '$1==dev {n++} END {print dev, "running mappings", n+0}' || echo "cannot verify mappings"
+        done
     fi
     limit=15
     if [[ $node == 63 ]]; then
