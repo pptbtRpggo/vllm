@@ -601,7 +601,8 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
     elif [[ $pp == 4 ]]; then
       [[ $mode == pair && $cards =~ ^[0-7],[0-7]$ && $layers =~ ^[0-9]+(,[0-9]+){3}$ ]]
       if [[ -n ${VNPU55:-} ]]; then
-        [[ $transport == gloo && $context == 4608 && $budget == 16384 ]] || exit 2
+        [[ $transport == gloo && $context == 4608 &&
+           ($budget == 16384 || ($budget == 4096 && $action == serve)) ]] || exit 2
         case "$action:$layers" in
           profile:16,16,11,5|profile:17,16,11,4|profile:17,17,10,4) ;;
           serve:17,16,11,4|serve:18,17,9,4|serve:21,25,1,1) ;;
@@ -666,7 +667,8 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
         if [[ $action == profile && $layers == 14,14 && ! -f bench.conf ]]; then
           args+=(--max-model-len 4096 --max-num-batched-tokens 8192
                  --max-num-seqs 16 --num-gpu-blocks-override 512)
-        elif [[ $action == serve && -f bench.conf && $context == 4608 && $budget == 16384 &&
+        elif [[ $action == serve && -f bench.conf && $context == 4608 &&
+                ($budget == 4096 || $budget == 16384) &&
                 ($layers == 14,14 || $layers == 27,1) ]]; then
           # The full-card 3456-block cache cannot fit into the 16 GiB slice.
           # Size each deployment from actual free memory during engine startup.
@@ -906,10 +908,12 @@ PY
     if [[ $part == warmup ]]; then count=100; fi
     dest="/results/$target-$part"
     policy=fixed
-    if [[ $pp == 4 ]] && grep -q '"max_output_tokens": 512' pp4.json; then
+    if [[ $pp == 4 ]] && grep -q '"max_output_tokens"' pp4.json; then
       [[ -z "$fixed" && $4 == split-* && $mode == pair ]] || exit 2
       policy=eos
       fixed=512
+      if [[ $budget == 4096 && $transport == gloo ]]; then fixed=180; fi
+      grep -Eq '"max_output_tokens": '"$fixed"'[,}]' pp4.json || exit 2
     fi
     if [[ -n "$fixed" ]]; then
       timeout 7200s docker exec -i "$client" bash -s -- "$dest" "$count" "$fixed" \
@@ -947,7 +951,7 @@ if len(rows) != count:
 for i, (raw, ok, tokens) in enumerate(rows):
     request = json.loads(raw)
     if sys.argv[4] == "eos":
-        if (not ok or length != 512 or not 1 <= tokens <= length
+        if (not ok or length not in (180, 512) or not 1 <= tokens <= length
                 or request.get("ignore_eos", False) is not False
                 or request.get("min_tokens") not in (None, 0)
                 or request.get("max_tokens") != length):
@@ -957,7 +961,7 @@ for i, (raw, ok, tokens) in enumerate(rows):
             or request.get("min_tokens") != length or request.get("max_tokens") != length):
         raise ValueError(f"Fixed output mismatch in row {i}, completion_tokens={tokens}")
 if sys.argv[4] == "eos":
-    print(f"Verified {count} requests, max_tokens=512, no minimum, ignore_eos=false")
+    print(f"Verified {count} requests, max_tokens={length}, no minimum, ignore_eos=false")
 else:
     print(f"Verified fixed output on {count} requests, {length} tokens each, ignore_eos=true")
 CHECK

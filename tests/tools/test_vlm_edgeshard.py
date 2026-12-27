@@ -1040,7 +1040,8 @@ def test_vnpu55_pinned_profile():
             v.validate_job(dict(job, parameters=params | patch))
 
 
-def test_vnpu55_matrix_preserves_real_devices_and_hbm(tmp_path):
+@pytest.mark.parametrize("budget", [4096, 16384])
+def test_vnpu55_matrix_preserves_real_devices_and_hbm(tmp_path, budget):
     params = dict(
         action="vlm_edgeshard",
         topology="local",
@@ -1052,7 +1053,7 @@ def test_vnpu55_matrix_preserves_real_devices_and_hbm(tmp_path):
         measure_only=True,
         eval_count=150,
         fixed_output_tokens=32,
-        token_budget=16384,
+        token_budget=budget,
         extra_input_tokens=0,
         hbm_gbps=[1000, 900, 830],
         length_trial=dict(unit="tokens", warmup=[0] * 100, eval=[0] * 150, chunk=0),
@@ -1088,7 +1089,7 @@ def test_vnpu55_matrix_preserves_real_devices_and_hbm(tmp_path):
     for part in ("train", "eval"):
         (work / f"{part}_bench.jsonl").write_bytes(b"data")
     digest = hashlib.sha256(b"data").hexdigest()
-    (work / "bench.conf").write_text(f"16384 0 {digest} {digest}\n")
+    (work / "bench.conf").write_text(f"{budget} 0 {digest} {digest}\n")
     node = Path(v.__file__).with_name("vlm_edge_node.sh")
     for split in ("14,14", "27,1"):
         env = dict(
@@ -1105,7 +1106,7 @@ def test_vnpu55_matrix_preserves_real_devices_and_hbm(tmp_path):
         assert "--vnpu-fractions 1/2,1/4 --create-vnpus" in args
         assert "--simulate-hbm-bandwidth 1000,900,830" in args
         assert (
-            "--max-model-len 4608 --max-num-batched-tokens 16384 --max-num-seqs 96"
+            f"--max-model-len 4608 --max-num-batched-tokens {budget} --max-num-seqs 96"
             in args
         )
         for flag in ("--profile", "--npu-core-fractions", "--num-gpu-blocks-override"):
@@ -1174,6 +1175,22 @@ def test_vnpu_pp4_measurements_preserve_sample_and_check_splits(monkeypatch):
     )
     job = dict(id="job-plan-vnpu-pp4", commit="a" * 40, parameters=spec)
     assert v.validate_job(job) == spec
+    compact = dict(
+        spec,
+        token_budget=4096,
+        pp4=dict(cfg, max_output_tokens=180),
+        length_trial=dict(trial, chunk=512),
+        runs=[runs[0], dict(layers=[21, 25, 1, 1], parallel=[12, 24, 48, 96])],
+    )
+    assert v.validate_job(dict(job, parameters=compact)) == compact
+    for patch in (
+        dict(token_budget=16384),
+        dict(length_trial=trial),
+        dict(pp4=cfg),
+        dict(measure_only=False),
+    ):
+        with pytest.raises(ValueError):
+            v.validate_job(dict(job, parameters=compact | patch))
     for change in (
         dict(length_trial=dict(trial, eval_indices=[12, 9])),
         dict(length_trial=dict(trial, chunk=-1)),

@@ -406,7 +406,7 @@ def workload_bundle(
                 )
                 metadata.update(
                     trial_source_sha256=sha,
-                    max_output_tokens=512,
+                    max_output_tokens=pp4["max_output_tokens"],
                     ignore_eos=False,
                     latency_cut_source="fresh-profile" if vnpu else "previous-profile",
                 )
@@ -528,10 +528,12 @@ def validate_pp4(params):
         raise ValueError("Missing PP4 input or device configuration")
     transport = cfg["transport"]
     eos = "max_output_tokens" in cfg
+    serving = "vnpu55" in params and "measure_only" in params
+    compact = serving and params.get("token_budget") == 4096
     if eos:
         if (
             type(cfg["max_output_tokens"]) is not int
-            or cfg["max_output_tokens"] != 512
+            or cfg["max_output_tokens"] != (180 if compact else 512)
             or "resume" in cfg
             or "checkpoint" not in cfg
             or (transport == "hccl" and not lower_hex(cfg["checkpoint"]))
@@ -551,12 +553,12 @@ def validate_pp4(params):
         ):
             raise ValueError("Invalid PP4 continuation")
     trial = params["length_trial"]
-    serving = "vnpu55" in params and "measure_only" in params
     if serving:
         if (
             not isinstance(trial, dict)
             or type(trial.get("chunk")) is not int
             or not 0 <= trial["chunk"] <= 4096
+            or (compact and trial["chunk"] != 512)
         ):
             raise ValueError("Invalid PP4 prefill chunk")
         # The old digest pins the entire dataset and order, including a
@@ -589,7 +591,7 @@ def validate_pp4(params):
         core_fractions=PP4_CORES[transport],
         fixed_output_tokens=32,
         eval_count=150,
-        token_budget=16384,
+        token_budget=4096 if compact else 16384,
         extra_input_tokens=0,
         runs=pp4_runs(transport),
         devices=devices,
@@ -1035,7 +1037,7 @@ def validate_job(job):
                 or not isinstance(params.get("length_trial"), dict)
                 or params["length_trial"].get("chunk") != 0
                 or params.get("fixed_output_tokens") != 32
-                or params.get("token_budget") != 16384
+                or params.get("token_budget") not in (4096, 16384)
             ):
                 raise ValueError("Expected the local vNPU PP2 benchmark")
         validate_matrix(params)
