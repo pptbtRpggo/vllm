@@ -914,7 +914,9 @@ PY
       fixed=512
       if [[ $budget == 4096 && $transport == gloo ]]; then
         fixed=180
-        if grep -Eq '"max_output_tokens": 376[,}]' pp4.json; then fixed=376; fi
+        for cap in 376 377; do
+          if grep -Eq '"max_output_tokens": '"$cap"'[,}]' pp4.json; then fixed=$cap; fi
+        done
       fi
       grep -Eq '"max_output_tokens": '"$fixed"'[,}]' pp4.json || exit 2
     fi
@@ -954,7 +956,7 @@ if len(rows) != count:
 for i, (raw, ok, tokens) in enumerate(rows):
     request = json.loads(raw)
     if sys.argv[4] == "eos":
-        if (not ok or length not in (180, 376, 512) or not 1 <= tokens <= length
+        if (not ok or length not in (180, 376, 377, 512) or not 1 <= tokens <= length
                 or request.get("ignore_eos", False) is not False
                 or request.get("min_tokens") not in (None, 0)
                 or request.get("max_tokens") != length):

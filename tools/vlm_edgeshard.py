@@ -561,7 +561,7 @@ def validate_pp4(params):
             or (
                 compact
                 and (trial["chunk"], cfg.get("max_output_tokens"))
-                not in ((512, 180), (128, 376))
+                not in ((512, 180), (128, 376), (105, 377))
             )
         ):
             raise ValueError("Invalid PP4 prefill chunk")
