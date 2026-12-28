@@ -1039,14 +1039,23 @@ def validate_job(job):
         raise ValueError("Expected the installed source or an explicit source digest")
     if "vnpu_nodes" in params:
         cards = params["vnpu_nodes"]
+        if "recover_peer" in params:
+            old = params["recover_peer"]
+            if (
+                not valid_parent(old) or not old.startswith("job-plan-")
+                or old == job["id"] or params.get("topology") != "pair"
+            ):
+                raise ValueError("Expected a failed distributed vNPU profile")
+            keys.add("recover_peer")
+        nodes = PP3_HOSTS if params.get("topology") == "triple" else ("53", "55")
         if (
             set(params) != keys | {"vnpu_nodes"}
             or "source_sha256" not in params
             or params.get("action") != "vlm_edgeshard"
             or params.get("stage") != "profile"
-            or params.get("topology") != "pair"
+            or params.get("topology") not in ("pair", "triple")
             or not isinstance(cards, dict)
-            or set(cards) != {"53", "55"}
+            or set(cards) != set(nodes)
             or any(type(i) is not int or not 0 <= i <= 7 for i in cards.values())
         ):
             raise ValueError("Expected a pinned one-card-per-host vNPU profile")
@@ -1341,8 +1350,11 @@ def updated_bundle(directory, api, job, check_cancel):
         (directory / "vlm_edge_node.sh").read_bytes().replace(b"\r\n", b"\n")
     )
     if "vnpu_nodes" in params:
-        files["source.tar"], _ = pp4_gloo_source(files["source.tar"])
-        files["vnpu_profile"] = b"pair"
+        triple = params["topology"] == "triple"
+        files["source.tar"], _ = pp4_gloo_source(files["source.tar"], triple=triple)
+        files["vnpu_profile"] = params["topology"].encode()
+        if triple:
+            files["pp3.json"] = b"{}"
     check_cancel()
     return pack_files(files)
 
@@ -1787,6 +1799,7 @@ class Experiment:
             "pp3-input",
             "pp3-link",
             "pp3-retire-idle",
+            "recover-peer",
         ):
             cmd += " 2>&1"
             try:
@@ -1873,7 +1886,7 @@ class Experiment:
                         self.core_fractions == PP4_CORES.get(self.workload.get("pp4"))
                     )
                     if mode == "triple":
-                        valid = self.core_fractions == PP3_CORES
+                        valid = "vnpu_nodes" in self.workload or self.core_fractions == PP3_CORES
                     if self.workload.get("selected_ranks"):
                         valid = self.core_fractions == (
                             "1,1,1/3"
@@ -1886,7 +1899,8 @@ class Experiment:
                         raise ValueError("Unsupported PP2 core fractions")
                     env = f"NPU_CORE_FRACTIONS={self.core_fractions} "
                     if "vnpu_nodes" in self.workload:
-                        if mode != "pair" or action != "profile" or split != EQUAL:
+                        expected = {"pair": EQUAL, "triple": "10,9,9"}
+                        if action != "profile" or expected.get(mode) != split:
                             raise ValueError("Unexpected dual-host vNPU execution")
                         env = ""
                     if "vnpu55" in self.workload:
@@ -1973,6 +1987,15 @@ class Experiment:
             for host, (proc, log) in reversed(procs.items()):
                 try:
                     self.node(host, mode, stop)
+                    # If the head fails while Docker on a peer is still starting,
+                    # the first inspect can precede container creation.
+                    if "vnpu_nodes" in self.workload:
+                        for _ in range(6):
+                            if proc.poll() is not None:
+                                break
+                            time.sleep(2)
+                            if proc.poll() is None:
+                                self.node(host, mode, stop)
                 except (OSError, subprocess.SubprocessError):
                     clean = False
                     print("Check cleanup", self.run, host, mode)
@@ -1984,7 +2007,9 @@ class Experiment:
                     clean = False
                 raw = log.read_bytes()
                 self.publish(log.name, raw)
-                if host in self.workload.get("vnpu_nodes", {}):
+                if host in self.workload.get("vnpu_nodes", {}) and (
+                    mode == "pair" or host == "53"
+                ):
                     vid = 100 + 16 * self.workload["vnpu_nodes"][host]
                     if f"已回收本轮 vNPU {vid}".encode() not in raw:
                         clean = False
@@ -2044,8 +2069,30 @@ class Experiment:
                 return ",".join(selected)
         raise RuntimeError(f"Not enough usable idle NPUs on {host}")
 
+    def recover_peer(self, parent, cards):
+        """Match the failed job and creation receipt before stopping its own peer."""
+        record = json.loads((self.out.parent / parent / "experiment.json").read_bytes())
+        run = record["run"]
+        if (
+            record["job_id"] != parent or record["phase"] != "failed"
+            or record["failed_step"] != "pair-profile-14-14-profiling"
+            or record.get("vnpu_nodes") != cards
+            or record.get("npus") != {"pair": {h: str(i) for h, i in cards.items()}}
+            or not run.startswith("vlm-") or not lower_hex(run[4:], 12)
+        ):
+            raise ValueError("Wrong previous profile")
+        log = self.out.parent / run / "pair-profile-14-14-55.log"
+        raw = log.read_bytes()
+        vid = 100 + 16 * cards["55"]
+        if f"已创建并核对本轮 vNPU {vid} (vir05_1c_16g)".encode() not in raw:
+            raise ValueError("Unverified virtual device owner")
+        self.status("verifying-previous-peer", previous_run=run)
+        self.node("55", "pair", "recover-peer", f"{run} {cards['55']}", timeout=125)
+
     def profile(self, mode):
         hosts = [self.head] if mode == "local" else ["53", "55"]
+        if mode == "triple":
+            hosts = PP3_HOSTS
         self.status(mode + "-checking")
         if "vnpu_nodes" in self.workload:
             cards = self.workload["vnpu_nodes"]
@@ -2059,11 +2106,26 @@ class Experiment:
             }
         else:
             self.devices[mode] = {h: self.select_devices(h, mode) for h in hosts}
-        with self.running(mode, "profile"):
-            self.plans[mode] = layers(self.node(self.head, mode, "plan"))
+        split = "10,9,9" if mode == "triple" else EQUAL
+        if "vnpu_nodes" in self.workload:
+            self.node(self.head, mode, "wait-ports", timeout=160)
+        with self.running(mode, "profile", split):
+            raw = self.node(self.head, mode, "plan")
+            if mode == "triple":
+                stages = json.loads(raw)["stages"]
+                cut = [s["layers"] for s in stages]
+                if (
+                    len(cut) != 3 or any(type(n) is not int or n < 1 for n in cut)
+                    or sum(cut) != 28
+                    or [s.get("vnpu_fraction", "1") for s in stages] != ["1","1/2","1"]
+                ):
+                    raise ValueError("Invalid virtual PP3 plan")
+                self.plans[mode] = ",".join(map(str, cut))
+            else:
+                self.plans[mode] = layers(raw)
         self.status(mode + "-recommendation", layers=self.plans[mode])
         for host in hosts:
-            self.archive(host, mode + "-profile", f"results/{mode}/profile-14-14")
+            self.archive(host, mode + "-profile", f"results/{mode}/profile-{split.replace(',', '-')}")
 
     def resume_profiles(self, params):
         """Recover both plans before allocating a service or launching EvalScope."""
@@ -2638,7 +2700,8 @@ class Experiment:
                     self.publish(f"triple-link-{edge}-{h}.log", raw)
                     if b"PP3_GLOO_OK" not in raw.splitlines():
                         raise ValueError(f"Unconfirmed Gloo link {edge} on {h}")
-        self.prepare_qwen_inputs("triple")
+        if "vnpu_nodes" not in self.workload:
+            self.prepare_qwen_inputs("triple")
 
     def prepare_qwen_inputs(self, mode):
         self.status(mode + "-tokenizing")
@@ -2788,9 +2851,10 @@ class Experiment:
                 raise ValueError("Source request does not match execution")
         self.eval_count = (resume or {}).get("eval_count", 400)
         if source_job and "vnpu_nodes" in params:
-            self.head = "53"
+            self.head = "55" if topology == "triple" else "53"
             self.workload.update(
-                vnpu_nodes=params["vnpu_nodes"], vnpu_fractions="1/2,1/4",
+                vnpu_nodes=params["vnpu_nodes"],
+                vnpu_fractions="1,1/2,1" if topology == "triple" else "1/2,1/4",
                 hbm_gbps=[1233.8, 1118.1, 801.8], transport="gloo",
                 token_budget=8192, max_num_seqs=16, kv_blocks=512,
             )
@@ -2889,6 +2953,8 @@ class Experiment:
                 self.check_cancel()
                 self.status("deploy-" + host)
                 self.upload(host, blob)
+            if source_job and "recover_peer" in params:
+                self.recover_peer(params["recover_peer"], params["vnpu_nodes"])
             if topology == "triple":
                 self.pp3_preflight()
             elif self.workload.get("pp3") == "single":

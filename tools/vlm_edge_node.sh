@@ -41,7 +41,9 @@ elif [[ -f pp4.json ]]; then
 fi
 virtual_profile=false
 if [[ -f vnpu_profile ]]; then
-  [[ $pp == 2 && $mode == pair && $(cat vnpu_profile) == pair ]] || exit 2
+  [[ $(cat vnpu_profile) == "$mode" && ( ($pp == 2 && $mode == pair) ||
+      ($pp == 3 && $mode == triple) ) ]] || exit 2
+  model="${model%/*}/Qwen2-VL-7B-Instruct"
   virtual_profile=true transport=gloo
 fi
 api=18087 master=29687
@@ -282,7 +284,11 @@ case "$action" in
     ;;
   pp3-info)
     [[ $pp == 3 && $mode == triple ]] || exit 2
-    grep -q Qwen2ForCausalLM "$model/config.json"
+    if "$virtual_profile"; then
+      grep -q Qwen2VLForConditionalGeneration "$model/config.json"
+    else
+      grep -q Qwen2ForCausalLM "$model/config.json"
+    fi
     grep -Eq '"num_hidden_layers"[[:space:]]*:[[:space:]]*28[ ,}]' "$model/config.json"
     sha256sum "$model/config.json"
     docker image inspect --format '{{.Id}}' "$image"
@@ -474,7 +480,7 @@ PY
       echo "CodeLlama path $model"
       grep -q LlamaForCausalLM "$model/config.json" &&
         grep -Eq '"num_hidden_layers"[[:space:]]*:[[:space:]]*48[ ,}]' "$model/config.json" || exit 3
-    elif [[ $pp == 3 ]]; then
+    elif [[ $pp == 3 && $virtual_profile == false ]]; then
       grep -q Qwen2ForCausalLM "$model/config.json" || exit 3
     else
       [[ -r "$model/config.json" ]] && grep -q Qwen2VLForConditionalGeneration "$model/config.json" || exit 3
@@ -599,10 +605,20 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
     net_args=()
     active_pp=$pp
     if "$virtual_profile"; then
-      [[ $action == profile && $cards =~ ^[0-7]$ && $layers == 14,14 &&
+      [[ $action == profile && $cards =~ ^[0-7]$ &&
          ! -f bench.conf && -z ${NPU_CORE_FRACTIONS:-}${VNPU55:-} ]] || exit 2
-      pp4_network
-      net_args+=(--peer "$peer_ip" --head-soc 910b --peer-soc 910b)
+      if [[ $pp == 2 ]]; then
+        [[ $layers == 14,14 ]] || exit 2
+        ratios=1/2,1/4
+        pp4_network
+        net_args+=(--peer "$peer_ip" --head-soc 910b --peer-soc 910b)
+      else
+        [[ $layers == 10,9,9 ]] || exit 2
+        ratios=1,1/2,1
+        net_args=(--head-soc 910b --middle 141.147.135.53 --middle-soc 910b
+                  --peer "$peer_ip" --peer-soc 310p --ray-port "$((api+2500))"
+                  --gloo-links "192.168.23.29,192.168.23.28,192.168.24.25,192.168.24.35")
+      fi
     elif [[ $action == serve && $mode == local && $layers == 28 ]]; then
       [[ $cards =~ ^[0-7]$ && ( ($pp == 2 && $fractions == 1/7) ||
          ($pp == 3 && $host == 55 && $fractions == 1) ) ]] || exit 2
@@ -663,9 +679,9 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
     if [[ $pp == 3 ]]; then args+=("${net_args[@]}"); fi
     if [[ $pp == 3 && $action == serve ]]; then args+=(--chat-template /work/vllm/pp3_chat.jinja); fi
     if "$virtual_profile"; then
-      args=(--pp-size 2 --transport gloo --model "$model" --devices "$cards"
+      args=(--pp-size "$pp" --transport gloo --model "$model" --devices "$cards"
             --name "$name" --layers "$layers" --log-dir "$dir" --head "$head_ip"
-            "${net_args[@]}" --vnpu-fractions 1/2,1/4 --create-vnpus
+            "${net_args[@]}" --vnpu-fractions "$ratios" --create-vnpus
             --simulate-hbm-bandwidth 1233.8,1118.1,801.8 --gpu-memory-utilization 0.9
             --block-size 128 --api-port "$api" --master-port "$master" --startup-timeout 900
             --max-model-len 4096 --max-num-batched-tokens 8192
@@ -730,7 +746,7 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
     fi
     if [[ $action == profile ]]; then
       args+=(--profile)
-      if [[ $pp == 2 ]]; then args+=(--profile-dataset "$training"); fi
+      if [[ $pp == 2 ]] || "$virtual_profile"; then args+=(--profile-dataset "$training"); fi
     fi
     timeout -k 90s 6h bash "$entry/start_hetero_pp_docker.sh" "${args[@]}" 2>&1 | tee "$dir/launch.log"
     ;;
@@ -871,7 +887,7 @@ PY
       # shellcheck disable=SC2016
       timeout 60s "${reader[@]}" -ec '
         shopt -s nullglob
-        plans=(profile-14-14/*/profiles/*/recommended_hetero_plan.json)
+        plans=(profile-*/*/profiles/*/recommended_hetero_plan.json)
         [[ ${#plans[@]} == 1 ]]
         cat "${plans[0]}"'
     else
@@ -1008,6 +1024,41 @@ FIXED
     timeout 7200s docker exec "$client" bash /tmp/benchmark_gsm8k.sh \
       --url "http://127.0.0.1:$api" --parallel "$5" --number "$count" --warmup-num 0 \
       --dataset-path "/results/$dataset" --max-tokens 1024 --output-dir "$dest"
+    ;;
+  recover-peer)
+    [[ $virtual_profile == true && $mode == pair && $host == 55 &&
+       $4 =~ ^vlm-[a-f0-9]{12}$ && $5 =~ ^[0-7]$ ]] || exit 2
+    previous=$4 card=$5 vid=$((100 + 16*$5))
+    prev_dir="${PWD%/*}/$previous"
+    [[ $previous != "$run" && ! -L "$prev_dir" && -O "$prev_dir" &&
+       $(cat "$prev_dir/vnpu_profile") == pair ]] || exit 2
+    node=/dev/vdavinci$vid
+    [[ -e $node ]] || exit 0
+    prev_name="$previous-pair-55"
+    cid=$(docker inspect -f '{{.Id}}' "$prev_name")
+    [[ $cid =~ ^[a-f0-9]{64}$ ]] || exit 3
+    [[ $(docker inspect -f '{{.Name}} {{.State.Running}}' "$cid") == "/$prev_name true" ]]
+    [[ $(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/work/vllm"}}{{.Source}}{{end}}{{end}}' "$cid") == "$prev_dir" ]]
+    docker inspect -f '{{range .HostConfig.Devices}}{{println .PathOnHost}}{{end}}' "$cid" |
+      grep -Fx "$node"
+    vnpu_tool=/usr/local/sbin/npu-smi
+    source "$entry/vnpu.sh"
+    finger=$(stat -Lc '%d:%i:%t:%T:%z' "$node")
+    vnpu_smi info -t info-vnpu -i "$card" -c 0 |
+      awk -F'|' -v id="$vid" -v c="${cid:0:12}" '
+        {gsub(/[[:space:]]/, "")}
+        $2==id && $4==c && $6=="vir05_1c_16g" {ok=1}
+        END {exit !ok}'
+    timeout 60s docker stop --time 40 "$cid"
+    for ((n=0;n<20;n++)); do
+      [[ -e "$node" ]] || exit 0
+      sleep 1
+    done
+    # The original SSH launcher may have ended before its EXIT trap.
+    # Reuse its cleanup checks only for the exact node captured while bound.
+    vnpu_owned=1 owned_cards=("$card") owned_ids=("$vid")
+    owned_nodes=("$finger") owned_templates=(vir05_1c_16g)
+    vnpu_cleanup
     ;;
   stop|stopclient)
     if [[ $action == stopclient ]]; then name=$client; fi

@@ -1336,12 +1336,14 @@ def test_distributed_vnpu_only_profiles_pinned_idle_cards(monkeypatch):
     exp.workload = params
     exp.head, exp.devices, exp.plans = "53", {}, {}
     monkeypatch.setattr(exp, "status", lambda *args, **kwargs: None)
-    monkeypatch.setattr(exp, "node", lambda *a: b'{"stages":[{"layers":26},{"layers":2}]}')
+    plan = b'{"stages":[{"layers":26},{"layers":2}]}'
+    monkeypatch.setattr(exp, "node", lambda *a, **kw: plan)
     monkeypatch.setattr(exp, "archive", lambda *a: None)
     monkeypatch.setattr(exp, "select_devices", lambda h, mode, required: required)
 
     @contextmanager
-    def run(mode, action):
+    def run(mode, action, split):
+        assert split == "14,14"
         assert exp.devices == {"pair": {"53": "5", "55": "5"}}
         assert action == "profile"
         yield
@@ -1349,3 +1351,42 @@ def test_distributed_vnpu_only_profiles_pinned_idle_cards(monkeypatch):
     monkeypatch.setattr(exp, "running", run)
     exp.profile("pair")
     assert exp.plans == {"pair": "26,2"}
+
+
+def test_peer_recovery_checks_failed_owner_and_card(tmp_path, monkeypatch):
+    job = "job-plan-previous-001"
+    run = "vlm-0123456789ab"
+    cards = {"53": 5, "55": 5}
+    record = dict(
+        job_id=job, phase="failed", failed_step="pair-profile-14-14-profiling",
+        run=run, vnpu_nodes=cards, npus={"pair": {"53": "5", "55": "5"}},
+    )
+    (tmp_path / job).mkdir()
+    (tmp_path / run).mkdir()
+    (tmp_path / job / "experiment.json").write_text(json.dumps(record))
+    log = tmp_path / run / "pair-profile-14-14-55.log"
+    log.write_text("not created")
+    exp = v.Experiment(tmp_path, "head", "peer")
+    calls = []
+    monkeypatch.setattr(exp, "node", lambda *a, **kw: calls.append(a))
+    with pytest.raises(ValueError):
+        exp.recover_peer(job, cards)
+    log.write_text("已创建并核对本轮 vNPU 180 (vir05_1c_16g)", encoding="utf-8")
+    with pytest.raises(ValueError):
+        exp.recover_peer(job, dict(cards, **{"55": 4}))
+    assert not calls
+    exp.recover_peer(job, cards)
+    assert calls == [("55", "pair", "recover-peer", f"{run} 5")]
+
+
+def test_vnpu_triple_profile_only():
+    params = dict(
+        action="vlm_edgeshard", topology="triple", stage="profile",
+        source_sha256="c" * 64, vnpu_nodes={"53": 5, "55": 5, "63": 7},
+    )
+    job = dict(id="job-plan-vnpu-triple", commit="a" * 40, parameters=params)
+    assert v.validate_job(job) == params
+    for patch in (dict(stage="matrix"), dict(vnpu_nodes={"53": 5, "55": 5}),
+                  dict(recover_peer="job-plan-previous-001")):
+        with pytest.raises(ValueError):
+            v.validate_job(dict(job, parameters=params | patch))
