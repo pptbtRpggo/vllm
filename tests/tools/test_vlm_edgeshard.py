@@ -1411,3 +1411,23 @@ def test_vnpu_triple_profile_only():
                   dict(recover_peer="job-plan-previous-001")):
         with pytest.raises(ValueError):
             v.validate_job(dict(job, parameters=params | patch))
+
+
+@pytest.mark.parametrize("mode, candidates", [
+    ("local", {"55": [2, 5]}),
+    ("pair", {"53": [6, 5], "55": [2]}),
+    ("triple", {"55": [2], "53": [6], "63": [7, 5]}),
+])
+def test_physical_qwen_profiles(mode, candidates):
+    p = dict(action="vlm_edgeshard", stage="profile", topology=mode,
+             source_sha256="a"*64, cann_nodes=candidates)
+    j = dict(id="job-plan-cann-qwen", commit="a"*40, parameters=p)
+    assert v.validate_job(j) == p
+    for bad in [
+        dict(vnpu_nodes={}), dict(vnpu55=[2, 5]), dict(stage="matrix"),
+        dict(cann_nodes={}), dict(cann_nodes={**candidates, "55": [5, 5]}),
+        dict(cann_nodes={**candidates, "55": [True, 8]}),
+        dict(cann_nodes={**candidates, "55": [2] if mode=="local" else []}),
+    ]:
+        with pytest.raises(ValueError):
+            v.validate_job(dict(j, parameters={**p, **bad}))

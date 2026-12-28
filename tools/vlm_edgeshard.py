@@ -1051,6 +1051,29 @@ def validate_job(job):
         keys.add("source_sha256")
     elif job["commit"] != SOURCE:
         raise ValueError("Expected the installed source or an explicit source digest")
+    if "cann_nodes" in params:
+        cards = params["cann_nodes"]
+        mode = params.get("topology")
+        nodes = {"local": {"55"}, "pair": {"53", "55"}, "triple": set(PP3_HOSTS)}
+        if (
+            set(params) != keys | {"cann_nodes"}
+            or "source_sha256" not in params
+            or params.get("action") != "vlm_edgeshard"
+            or params.get("stage") != "profile"
+            or not isinstance(mode, str)
+            or mode not in nodes
+            or not isinstance(cards, dict)
+            or set(cards) != nodes[mode]
+            or any(
+                not isinstance(lst, list)
+                or len(lst) < (2 if mode == "local" else 1)
+                or any(type(i) is not int or not 0 <= i <= 7 for i in lst)
+                or len(set(lst)) != len(lst)
+                for lst in cards.values()
+            )
+        ):
+            raise ValueError("Expected pinned full-card Qwen profiling candidates")
+        return params
     if "vnpu_nodes" in params:
         cards = params["vnpu_nodes"]
         if "recover_peer" in params:
@@ -1367,7 +1390,16 @@ def updated_bundle(directory, api, job, check_cancel):
     files["node.sh"] = (
         (directory / "vlm_edge_node.sh").read_bytes().replace(b"\r\n", b"\n")
     )
-    if "vnpu_nodes" in params:
+    if "cann_nodes" in params:
+        mode = params["topology"]
+        if mode != "local":
+            files["source.tar"], _ = pp4_gloo_source(
+                files["source.tar"], triple=mode == "triple"
+            )
+        files["cann_profile"] = mode.encode()
+        if mode == "triple":
+            files["pp3.json"] = b"{}"
+    elif "vnpu_nodes" in params:
         triple = params["topology"] == "triple"
         files["source.tar"], _ = pp4_gloo_source(files["source.tar"], triple=triple)
         files["vnpu_profile"] = params["topology"].encode()
@@ -1939,6 +1971,14 @@ class Experiment:
                         valid = (mode == "pair" and action == "profile"
                                  and split == "12,12,12,12"
                                  and self.core_fractions == CANN_PP4)
+                    if "cann_nodes" in self.workload:
+                        valid = (
+                            action == "profile"
+                            and split == ("10,9,9" if mode == "triple" else EQUAL)
+                            and self.core_fractions == (
+                                "1,1/2,1" if mode == "triple" else "1/2,1/4"
+                            )
+                        )
                     if not valid:
                         raise ValueError("Unsupported PP2 core fractions")
                     env = f"NPU_CORE_FRACTIONS={self.core_fractions} "
@@ -2035,7 +2075,7 @@ class Experiment:
                     self.node(host, mode, stop)
                     # If the head fails while Docker on a peer is still starting,
                     # the first inspect can precede container creation.
-                    if "vnpu_nodes" in self.workload:
+                    if {"vnpu_nodes", "cann_nodes"} & self.workload.keys():
                         for _ in range(6):
                             if proc.poll() is not None:
                                 break
@@ -2085,7 +2125,11 @@ class Experiment:
             ]
             self.publish("triple-inventory-63.log", info)
         cards = available if required is None else required.split(",")
-        if mode == "pair" and (
+        if "cann_nodes" in self.workload:
+            if host != "63":
+                self.publish(f"{mode}-inventory-{host}.log", info)
+            cards = [c for c in cards if c in available]
+        elif mode == "pair" and (
             (self.workload.get("vnpu_baseline") and host == "53")
             or self.workload.get("cann_hbm")
         ):
@@ -2143,7 +2187,14 @@ class Experiment:
         if mode == "triple":
             hosts = PP3_HOSTS
         self.status(mode + "-checking")
-        if "vnpu_nodes" in self.workload:
+        if "cann_nodes" in self.workload:
+            self.devices[mode] = {
+                h: self.select_devices(
+                    h, mode, required=",".join(map(str, self.workload["cann_nodes"][h]))
+                )
+                for h in hosts
+            }
+        elif "vnpu_nodes" in self.workload:
             cards = self.workload["vnpu_nodes"]
             self.devices[mode] = {
                 h: self.select_devices(h, mode, required=str(cards[h])) for h in hosts
@@ -2156,11 +2207,24 @@ class Experiment:
         else:
             self.devices[mode] = {h: self.select_devices(h, mode) for h in hosts}
         split = "10,9,9" if mode == "triple" else EQUAL
-        if "vnpu_nodes" in self.workload:
+        if {"vnpu_nodes", "cann_nodes"} & self.workload.keys():
             self.node(self.head, mode, "wait-ports", timeout=160)
         with self.running(mode, "profile", split):
             raw = self.node(self.head, mode, "plan")
-            if mode == "triple":
+            if "cann_nodes" in self.workload:
+                stages = json.loads(raw)["stages"]
+                cut = [s["layers"] for s in stages]
+                if (
+                    len(cut) != (3 if mode == "triple" else 2)
+                    or any(type(n) is not int or n < 1 for n in cut)
+                    or sum(cut) != 28
+                    or any(s.get("vnpu_fraction", "1") != "1" for s in stages)
+                    or [s.get("npu_core_fraction", "1") for s in stages]
+                    != self.core_fractions.split(",")
+                ):
+                    raise ValueError("Invalid physical Qwen plan")
+                self.plans[mode] = ",".join(map(str, cut))
+            elif mode == "triple":
                 stages = json.loads(raw)["stages"]
                 cut = [s["layers"] for s in stages]
                 if (
@@ -2749,7 +2813,7 @@ class Experiment:
                     self.publish(f"triple-link-{edge}-{h}.log", raw)
                     if b"PP3_GLOO_OK" not in raw.splitlines():
                         raise ValueError(f"Unconfirmed Gloo link {edge} on {h}")
-        if "vnpu_nodes" not in self.workload:
+        if not {"vnpu_nodes", "cann_nodes"} & self.workload.keys():
             self.prepare_qwen_inputs("triple")
 
     def prepare_qwen_inputs(self, mode):
@@ -2899,6 +2963,19 @@ class Experiment:
             ):
                 raise ValueError("Source request does not match execution")
         self.eval_count = (resume or {}).get("eval_count", 400)
+        if source_job and "cann_nodes" in params:
+            self.head = "53" if topology == "pair" else "55"
+            self.core_fractions = "1,1/2,1" if topology == "triple" else "1/2,1/4"
+            self.workload.update(
+                cann_nodes=params["cann_nodes"],
+                hbm_gbps=[1233.8] * 3,
+                transport="gloo",
+                token_budget=4096,
+                max_num_seqs=14,
+                kv_blocks=512,
+                max_model_len=4608,
+                mixed_profile=True,
+            )
         if source_job and "vnpu_nodes" in params:
             self.head = "55" if topology == "triple" else "53"
             self.workload.update(
@@ -3015,7 +3092,9 @@ class Experiment:
                 self.pp3_preflight()
             elif self.workload.get("pp3") == "single":
                 self.prepare_qwen_inputs("local")
-            pair_vnpu = "vnpu_nodes" in self.workload and topology == "pair"
+            pair_vnpu = topology == "pair" and (
+                "vnpu_nodes" in self.workload or "cann_nodes" in self.workload
+            )
             if self.workload.get("pp4") or pair_vnpu:
                 self.status("pair-checking-model-and-network")
                 ips = {}

@@ -39,6 +39,14 @@ elif [[ -f pp4.json ]]; then
   fi
   if grep -q '"transport": "gloo"' pp4.json; then transport=gloo; fi
 fi
+cann_profile=false
+if [[ -f cann_profile ]]; then
+  [[ $(cat cann_profile) == "$mode" && ! -f vnpu_profile &&
+     ( ($pp == 2 && ($mode == pair || ($mode == local && $host == 55))) ||
+       ($pp == 3 && $mode == triple) ) ]] || exit 2
+  model="${model%/*}/Qwen2-VL-7B-Instruct"
+  cann_profile=true transport=gloo
+fi
 virtual_profile=false
 if [[ -f vnpu_profile ]]; then
   [[ $(cat vnpu_profile) == "$mode" && ( ($pp == 2 && $mode == pair) ||
@@ -74,7 +82,7 @@ if [[ -f bench.conf && $action =~ ^(serve|profile|ttft|prepare|rank|bench)$ ]]; 
   fi
 fi
 device_inventory() {
-  if [[ $host == 53 && $pp == 4 && $transport == gloo ]] &&
+  if [[ $host == 53 && ($pp == 4 || $cann_profile == true) && $transport == gloo ]] &&
       ! command -v npu-smi >/dev/null && declare -F pp4_dsmi_inventory >/dev/null; then
     pp4_dsmi_inventory
     return
@@ -116,7 +124,7 @@ device_inventory() {
 }
 
 is_idle() {
-  if [[ $host == 53 && $pp == 4 && $transport == gloo ]] &&
+  if [[ $host == 53 && ($pp == 4 || $cann_profile == true) && $transport == gloo ]] &&
       ! command -v npu-smi >/dev/null && declare -F pp4_dsmi_inventory >/dev/null; then
     grep -Fxq "PP4_DSMI_PROBE $1"
   elif [[ $host == 63 ]]; then
@@ -284,7 +292,7 @@ case "$action" in
     ;;
   pp3-info)
     [[ $pp == 3 && $mode == triple ]] || exit 2
-    if "$virtual_profile"; then
+    if "$virtual_profile" || "$cann_profile"; then
       grep -q Qwen2VLForConditionalGeneration "$model/config.json"
     else
       grep -q Qwen2ForCausalLM "$model/config.json"
@@ -295,7 +303,7 @@ case "$action" in
     if [[ $host == 55 ]]; then pp4_build_pin; fi
     ;;
   pp4-info)
-    [[ ($pp == 4 || $virtual_profile == true) && $mode == pair ]] || exit 2
+    [[ ($pp == 4 || $virtual_profile == true || $cann_profile == true) && $mode == pair ]] || exit 2
     echo "PP$pp model $model"
     [[ -r "$model/config.json" ]] || { echo "Missing config.json for PP$pp" >&2; exit 3; }
     pp4_network 2>&1
@@ -326,7 +334,7 @@ case "$action" in
       echo "$host NIC=$nic speed=$(cat "/sys/class/net/$nic/speed")"
       [[ $(cat "/sys/class/net/$nic/speed") == 25000 ]]
     else
-      [[ ($pp == 4 || $virtual_profile == true) && $mode == pair && $transport == gloo ]] || exit 2
+      [[ ($pp == 4 || $virtual_profile == true || $cann_profile == true) && $mode == pair && $transport == gloo ]] || exit 2
     fi
     if [[ $host == 55 ]]; then
       rank=1
@@ -480,7 +488,7 @@ PY
       echo "CodeLlama path $model"
       grep -q LlamaForCausalLM "$model/config.json" &&
         grep -Eq '"num_hidden_layers"[[:space:]]*:[[:space:]]*48[ ,}]' "$model/config.json" || exit 3
-    elif [[ $pp == 3 && $virtual_profile == false ]]; then
+    elif [[ $pp == 3 && $virtual_profile == false && $cann_profile == false ]]; then
       grep -q Qwen2ForCausalLM "$model/config.json" || exit 3
     else
       [[ -r "$model/config.json" ]] && grep -q Qwen2VLForConditionalGeneration "$model/config.json" || exit 3
@@ -522,7 +530,7 @@ PY
     if ! is_idle "$card" <<< "$info"; then
       echo "NPU $card no longer idle"; exit 4
     fi
-    if [[ $host == 55 && $pp == 4 && $transport == gloo ]] || "$virtual_profile"; then
+    if [[ $host == 55 && $pp == 4 && $transport == gloo ]] || "$virtual_profile" || "$cann_profile"; then
       for ((vid=100+16*card; vid<=115+16*card; vid++)); do
         [[ ! -e /dev/vdavinci$vid ]] || { echo "Existing vNPU on $card"; exit 4; }
       done
@@ -531,7 +539,7 @@ PY
     opts=(--rm --name "$probe_name" --net=host --shm-size=1g
           --device "/dev/davinci$card" --device /dev/davinci_manager --device /dev/hisi_hdc)
     if [[ -c /dev/devmm_svm ]]; then opts+=(--device /dev/devmm_svm); fi
-    if [[ $host == 53 && $pp == 4 && $transport == gloo ]] &&
+    if [[ $host == 53 && ($pp == 4 || $cann_profile == true) && $transport == gloo ]] &&
         grep -Fxq "PP4_DSMI_PROBE $card" <<< "$info"; then
       opts+=(-e PP4_REQUIRE_FREE_HBM=1)
     fi
@@ -604,7 +612,23 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
     fractions=${NPU_CORE_FRACTIONS:-1/7,1/14}
     net_args=()
     active_pp=$pp
-    if "$virtual_profile"; then
+    if "$cann_profile"; then
+      [[ $action == profile && ! -f bench.conf && -z ${VNPU55:-} ]] || exit 2
+      if [[ $mode == local ]]; then
+        [[ $layers == 14,14 && $cards =~ ^[0-7],[0-7]$ &&
+           ${cards:0:1} != "${cards:2:1}" && $fractions == 1/2,1/4 ]] || exit 2
+        net_args=(--head-soc 910b --peer-soc 910b --ray-port "$((api+2500))")
+      elif [[ $mode == pair ]]; then
+        [[ $layers == 14,14 && $cards =~ ^[0-7]$ && $fractions == 1/2,1/4 ]] || exit 2
+        pp4_network
+        net_args+=(--peer "$peer_ip" --head-soc 910b --peer-soc 910b)
+      else
+        [[ $layers == 10,9,9 && $cards =~ ^[0-7]$ && $fractions == 1,1/2,1 ]] || exit 2
+        net_args=(--head-soc 910b --middle 141.147.135.53 --middle-soc 910b
+                  --peer "$peer_ip" --peer-soc 310p --ray-port "$((api+2500))"
+                  --gloo-links "192.168.23.29,192.168.23.28,192.168.24.25,192.168.24.35")
+      fi
+    elif "$virtual_profile"; then
       [[ $action == profile && $cards =~ ^[0-7]$ &&
          ! -f bench.conf && -z ${NPU_CORE_FRACTIONS:-}${VNPU55:-} ]] || exit 2
       if [[ $pp == 2 ]]; then
@@ -681,7 +705,16 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
     if [[ $mode == pair ]]; then args+=(--peer "$peer_ip"); fi
     if [[ $pp == 3 ]]; then args+=("${net_args[@]}"); fi
     if [[ $pp == 3 && $action == serve ]]; then args+=(--chat-template /work/vllm/pp3_chat.jinja); fi
-    if "$virtual_profile"; then
+    if "$cann_profile"; then
+      args=(--pp-size "$pp" --transport gloo --model "$model" --devices "$cards"
+            --name "$name" --layers "$layers" --log-dir "$dir" --head "$head_ip"
+            "${net_args[@]}" --npu-core-fractions "$fractions"
+            --simulate-hbm-bandwidth 1233.8,1233.8,1233.8 --gpu-memory-utilization 0.9
+            --block-size 128 --api-port "$api" --master-port "$master" --startup-timeout 900
+            --max-model-len 4608 --max-num-batched-tokens 4096
+            --max-num-seqs 14 --num-gpu-blocks-override 512
+            --profile-mixed --profile-mixed-chunk 0)
+    elif "$virtual_profile"; then
       args=(--pp-size "$pp" --transport gloo --model "$model" --devices "$cards"
             --name "$name" --layers "$layers" --log-dir "$dir" --head "$head_ip"
             "${net_args[@]}" --vnpu-fractions "$ratios" --create-vnpus
@@ -762,7 +795,7 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
     fi
     if [[ $action == profile ]]; then
       args+=(--profile)
-      if [[ $pp == 2 && ${PP2_MIXED:-0} != 1 ]] || "$virtual_profile"; then
+      if [[ $pp == 2 && ${PP2_MIXED:-0} != 1 && $cann_profile == false ]] || "$virtual_profile"; then
         args+=(--profile-dataset "$training")
       fi
     fi
