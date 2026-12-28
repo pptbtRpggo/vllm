@@ -352,9 +352,15 @@ def validate_options(args):
     if args.simulate_hbm_bandwidth is not None:
         ratios = args.npu_core_fractions
         physical = (
-            args.pp_size == 4
+            (
+                (args.pp_size in (2, 4)
+                 and (args.head_soc or "910b") == (args.peer_soc or "910b") == "910b")
+                or (args.pp_size == 3 and not args.two_plus_one
+                    and args.head_soc == (args.middle_soc or "910b") == "910b"
+                    and args.peer_soc == "310p"
+                    and tuple(ratios or ()) == ("1", "1/2", "1"))
+            )
             and args.transport in (None, "gloo")
-            and (args.head_soc or "910b") == args.peer_soc == "910b"
             and ratios
             and set(ratios) <= {"1", "1/2", "1/4"}
             and any(f != "1" for f in ratios)
@@ -362,7 +368,10 @@ def validate_options(args):
         if not (args.vnpu_fractions or physical) or (
             args.profile_ttft or args.profile_closed_loop
         ):
-            raise ValueError("HBM 补时需 vNPU 或 Gloo PP4 限核，服务或普通 --profile")
+            raise ValueError("HBM 补时需 vNPU 或 Gloo 限核，服务或普通 --profile")
+        if physical:
+            args.transport = "gloo"
+            args.peer_soc = args.peer_soc or "910b"
         speeds = tuple(map(float, args.simulate_hbm_bandwidth.split(",")))
         if len(speeds) != 3 or not all(math.isfinite(x) and x > 0 for x in speeds):
             raise ValueError("--simulate-hbm-bandwidth 需要三个正数，单位 GB/s")
@@ -393,7 +402,8 @@ def validate_options(args):
     elif args.middle or args.middle_soc:
         raise ValueError("--middle 和 --middle-soc 仅用于三机 PP3")
     args.head_soc = args.head_soc or ("310p" if args.pp_size == 3 else "910b")
-    if args.pp_size == 2 and args.transport != "hccl" and not args.vnpu_fractions:
+    quota = args.vnpu_fractions or args.simulate_hbm_bandwidth
+    if args.pp_size == 2 and args.transport != "hccl" and not quota:
         raise ValueError("PP2 使用原生 HCCL")
     if (args.pp_size == 4 or args.peer) and (not args.head or not args.peer):
         raise ValueError("双机模式需要 --head 和 --peer")
@@ -502,8 +512,9 @@ def validate_options(args):
     args.model = args.model.expanduser().resolve(strict=True)
     config = json.loads((args.model / "config.json").read_text())
     architecture = config.get("architectures")
-    if architecture == ["Qwen2VLForConditionalGeneration"]:
-        if args.transport != "hccl" and not args.vnpu_fractions:
+    args.language_only = architecture == ["Qwen2VLForConditionalGeneration"]
+    if args.language_only:
+        if args.transport != "hccl" and not quota:
             raise ValueError("Qwen2-VL 当前支持原生 HCCL PP")
         text = config.get("text_config") or config
         total = text.get("num_hidden_layers", config.get("num_hidden_layers"))
@@ -586,7 +597,7 @@ def make_launch(args, node_ip, python, environment, output=None):
         for stage, ratio in zip(plan["stages"], ratios, strict=True):
             if ratio != "1":
                 stage["hbm_gbps"] = [full, half if ratio == "1/2" else quarter]
-    if args.pp_size == 2 and args.vnpu_fractions:
+    if args.pp_size == 2 and args.transport == "gloo":
         plan["validation_mode"] = "gloo_pp2"
     elif args.pp_size <= 2:
         plan["validation_mode"] = f"910b_pp{args.pp_size}"
@@ -656,7 +667,7 @@ def make_launch(args, node_ip, python, environment, output=None):
             "--port",
             str(args.api_port),
         ]
-        if args.vnpu_fractions:
+        if args.vnpu_fractions or args.language_only:
             serve.append("--language-model-only")
         # Omitted options must reach vLLM as omitted, so model/platform defaults
         # remain authoritative instead of duplicating them in this launcher.
@@ -740,6 +751,8 @@ def profile_head_command(args, role):
     )
     if args.vnpu_fractions:
         environment["PROFILE_VNPU"] = "1"
+    elif args.simulate_hbm_bandwidth and args.language_only:
+        environment["PROFILE_LANGUAGE_ONLY"] = "1"
     if args.profile_dataset is not None:
         environment["PROFILE_DATASET"] = str(args.profile_dataset)
     if args.profile_mixed:

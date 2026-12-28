@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Profile CPU/Gloo or native HCCL PP, then plan a layer split.
 
-Collection admits PP4, Gloo PP3 and PP2 (native HCCL or virtual NPUs on Gloo).
+Collection admits PP4, Gloo PP3 and PP2 (native HCCL or Gloo).
 The controller writes a
 bound manifest; offline planning refuses unbound old traces. A DP result is a
 candidate under measured-cost and supplied-memory assumptions, not a measured
@@ -1709,7 +1709,10 @@ def format_serve_command(plan: PPPartitionPlan, dump_dir=None) -> str:
         "--dtype",
         scope["dtype"],
     ]
-    if any("vnpu_fraction" in stage for stage in raw["stages"]):
+    if any("vnpu_fraction" in stage for stage in raw["stages"]) or (
+        len(raw["stages"]) in (2, 3)
+        and any("hbm_gbps" in stage for stage in raw["stages"])
+    ):
         command.append("--language-model-only")
     for key in (
         "revision",

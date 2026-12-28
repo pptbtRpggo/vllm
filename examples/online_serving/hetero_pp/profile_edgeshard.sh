@@ -342,7 +342,9 @@ case "$PROFILE_TRANSPORT" in
   gloo)
     [[ -n "$RAY_ADDRESS" ]] || { echo '请设置 RAY_ADDRESS=head_IP:端口。' >&2; exit 2; }
     export RAY_ADDRESS
-    if [[ ${PROFILE_VNPU:-0} == 1 ]]; then engine_transport+=(--language-model-only); fi
+    if [[ ${PROFILE_VNPU:-0} == 1 || ${PROFILE_LANGUAGE_ONLY:-0} == 1 ]]; then
+      engine_transport+=(--language-model-only)
+    fi
     ;;
   hccl)
     [[ -n "${PROFILE_MASTER_ADDR:-}" && -n "${PROFILE_MASTER_PORT:-}" ]] ||

@@ -50,13 +50,13 @@ def host(tmp_path, *args, local="10.0.0.1"):
     )
 
 
-def launch(result, virtual=True):
+def launch(result, virtual=True, qwen=True):
     assert result.returncode == 0, result.stderr
     cmd = shlex.split(result.stdout)
     start = cmd.index("hetero-pp") + 1
     mount = next(arg for arg in cmd if ",dst=/workspace/model," in arg)
     model = mount.split(",src=")[1].split(",dst=")[0]
-    if not virtual:
+    if not qwen:
         (Path(model) / "config.json").write_text(
             json.dumps({"architectures": ["LlamaForCausalLM"], "num_hidden_layers": 48})
         )
@@ -77,7 +77,7 @@ def launch(result, virtual=True):
     )
     assert run.returncode == 0, run.stderr
     data = json.loads(run.stdout)
-    plan = PipelinePlan.from_dict(data["plan"], 28 if virtual else 48)
+    plan = PipelinePlan.from_dict(data["plan"], 28 if qwen else 48)
     assert plan.has_vnpu is virtual and data["transport"] == "gloo"
     return cmd, data, plan
 
@@ -356,7 +356,7 @@ def test_gloo_physical_quota_and_delay(tmp_path, profile):
         args += ["--profile", "--profile-mixed"]
     plans = []
     for ip in ("10.0.0.1", "10.0.0.2"):
-        cmd, data, plan = launch(host(tmp_path, *args, local=ip), virtual=False)
+        cmd, data, plan = launch(host(tmp_path, *args, local=ip), virtual=False, qwen=False)
         assert "/dev/davinci2" in cmd and "/dev/davinci5" in cmd
         assert "vdavinci" not in str(cmd) and not plan.has_vnpu
         assert [s.npu_core_fraction for s in plan.stages] == ["1", "1", "1/2", "1/4"]
@@ -373,3 +373,35 @@ def test_gloo_physical_quota_and_delay(tmp_path, profile):
         assert delay.target_gbps == pytest.approx(1233.8 / div)
         assert delay.target_seconds(186) == pytest.approx((div - 1) / 1233.8)
         assert delay.target_seconds(187) == 0
+
+
+@pytest.mark.parametrize("topology", ["local", "pair", "triple"])
+def test_physical_qwen_gloo(tmp_path, topology):
+    triple = topology == "triple"
+    quota = "1,1/2,1" if triple else "1/2,1/4"
+    args = [
+        "--transport", "gloo", "--devices", "2,5" if topology == "local" else "2",
+        "--pp-size", "3" if triple else "2",
+        "--npu-core-fractions", quota,
+        "--simulate-hbm-bandwidth", "1233.8,1233.8,1233.8",
+        "--profile", "--profile-mixed", "--profile-mixed-chunk", "0",
+    ]
+    if topology != "local":
+        args += ["--head", "10.0.0.1", "--peer", "10.0.0.2"]
+    if triple:
+        args += ["--head-soc", "910b", "--middle", "10.0.0.3", "--peer-soc", "310p"]
+    for i in range(1, {"local": 2, "pair": 3, "triple": 4}[topology]):
+        result = host(tmp_path, *args, local=f"10.0.0.{i}")
+        cmd, data, plan = launch(result, virtual=False)
+        assert "vdavinci" not in str(cmd) and not plan.has_vnpu
+        assert plan.allows_qwen_vl_text
+        assert [s.npu_core_fraction for s in plan.stages] == quota.split(",")
+        assert [bool(s.hbm_gbps) for s in plan.stages] == (
+            [False, True, False] if triple else [True, True]
+        )
+        if i == 1:
+            env = data["profile_environment"]
+            assert env.get("PROFILE_VNPU") is None
+            assert env["PROFILE_LANGUAGE_ONLY"] == "1"
+            assert "--language-model-only" in env["PROFILE_SERVE_ARGV"]
+            assert env["PROFILE_MIXED_CHUNK"] == "0"

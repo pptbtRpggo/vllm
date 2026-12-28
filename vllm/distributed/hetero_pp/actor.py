@@ -65,7 +65,9 @@ class PipelineActor:
         cfg.parallel_config.worker_cls = worker_cls
         cfg.parallel_config.distributed_executor_backend = "ray"
         cfg.parallel_config.rank = rank
-        validate_runtime(cfg, len(plan.stages), vnpu=plan.has_vnpu)
+        validate_runtime(
+            cfg, len(plan.stages), allow_qwen_vl_text=plan.allows_qwen_vl_text
+        )
         from vllm.utils.import_utils import resolve_obj_by_qualname
 
         selected = resolve_obj_by_qualname(worker_cls)

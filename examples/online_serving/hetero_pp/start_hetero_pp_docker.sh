@@ -347,10 +347,19 @@ elif [[ -n "$vnpu_ids" || "$create_vnpus" == true ]]; then
 fi
 if [[ -n "$hbm_bandwidth" ]]; then
   if [[ -z "$vnpu_fractions" ]]; then
-    [[ "$pp_size" == 4 && "${transport:-gloo}" == gloo && "$head_soc" == 910b &&
-       "$peer_soc" == 910b && "$npu_core_fractions" =~ ^(1|1/2|1/4)(,(1|1/2|1/4)){3}$ &&
-       "$npu_core_fractions" == */* ]] ||
-      die '整卡 HBM 补时需要 910B Gloo PP4，核心比例仅支持 1、1/2、1/4'
+    [[ "${transport:-gloo}" == gloo && "$head_soc" == 910b &&
+       "$npu_core_fractions" =~ ^(1|1/2|1/4)(,(1|1/2|1/4))+$ &&
+       "$npu_core_fractions" == */* ]] || die '整卡 HBM 补时需要 Gloo 和 910B 限核'
+    IFS=, read -r -a ratios <<< "$npu_core_fractions"
+    [[ "${#ratios[@]}" == "$pp_size" ]] || die '请按 stage 数设置限核比例'
+    if [[ "$pp_size" == 3 ]]; then
+      [[ "$two_plus_one" == false && "$middle_soc" == 910b && "$peer_soc" == 310p &&
+         "$npu_core_fractions" == 1,1/2,1 ]] || die 'PP3 补时只支持中间 910B 半核'
+    else
+      peer_soc="${peer_soc:-910b}"
+      [[ "$pp_size" =~ ^(2|4)$ && "$peer_soc" == 910b ]] || die '补时需两端 910B'
+    fi
+    transport=gloo
   fi
   if ! [[ "$other_planner" == false && "$hbm_bandwidth" =~ ^[0-9]+([.][0-9]+)?(,[0-9]+([.][0-9]+)?){2}$ ]] ||
     ! awk -F, '$1>0 && $2>0 && $3>0 {ok=1} END {exit !ok}' <<< "$hbm_bandwidth"; then
@@ -361,7 +370,7 @@ fi
 single_node=false
 if [[ "$pp_size" == 1 || "$pp_size" == 2 ]]; then
   transport="${transport:-hccl}"
-  [[ "$transport" == hccl || -n "$vnpu_fractions" ]] || die "PP$pp_size 使用原生 HCCL"
+  [[ "$transport" == hccl || -n "$vnpu_fractions$hbm_bandwidth" ]] || die "PP$pp_size 使用原生 HCCL"
   if [[ -z "$peer" ]]; then single_node=true; fi
 else
   transport="${transport:-gloo}"

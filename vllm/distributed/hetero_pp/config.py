@@ -89,7 +89,7 @@ class PipelinePlan:
                 (
                     template == "1"
                     and not (
-                        mode == "910b_only"
+                        mode in ("910b_only", "gloo_pp2", "gloo_pp3")
                         and item["soc"] == "910B"
                         and str(fraction) in ("1/2", "1/4")
                     )
@@ -129,8 +129,18 @@ class PipelinePlan:
             )
         ):
             raise ValueError("vNPU requires Gloo on 910B without CANN quotas")
-        if mode == "gloo_pp2" and not virtual:
-            raise ValueError("Gloo PP2 requires a vNPU stage")
+        if not virtual and any(s.hbm_gbps for s in stages):
+            if any((s.npu_core_fraction != "1") != bool(s.hbm_gbps) for s in stages):
+                raise ValueError("each limited stage requires its own HBM rates")
+            if mode == "gloo_pp3" and (
+                [s.soc for s in stages] != ["910B", "910B", "310P"]
+                or [s.npu_core_fraction for s in stages] != ["1", "1/2", "1"]
+            ):
+                raise ValueError("expected a half-core middle stage")
+        if mode == "gloo_pp2" and not virtual and (
+            not any(s.hbm_gbps for s in stages) or any(s.soc != "910B" for s in stages)
+        ):
+            raise ValueError("Gloo PP2 requires 910B vNPU or paced CANN stages")
         if sum(s.layers for s in stages) != total_layers:
             raise ValueError("stage layers must sum to model hidden layers")
         if mode == "910b_pp1" and stages[0].soc != "910B":
@@ -196,6 +206,10 @@ class PipelinePlan:
         return any(s.vnpu_fraction != "1" for s in self.stages)
 
     @property
+    def allows_qwen_vl_text(self):
+        return self.has_vnpu or any(s.hbm_gbps for s in self.stages)
+
+    @property
     def layer_ranges(self):
         end = 0
         result = []
@@ -236,7 +250,7 @@ def worker_for_soc_name(name):
     raise ValueError(f"unsupported local ACL SoC: {name!r}")
 
 
-def validate_runtime(cfg, size, *, vnpu=False):
+def validate_runtime(cfg, size, *, allow_qwen_vl_text=False):
     p, m = cfg.parallel_config, cfg.model_config
     # The platform populates additional_config before constructing Executor.
     # Admit only the exact observed defaults, not arbitrary enabled fusions.
@@ -267,7 +281,7 @@ def validate_runtime(cfg, size, *, vnpu=False):
         "generate": m.runner_type == "generate",
         "text only": not m.is_multimodal_model
         or (
-            vnpu
+            allow_qwen_vl_text
             and m.multimodal_config.language_model_only
             and m.hf_config.architectures == ["Qwen2VLForConditionalGeneration"]
         ),

@@ -71,14 +71,15 @@ class HeteroPPExecutor(Executor):
             profile_env["VLLM_HETERO_PP_VERIFY_OVERLAP"] = "1" if verify_overlap else ""
             os.environ["VLLM_PP_LAYER_PARTITION"] = self.plan.partition
             validate_runtime(
-                self.vllm_config, len(self.plan.stages), vnpu=self.plan.has_vnpu
+                self.vllm_config, len(self.plan.stages),
+                allow_qwen_vl_text=self.plan.allows_qwen_vl_text,
             )
             architectures = self.model_config.hf_config.architectures
             if architectures not in (
                 ["LlamaForCausalLM"],
                 ["Qwen2ForCausalLM"],
             ) and not (
-                self.plan.has_vnpu
+                self.plan.allows_qwen_vl_text
                 and architectures == ["Qwen2VLForConditionalGeneration"]
             ):
                 raise ValueError(
