@@ -245,7 +245,12 @@ def mixed_shape_workload(args):
         if not args.long_prefill_token_threshold:
             # Without a per-request cap, admit the second half after the
             # first half has produced a token. Include a full prompt as well.
-            for n, size in ((1, 256), (4, 128), (2, 512), (4, 512), (6, 512), (1, 4095)):
+            # The first decode can also coincide with a small prompt or
+            # the tail of a chunk. Sample both sides of the HBM threshold.
+            for n, size in (
+                (1, 4), (1, 32), (2, 32), (4, 32), (4, 45), (4, 47),
+                (1, 256), (4, 128), (2, 512), (4, 512), (6, 512), (1, 4095),
+            ):
                 rounds.append(group([64] * n + [size] * n))
             rounds.extend([group([4096]), group([64] * 14)])
             continue
@@ -253,7 +258,12 @@ def mixed_shape_workload(args):
             short = (1, 4, 8, 16, 24, 12, 4)[long_count - 1]
             if repeat:
                 short = (16, 24, 12, 4, 8, 1, 16)[long_count - 1]
-            rounds.append(group([32] * short + [4096] * long_count))
+            # Keep full prompts on the first pass. On the second pass
+            # pair decoders with a short final chunk instead of sampling
+            # only multiples of 512 prefill tokens in mixed batches.
+            tail = (1, 20, 28, 31, 37, 43, 57)[long_count - 1]
+            prompt = 512 + tail if repeat else 4096
+            rounds.append(group([32] * short + [prompt] * long_count))
         rounds.append(group([64] * 32))
         rounds.append(group([32] * 8 + [4096] * 8))
     return ProfileWorkload(

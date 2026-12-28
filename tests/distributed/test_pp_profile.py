@@ -47,12 +47,23 @@ def test_mixed_shape_workload_uses_short_and_chunked_prompts():
     assert work.staggered and work.mixed_chunk_size == 512
     shapes = [[len(p["prompt_token_ids"]) for p in r] for r in work.iteration_prompts]
     assert [512] * 8 in shapes
+    assert len(shapes) == 34
     assert any(4096 in s and 32 in s for s in shapes)
+    assert any(513 in s and 32 in s for s in shapes)
+    # After one 512-token chunk, each short request contributes a decode.
+    small = [s for s in shapes if 512 < max(s) < 1024]
+    assert len(small) == 7
+    mixed = [sum(1 if n == 32 else n - 512 for n in s) for s in small]
+    assert min(mixed) < 32 and max(mixed) > 384
     assert max(map(len, shapes)) <= args.max_num_seqs
     args.max_num_seqs = 14
     args.long_prefill_token_threshold = 0
     local = profile.mixed_shape_workload(args)
     assert local.mixed_chunk_size == 0
+    assert any(
+        [len(p["prompt_token_ids"]) for p in group] == [64, 4]
+        for group in local.iteration_prompts
+    )
     assert max(map(len, local.iteration_prompts)) == 14
     assert any(len(r[0]["prompt_token_ids"]) == 4096 for r in local.iteration_prompts)
     args.max_num_batched_tokens = 2048
