@@ -1315,3 +1315,37 @@ def test_pp4_rpc_diagnostics_preserve_failure_and_cleanup(capsys):
     obj._kill_owned.assert_called_once()
     with pytest.raises(ValueError, match="Unknown PP4 RPC"):
         v.pp4_rpc_diagnostics(result)
+
+
+def test_distributed_vnpu_only_profiles_pinned_idle_cards(monkeypatch):
+    params = dict(
+        action="vlm_edgeshard", topology="pair", stage="profile",
+        source_sha256="0" * 64, vnpu_nodes={"53": 5, "55": 5},
+    )
+    job = dict(id="job-plan-vnpu-pair", commit="a" * 40, parameters=params)
+    assert v.validate_job(job) == params
+    for patch in (
+        dict(stage="matrix"), dict(vnpu_nodes={"53": 0}),
+        dict(vnpu_nodes={"53": 3, "55": True}), dict(topology="local"),
+        dict(vnpu_nodes={"53": 7, "55": 8}), dict(core_fractions="1/7,1/14"),
+    ):
+        with pytest.raises(ValueError):
+            v.validate_job(dict(job, parameters=params | patch))
+
+    exp = object.__new__(v.Experiment)
+    exp.workload = params
+    exp.head, exp.devices, exp.plans = "53", {}, {}
+    monkeypatch.setattr(exp, "status", lambda *args, **kwargs: None)
+    monkeypatch.setattr(exp, "node", lambda *a: b'{"stages":[{"layers":26},{"layers":2}]}')
+    monkeypatch.setattr(exp, "archive", lambda *a: None)
+    monkeypatch.setattr(exp, "select_devices", lambda h, mode, required: required)
+
+    @contextmanager
+    def run(mode, action):
+        assert exp.devices == {"pair": {"53": "5", "55": "5"}}
+        assert action == "profile"
+        yield
+
+    monkeypatch.setattr(exp, "running", run)
+    exp.profile("pair")
+    assert exp.plans == {"pair": "26,2"}

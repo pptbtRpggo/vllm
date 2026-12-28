@@ -1037,6 +1037,20 @@ def validate_job(job):
         keys.add("source_sha256")
     elif job["commit"] != SOURCE:
         raise ValueError("Expected the installed source or an explicit source digest")
+    if "vnpu_nodes" in params:
+        cards = params["vnpu_nodes"]
+        if (
+            set(params) != keys | {"vnpu_nodes"}
+            or "source_sha256" not in params
+            or params.get("action") != "vlm_edgeshard"
+            or params.get("stage") != "profile"
+            or params.get("topology") != "pair"
+            or not isinstance(cards, dict)
+            or set(cards) != {"53", "55"}
+            or any(type(i) is not int or not 0 <= i <= 7 for i in cards.values())
+        ):
+            raise ValueError("Expected a pinned one-card-per-host vNPU profile")
+        return params
     if "vnpu55" in params and "pp4" in params:
         validate_pp4(params)
         return params
@@ -1326,6 +1340,9 @@ def updated_bundle(directory, api, job, check_cancel):
     files["node.sh"] = (
         (directory / "vlm_edge_node.sh").read_bytes().replace(b"\r\n", b"\n")
     )
+    if "vnpu_nodes" in params:
+        files["source.tar"], _ = pp4_gloo_source(files["source.tar"])
+        files["vnpu_profile"] = b"pair"
     check_cancel()
     return pack_files(files)
 
@@ -1596,7 +1613,9 @@ class Experiment:
             phase=phase,
             timestamp=time.time(),
             plans=self.plans,
-            core_fractions=None if "vnpu55" in self.workload else self.core_fractions,
+            core_fractions=(
+                None if "vnpu_fractions" in self.workload else self.core_fractions
+            ),
             recommendations=self.recommendations,
             npus=self.devices,
             head=self.head,
@@ -1866,6 +1885,10 @@ class Experiment:
                     if not valid:
                         raise ValueError("Unsupported PP2 core fractions")
                     env = f"NPU_CORE_FRACTIONS={self.core_fractions} "
+                    if "vnpu_nodes" in self.workload:
+                        if mode != "pair" or action != "profile" or split != EQUAL:
+                            raise ValueError("Unexpected dual-host vNPU execution")
+                        env = ""
                     if "vnpu55" in self.workload:
                         if self.workload.get("pp4"):
                             allowed = self.workload.get("profiled_splits")
@@ -1961,6 +1984,11 @@ class Experiment:
                     clean = False
                 raw = log.read_bytes()
                 self.publish(log.name, raw)
+                if host in self.workload.get("vnpu_nodes", {}):
+                    vid = 100 + 16 * self.workload["vnpu_nodes"][host]
+                    if f"已回收本轮 vNPU {vid}".encode() not in raw:
+                        clean = False
+                        print("Check vNPU cleanup", host, vid, flush=True)
                 if (host == "55" and "vnpu55" in self.workload
                         and (action == "serve" or self.workload.get("pp4"))):
                     for card in self.workload["vnpu55"]:
@@ -2019,7 +2047,12 @@ class Experiment:
     def profile(self, mode):
         hosts = [self.head] if mode == "local" else ["53", "55"]
         self.status(mode + "-checking")
-        if "vnpu55" in self.workload:
+        if "vnpu_nodes" in self.workload:
+            cards = self.workload["vnpu_nodes"]
+            self.devices[mode] = {
+                h: self.select_devices(h, mode, required=str(cards[h])) for h in hosts
+            }
+        elif "vnpu55" in self.workload:
             required = ",".join(map(str, self.workload["vnpu55"]))
             self.devices[mode] = {
                 self.head: self.select_devices(self.head, mode, required=required)
@@ -2754,6 +2787,13 @@ class Experiment:
             ):
                 raise ValueError("Source request does not match execution")
         self.eval_count = (resume or {}).get("eval_count", 400)
+        if source_job and "vnpu_nodes" in params:
+            self.head = "53"
+            self.workload.update(
+                vnpu_nodes=params["vnpu_nodes"], vnpu_fractions="1/2,1/4",
+                hbm_gbps=[1233.8, 1118.1, 801.8], transport="gloo",
+                token_budget=8192, max_num_seqs=16, kv_blocks=512,
+            )
         if source_job and "vnpu55" in params:
             self.head = "55"
             self.workload.update(vnpu55=params["vnpu55"], vnpu_fractions="1/2,1/4")
@@ -2853,7 +2893,8 @@ class Experiment:
                 self.pp3_preflight()
             elif self.workload.get("pp3") == "single":
                 self.prepare_qwen_inputs("local")
-            if self.workload.get("pp4"):
+            pair_vnpu = "vnpu_nodes" in self.workload and topology == "pair"
+            if self.workload.get("pp4") or pair_vnpu:
                 self.status("pair-checking-model-and-network")
                 ips = {}
                 for host in ("53", "55"):
@@ -2861,7 +2902,7 @@ class Experiment:
                     self.publish(f"pair-network-{host}.log", raw)
                     ips[host] = raw.decode().splitlines()[-1]
                 self.workload["addresses"] = ips
-                if self.workload["pp4"] == "gloo":
+                if pair_vnpu or self.workload["pp4"] == "gloo":
                     if ips != {h: f"141.147.135.{h}" for h in ("53", "55")}:
                         raise ValueError("Unexpected Ray node addresses")
                     self.status("pair-testing-gloo-interface")

@@ -229,10 +229,12 @@ if [[ $run == pp3_inventory ]]; then
     timeout 6s docker images --format '{{.Repository}}:{{.Tag}}' |
         grep -Ei 'vllm-ascend:v?0\.23' || :
     for dir in /home/models /ssd1/models; do
+        f=$dir/Qwen2-VL-7B-Instruct/config.json
+        if [[ -r "$f" ]]; then sha256sum "$f"; fi
         f=$dir/Qwen2.5-7B-Instruct/config.json
         if [[ -r "$f" ]]; then sha256sum "$f"; fi
     done
-    if [[ $node == 55 ]] && smi=$(command -v npu-smi); then
+    if [[ $node == 55 || $node == 53 ]] && smi=$(command -v npu-smi); then
         # This inventory is read-only. sudo -l checks a named command without
         # executing it. Never request credentials or dump the sudoers list.
         echo "vNPU inventory v3"

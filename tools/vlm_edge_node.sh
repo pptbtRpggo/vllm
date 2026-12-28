@@ -39,6 +39,11 @@ elif [[ -f pp4.json ]]; then
   fi
   if grep -q '"transport": "gloo"' pp4.json; then transport=gloo; fi
 fi
+virtual_profile=false
+if [[ -f vnpu_profile ]]; then
+  [[ $pp == 2 && $mode == pair && $(cat vnpu_profile) == pair ]] || exit 2
+  virtual_profile=true transport=gloo
+fi
 api=18087 master=29687
 if [[ -f pair.ports ]]; then
   read -r api master <pair.ports
@@ -284,9 +289,9 @@ case "$action" in
     if [[ $host == 55 ]]; then pp4_build_pin; fi
     ;;
   pp4-info)
-    [[ $pp == 4 && $mode == pair ]] || exit 2
-    echo "CodeLlama model $model"
-    [[ -r "$model/config.json" ]] || { echo "Missing config.json for CodeLlama" >&2; exit 3; }
+    [[ ($pp == 4 || $virtual_profile == true) && $mode == pair ]] || exit 2
+    echo "PP$pp model $model"
+    [[ -r "$model/config.json" ]] || { echo "Missing config.json for PP$pp" >&2; exit 3; }
     pp4_network 2>&1
     if [[ $transport == gloo && $host == 55 ]]; then pp4_build_pin; fi
     if [[ $host == 53 ]]; then echo "$head_ip"; else echo "$peer_ip"; fi
@@ -315,7 +320,7 @@ case "$action" in
       echo "$host NIC=$nic speed=$(cat "/sys/class/net/$nic/speed")"
       [[ $(cat "/sys/class/net/$nic/speed") == 25000 ]]
     else
-      [[ $pp == 4 && $mode == pair && $transport == gloo ]] || exit 2
+      [[ ($pp == 4 || $virtual_profile == true) && $mode == pair && $transport == gloo ]] || exit 2
     fi
     if [[ $host == 55 ]]; then
       rank=1
@@ -511,7 +516,7 @@ PY
     if ! is_idle "$card" <<< "$info"; then
       echo "NPU $card no longer idle"; exit 4
     fi
-    if [[ $host == 55 && $pp == 4 && $transport == gloo ]]; then
+    if [[ $host == 55 && $pp == 4 && $transport == gloo ]] || "$virtual_profile"; then
       for ((vid=100+16*card; vid<=115+16*card; vid++)); do
         [[ ! -e /dev/vdavinci$vid ]] || { echo "Existing vNPU on $card"; exit 4; }
       done
@@ -593,7 +598,12 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
     fractions=${NPU_CORE_FRACTIONS:-1/7,1/14}
     net_args=()
     active_pp=$pp
-    if [[ $action == serve && $mode == local && $layers == 28 ]]; then
+    if "$virtual_profile"; then
+      [[ $action == profile && $cards =~ ^[0-7]$ && $layers == 14,14 &&
+         ! -f bench.conf && -z ${NPU_CORE_FRACTIONS:-}${VNPU55:-} ]] || exit 2
+      pp4_network
+      net_args+=(--peer "$peer_ip" --head-soc 910b --peer-soc 910b)
+    elif [[ $action == serve && $mode == local && $layers == 28 ]]; then
       [[ $cards =~ ^[0-7]$ && ( ($pp == 2 && $fractions == 1/7) ||
          ($pp == 3 && $host == 55 && $fractions == 1) ) ]] || exit 2
       active_pp=1 transport=hccl
@@ -652,7 +662,15 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
     if [[ $mode == pair ]]; then args+=(--peer "$peer_ip"); fi
     if [[ $pp == 3 ]]; then args+=("${net_args[@]}"); fi
     if [[ $pp == 3 && $action == serve ]]; then args+=(--chat-template /work/vllm/pp3_chat.jinja); fi
-    if [[ -n ${VNPU55:-} ]]; then
+    if "$virtual_profile"; then
+      args=(--pp-size 2 --transport gloo --model "$model" --devices "$cards"
+            --name "$name" --layers "$layers" --log-dir "$dir" --head "$head_ip"
+            "${net_args[@]}" --vnpu-fractions 1/2,1/4 --create-vnpus
+            --simulate-hbm-bandwidth 1233.8,1118.1,801.8 --gpu-memory-utilization 0.9
+            --block-size 128 --api-port "$api" --master-port "$master" --startup-timeout 900
+            --max-model-len 4096 --max-num-batched-tokens 8192
+            --max-num-seqs 16 --num-gpu-blocks-override 512)
+    elif [[ -n ${VNPU55:-} ]]; then
       if [[ $pp == 4 ]]; then
         [[ ($action == profile || $action == serve) && $mode == pair && $transport == gloo &&
            $VNPU55 != native && $active_pp == 4 && ${cards:0:1} != "${cards:2:1}" ]] || exit 2
