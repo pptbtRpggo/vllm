@@ -96,7 +96,11 @@ def change(repo, *, item=None, cancel=None):
         app.validate_link_up(item["parameters"])
         if status.get("hccn_up") != 1 or status.get("release", {}).get("protocol") != 2:
             raise ValueError("Wait for the managed link-up worker")
-    path = "/contents/" + (app.UP_TASKS if link_up else app.TASKS)
+    release = item and item["parameters"].get("action") == "release_replica"
+    if release or (item and item["parameters"].get("action") == "service_pair"):
+        if status.get("service_pair") != 1 or status["release"]["protocol"] != 2:
+            raise ValueError("Wait for the managed replica worker")
+    path = "/contents/" + (app.UP_TASKS if link_up or release else app.TASKS)
     prior = api(repo, f"{path}?ref={app.QUEUE}", missing=True)
     spec = json.loads(app.decode_blob(prior)) if prior else {"jobs": [], "cancel": []}
     payload = {"branch": app.QUEUE}

@@ -68,6 +68,7 @@ ACTIONS = {
     "live_status",
     "hccn_links",
     "pp4_archive",
+    "service_pair",
 }
 
 
@@ -91,6 +92,20 @@ def protect(value, decrypt=False):
     finally:
         ctypes.memset(dst.data, 0, dst.size)
         ctypes.windll.kernel32.LocalFree(ctypes.c_void_p(dst.data))
+
+
+def validate_replica(params):
+    """Allow one time-limited stop, tied to a freshly inspected replica pair."""
+    if (
+        set(params) != {"action", "host", "card", "pin", "expires"}
+        or params["action"] != "release_replica"
+        or params["host"] != "55"
+        or type(params["card"]) is not int
+        or params["card"] not in (0, 1)
+        or type(params["expires"]) is not int
+        or not vlm.lower_hex(params["pin"], 64)
+    ):
+        raise ValueError("Invalid replica maintenance request")
 
 
 def validate_link_up(params):
@@ -123,6 +138,10 @@ def parse_tasks(raw):
             if job["commit"] != vlm.SOURCE:
                 raise ValueError("Link up cannot select source code")
             validate_link_up(params)
+        elif params.get("action") == "release_replica":
+            if job["commit"] != vlm.SOURCE:
+                raise ValueError("Replica maintenance cannot select source code")
+            validate_replica(params)
         elif params.get("action") == "pp4_network":
             # The test needs the actual PP4 Ray port. Run it on the serial
             # lane when no experiment owns the port, never in a query slot.
@@ -171,7 +190,8 @@ def read_managed_tasks(api, cache):
             changed = True
         entries, stops = data
         if any(
-            (j["parameters"]["action"] == "hccn_up") != (path == UP_TASKS)
+            (j["parameters"]["action"] in ("hccn_up", "release_replica"))
+            != (path == UP_TASKS)
             for j in entries
         ) or (path == UP_TASKS and stops):
             raise ValueError("Link up requires the dedicated maintenance queue")
@@ -215,6 +235,10 @@ def compatible(params, reserved):
 
 def validate_query(params):
     action = params.get("action")
+    if action == "service_pair":
+        if params != {"action": "service_pair", "host": "55"}:
+            raise ApiError("Replica check requires host 55 and no options")
+        return
     if action == "pp4_archive":
         if params != {"action": "pp4_archive", "host": "53"}:
             raise ApiError("PP4 archive scan requires host 53 and no options")
@@ -401,6 +425,9 @@ def run_job(folder, job, experiment=None):
             if job["parameters"]["action"] == "hccn_links":
                 validate_query(job["parameters"])
                 status["parameters"] = job["parameters"]
+            if job["parameters"]["action"] == "service_pair":
+                validate_query(job["parameters"])
+                status["parameters"] = job["parameters"]
             if job["parameters"]["action"] == "pp4_network":
                 status["parameters"] = job["parameters"]
             if job["parameters"]["action"] == "live_status":
@@ -428,15 +455,19 @@ def run_job(folder, job, experiment=None):
             ]
             if job["parameters"]["action"] == "recent_experiments":
                 cmd.append("-ModelPaths")
-            if job["parameters"]["action"] == "hccn_up":
-                # Never classify a port change as a concurrent read-only query.
-                params = job["parameters"]
-                validate_link_up(params)
+            params = job["parameters"]
+            if params["action"] in ("hccn_up", "release_replica"):
+                if params["action"] == "release_replica":
+                    validate_replica(params)
+                    limit = 600
+                else:
+                    validate_link_up(params)
+                    limit = 7200
                 status["parameters"] = params
                 with (folder.parent / "vlm.lock").open("a+b") as lock:
                     worker.lock_worker(lock)
-                    if not 0 < params["expires"] - time.time() <= 7200:
-                        log.write_text("Expired link request. No SSH attempted.\n")
+                    if not 0 < params["expires"] - time.time() <= limit:
+                        log.write_text("Expired maintenance request. No SSH attempted.\n")
                         raise ValueError("Invalid maintenance window")
                     code = worker.stream_handler(cmd, folder, log)
             else:
@@ -1052,6 +1083,7 @@ class Monitor:
             "source_updates": 1,
             "hccn_links": 1,
             "hccn_up": 1,
+            "service_pair": 1,
             "pp4_archive": 1,
             "pp4_network": 1,
             "plans_waiting": [

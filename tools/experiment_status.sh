@@ -119,6 +119,78 @@ vnpu53_policy() {
 }
 
 run=$1 node=$2
+# Compare a pair of independently running vLLM replicas. The fingerprint
+# covers both engines, both container starts and the operator's chosen card.
+if [[ $run == service_pair || $run == release_replica ]]; then
+    [[ $node == 55 ]] || exit 2
+    if [[ $run == service_pair ]]; then
+        [[ $# == 2 ]] || exit 2
+    else
+        [[ $# == 5 && $3 =~ ^[01]$ && $4 =~ ^[a-f0-9]{64}$ && $5 =~ ^[0-9]{10}$ ]] || exit 2
+        card=$3 expected=$4 deadline=$5
+    fi
+    scan_pair() {
+        local info rows idx pid cid all top meta parent mounts live service matches
+        info=$(timeout 10s npu-smi info </dev/null)
+        rows=$(awk -F'|' '
+            $2 ~ /^ *[0-9]+ +[0-9]+ *$/ && $3 ~ /^ *[0-9]+ *$/ {
+                gsub(/ /,"",$4); print $2+0,$3+0,$4
+            }' <<< "$info")
+        all=$(timeout 6s docker ps -q --no-trunc </dev/null)
+        eligible=yes
+        for idx in 0 1; do
+            echo "card=$idx"
+            awk -v i="$idx" '$1==i {print "process",$2,$3}' <<< "$rows"
+            pid=$(awk -v i="$idx" '$1==i {n++; if ($3 ~ /^VLLMEngineCor(e)?$/) p=$2}
+                END {if (n==1 && p) print p}' <<< "$rows")
+            [[ $pid =~ ^[1-9][0-9]*$ ]] || { eligible=no; continue; }
+            ps -p "$pid" -o pid=,ppid=,lstart=,comm= || { eligible=no; continue; }
+            matches=0
+            for cid in $all; do
+                [[ $cid =~ ^[a-f0-9]{64}$ ]] || exit 3
+                top=$(timeout 5s docker top "$cid" -eo pid,ppid,comm </dev/null) || exit 3
+                parent=$(awk -v p="$pid" '$1==p {print $2}' <<< "$top")
+                [[ -n $parent ]] || continue
+                matches=$((matches+1))
+                meta=$(timeout 5s docker inspect -f '{{.Id}} {{.Name}} {{.State.Pid}} {{.State.StartedAt}} {{.State.Running}} {{.HostConfig.AutoRemove}} {{.HostConfig.RestartPolicy.Name}}{{range .HostConfig.Devices}} {{.PathOnHost}}{{end}}' "$cid" </dev/null)
+                echo "container $meta"
+                echo "process tree (PID PPID name)"
+                head -30 <<< "$top"
+                live=$(awk 'NR==FNR {p[$1]=1;next} $2 in p {print $1,$2}' \
+                    <(printf '%s\n' "$top") - <<< "$rows")
+                echo "NPU processes in container: $live"
+                mounts=$(awk '{for(i=8;i<=NF;i++)if ($i~/^\/dev\/v?davinci[0-9]+$/)print $i}' <<< "$meta")
+                service=$(awk -v p="$parent" '$1==p {print $3}' <<< "$top")
+                if [[ $live != "$idx $pid" || $mounts != "/dev/davinci$idx" ||
+                      $meta != "$cid "* || $(awk '{print $5}' <<< "$meta") != true ||
+                      ! $service =~ ^(vllm|python[0-9.]*)$ ]]; then
+                    eligible=no
+                fi
+                ids[$idx]=$cid
+                stamps[$idx]=$(printf '%s\n' "$meta" "$idx $pid $parent" "$top" | sha256sum | cut -d' ' -f1)
+            done
+            if [[ $matches != 1 ]]; then eligible=no; fi
+        done
+        echo "independent_pair=$eligible"
+        [[ $eligible == yes ]] || exit 4
+        test "${ids[0]}" != "${ids[1]}" || exit 4
+        for idx in 0 1; do
+            pins[$idx]=$(printf '%s\n' "$idx" "${stamps[0]}" "${stamps[1]}" | sha256sum | cut -d' ' -f1)
+            echo "candidate $idx ${pins[$idx]}"
+        done
+    }
+    scan_pair
+    if [[ $run == service_pair ]]; then exit 0; fi
+    [[ $expected == "${pins[$card]}" ]] || exit 5
+    scan_pair
+    now=$(date +%s)
+    [[ $expected == "${pins[$card]}" && $deadline -gt $now && $deadline -le $((now+600)) ]] || exit 5
+    echo "Gracefully stopping confirmed replica on card $card"
+    # No forced kill, device reset, vNPU deletion, or fallback to another card.
+    timeout 65s docker stop --time -1 "${ids[$card]}" </dev/null
+    timeout 10s npu-smi info </dev/null
+    exit 0
+fi
 if [[ $run == pp3_inventory ]]; then
     [[ $# == 2 && $node =~ ^(53|55|63)$ ]] || exit 2
     echo "PP3 node=$node"

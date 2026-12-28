@@ -92,6 +92,25 @@ if ($EdgeShard) {
 
 $Job = Get-Content -LiteralPath $Request -Raw -Encoding UTF8 | ConvertFrom-Json
 switch ($Job.parameters.action) {
+    { $_ -in @("service_pair", "release_replica") } {
+        if ($Job.parameters.host -cne "55") { throw "Invalid replica host" }
+        $Op = "service_pair 55"
+        if ($Job.parameters.action -ceq "release_replica") {
+            $Card = [string]$Job.parameters.card
+            $Pin = [string]$Job.parameters.pin
+            $Until = [string]$Job.parameters.expires
+            if ($Card -cnotmatch '\A[01]\z' -or $Pin -cnotmatch '\A[a-f0-9]{64}\z' -or $Until -cnotmatch '\A[0-9]{10}\z') {
+                throw "Invalid replica request"
+            }
+            $Op = "release_replica 55 $Card $Pin $Until"
+        }
+        $Ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
+        $Login = Find-ExperimentSshTarget $Ssh "experiment-55" "141.147.135.55"
+        if (!$Login) { throw "Missing SSH login for 55" }
+        $Probe = Get-Content -LiteralPath (Join-Path $PSScriptRoot "experiment_status.sh") -Encoding ASCII
+        $Probe | & $Ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8 -o ServerAliveInterval=10 -o ServerAliveCountMax=2 $Login "tr -d '\015' | timeout 150s bash -s -- $Op"
+        exit $LASTEXITCODE
+    }
     "pp4_network" {
         $Ssh = (Get-Command ssh.exe -ErrorAction Stop).Source
         $HeadLogin = Find-ExperimentSshTarget $Ssh "experiment-head" "141.147.135.53"
