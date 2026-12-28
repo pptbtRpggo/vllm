@@ -72,10 +72,14 @@ if ($EdgeShard) {
     }
     $HeadLogin = "unused"
     $PeerLogin = "unused"
-    if (!$Plan -or $Plan.local_host -ne "55") {
+    # A local full-card profile can only target 55, even on older queued plans.
+    $Local55 = $Plan -and $Plan.topology -eq "local" -and (
+        $Plan.local_host -eq "55" -or $null -ne $Plan.cann_nodes
+    )
+    if (!$Local55) {
         $HeadLogin = Find-ExperimentSshTarget $Ssh "experiment-head" "141.147.135.53"
     }
-    if (!$Plan -or $Plan.topology -ne "local" -or $Plan.local_host -eq "55") {
+    if (!$Plan -or $Plan.topology -ne "local" -or $Local55) {
         $PeerLogin = Find-ExperimentSshTarget $Ssh "experiment-55" "141.147.135.55"
     }
     if (!$HeadLogin -or !$PeerLogin) { throw "Missing SSH login for 53 or 55" }

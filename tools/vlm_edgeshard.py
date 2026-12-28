@@ -1055,6 +1055,10 @@ def validate_job(job):
         cards = params["cann_nodes"]
         mode = params.get("topology")
         nodes = {"local": {"55"}, "pair": {"53", "55"}, "triple": set(PP3_HOSTS)}
+        if "local_host" in params:
+            if mode != "local" or params["local_host"] != "55":
+                raise ValueError("Physical local Qwen profiling runs on 55")
+            keys.add("local_host")
         if (
             set(params) != keys | {"cann_nodes"}
             or "source_sha256" not in params

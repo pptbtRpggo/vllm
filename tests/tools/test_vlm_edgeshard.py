@@ -1431,3 +1431,12 @@ def test_physical_qwen_profiles(mode, candidates):
     ]:
         with pytest.raises(ValueError):
             v.validate_job(dict(j, parameters={**p, **bad}))
+
+    with pytest.raises(ValueError):
+        v.validate_job(dict(j, parameters={**p, "local_host": "53"}))
+    explicit = dict(j, parameters={**p, "local_host": "55"})
+    if mode == "local":
+        assert v.validate_job(explicit)["local_host"] == "55"
+    else:
+        with pytest.raises(ValueError):
+            v.validate_job(explicit)
