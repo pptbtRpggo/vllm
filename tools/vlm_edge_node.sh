@@ -493,7 +493,15 @@ PY
     # check misses TIME_WAIT left behind by the previous service.
     [[ $host == "$head" ]] || exit 2
     filter="sport = :$api"
-    if [[ $mode != local ]]; then filter+=" or sport = :$master"; fi
+    if [[ $mode != local ]]; then
+      filter+=" or sport = :$master"
+      # The Gloo launcher also binds a separate Ray GCS port. It can
+      # outlive the API socket when a second cut reuses the same lane.
+      if [[ $transport == gloo ]]; then filter+=" or sport = :$((api+2500))"; fi
+    elif "$slo"; then
+      # The local vNPU launcher passes --ray-port "$master".
+      filter+=" or sport = :$master"
+    fi
     for ((i=0; i<=40; i++)); do
       sockets=$(ss -H -tan "$filter")
       [[ -n "$sockets" ]] || exit 0

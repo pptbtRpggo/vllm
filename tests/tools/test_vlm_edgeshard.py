@@ -572,6 +572,17 @@ def test_port_drain_distinguishes_wait_from_permanent_conflict(tmp_path, mode):
     assert len(calls) == 2
     assert all("-tan" in call and ":18087" in call for call in calls)
     assert (":29687" in calls[0]) == (mode == "pair")
+    (work / "pair.ports").write_text("18187 29787\n")
+    if mode == "pair":
+        (work / "pp4.json").write_text(json.dumps({"transport": "gloo"}))
+    else:
+        (work / "bench.conf").touch()
+        (work / "slo_qwen").write_text("local")
+        cmd[-2] = "55"
+    subprocess.run(cmd, cwd=work, env=env, timeout=10, check=True)
+    last = (work / "calls").read_text().splitlines()[-1]
+    assert ":18187" in last and ":29787" in last
+    assert (":20687" in last) == (mode == "pair")
     (work / "busy").touch()
     rc = subprocess.run(cmd, cwd=work, env=env, timeout=10).returncode
     assert rc == 5
