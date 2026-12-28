@@ -566,7 +566,10 @@ def validate_pp4(params):
     transport = cfg["transport"]
     eos = "max_output_tokens" in cfg
     serving = "vnpu55" in params and "measure_only" in params
-    compact = serving and params.get("token_budget") == 4096
+    mixed = (
+        "vnpu55" in params and not serving and params.get("token_budget") == 4096
+    )
+    compact = mixed or (serving and params.get("token_budget") == 4096)
     uniform = serving and params.get("token_budget") == 8192
     if eos:
         if (
@@ -591,9 +594,10 @@ def validate_pp4(params):
         ):
             raise ValueError("Invalid PP4 continuation")
     trial = params["length_trial"]
-    if serving:
+    if serving or mixed:
         if (
             not isinstance(trial, dict)
+            or (mixed and (trial.get("chunk"), cfg.get("max_output_tokens")) != (512, 180))
             or type(trial.get("chunk")) is not int
             or not 0 <= trial["chunk"] <= 4096
             or (uniform and trial["chunk"] != 4096)
@@ -1422,6 +1426,11 @@ def read_pp4(archive, transport, addresses, *, pp3_uniform=None, vnpu_plan=None)
     cut = [s["layers"] for s in stages]
     ips = [addresses[h] for h in nodes]
     reports = meta["startup_reports"]
+    mixed = vnpu_plan is not None and vnpu_plan.get("token_budget") == 4096
+    if mixed:
+        limits["max_num_batched_tokens"] = 4096
+        if work.get("mixed_chunk_size") != 512 or not work.get("staggered"):
+            raise ValueError("Missing wide mixed Gloo profile")
     if vnpu_plan is not None:
         uniform = list(map(int, vnpu_plan["vnpu_baseline"].split(",")))
         cores = "1,1,1,1"
@@ -1445,8 +1454,9 @@ def read_pp4(archive, transport, addresses, *, pp3_uniform=None, vnpu_plan=None)
         or meta["transport"] != {"hccl": "native_hccl", "gloo": "cpu_gloo"}[transport]
         or any(cfg[k] != value for k, value in limits.items())
         or cfg["enable_prefix_caching"] is not False
-        or work["max_tokens"] != 1
-        or sum(map(len, work["iteration_prompts"])) != 64
+        or work["max_tokens"] != (6 if mixed else 1)
+        or (not mixed and sum(map(len, work["iteration_prompts"])) != 64)
+        or (mixed and len(work["iteration_prompts"]) != 34)
         or sum(map(len, work["warmup_iteration_prompts"])) != 32
         or [s["layers"] for s in observed] != uniform
         or any(

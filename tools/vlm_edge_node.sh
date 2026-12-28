@@ -640,7 +640,7 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
       [[ $mode == pair && $cards =~ ^[0-7],[0-7]$ && $layers =~ ^[0-9]+(,[0-9]+){3}$ ]]
       if [[ -n ${VNPU55:-} ]]; then
         [[ $transport == gloo && $context == 4608 &&
-           ($budget == 16384 || (($budget == 4096 || $budget == 8192) && $action == serve)) ]] || exit 2
+           ($budget == 16384 || $budget == 4096 || ($budget == 8192 && $action == serve)) ]] || exit 2
         case "$action:$layers" in
           profile:16,16,11,5|profile:17,16,11,4|profile:17,17,10,4) ;;
           serve:17,16,11,4|serve:18,17,9,4|serve:21,25,1,1) ;;
@@ -698,6 +698,7 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
               --max-model-len "$context" --max-num-batched-tokens "$budget")
         if [[ $action == profile ]]; then
           args+=(--max-num-seqs 42 --num-gpu-blocks-override 1536)
+          if [[ $budget == 4096 ]]; then args+=(--profile-mixed); fi
         else
           # Size the serving cache against actual stage memory, like PP2.
           args+=(--max-num-seqs 96)
