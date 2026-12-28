@@ -1086,6 +1086,10 @@ def validate_job(job):
         return params
     if "vnpu_nodes" in params:
         cards = params["vnpu_nodes"]
+        if "mixed_profile" in params:
+            if params["mixed_profile"] is not True or "recover_peer" in params:
+                raise ValueError("Expected a new mixed vNPU profile")
+            keys.add("mixed_profile")
         if "recover_peer" in params:
             old = params["recover_peer"]
             if (
@@ -2025,7 +2029,7 @@ class Experiment:
                         expected = {"pair": EQUAL, "triple": "10,9,9"}
                         if action != "profile" or expected.get(mode) != split:
                             raise ValueError("Unexpected dual-host vNPU execution")
-                        env = ""
+                        env = "PP2_MIXED=1 " if self.workload.get("mixed_profile") else ""
                     if "vnpu55" in self.workload:
                         if self.workload.get("pp4"):
                             allowed = self.workload.get("profiled_splits")
@@ -3030,6 +3034,12 @@ class Experiment:
                 hbm_gbps=[1233.8, 1118.1, 801.8], transport="gloo",
                 token_budget=8192, max_num_seqs=16, kv_blocks=512,
             )
+            if params.get("mixed_profile"):
+                self.workload.update(
+                    mixed_profile=True, token_budget=4096, max_num_seqs=14,
+                    profile_max_num_seqs=14, long_prefill_token_threshold=0,
+                    max_model_len=4608,
+                )
         if source_job and params.get("cann_hbm"):
             self.workload.update(cann_hbm=True, hbm_gbps=params["hbm_gbps"],
                                  profile_max_num_seqs=42)

@@ -1357,6 +1357,13 @@ def test_distributed_vnpu_only_profiles_pinned_idle_cards(monkeypatch):
     )
     job = dict(id="job-plan-vnpu-pair", commit="a" * 40, parameters=params)
     assert v.validate_job(job) == params
+    mixed = dict(params, mixed_profile=True)
+    assert v.validate_job(dict(job, parameters=mixed)) == mixed
+    for invalid in (1, False, "true"):
+        with pytest.raises(ValueError):
+            v.validate_job(dict(job, parameters=dict(params, mixed_profile=invalid)))
+    with pytest.raises(ValueError):
+        v.validate_job(dict(job, parameters=dict(mixed, recover_peer="job-plan-old")))
     for patch in (
         dict(stage="matrix"), dict(vnpu_nodes={"53": 0}),
         dict(vnpu_nodes={"53": 3, "55": True}), dict(topology="local"),
@@ -1419,6 +1426,13 @@ def test_vnpu_triple_profile_only():
     )
     job = dict(id="job-plan-vnpu-triple", commit="a" * 40, parameters=params)
     assert v.validate_job(job) == params
+    mixed = dict(params, mixed_profile=True)
+    assert v.validate_job(dict(job, parameters=mixed)) == mixed
+    for invalid in (1, False, "true"):
+        with pytest.raises(ValueError):
+            v.validate_job(dict(job, parameters=dict(params, mixed_profile=invalid)))
+    with pytest.raises(ValueError):
+        v.validate_job(dict(job, parameters=dict(mixed, recover_peer="job-plan-old")))
     for patch in (dict(stage="matrix"), dict(vnpu_nodes={"53": 5, "55": 5}),
                   dict(recover_peer="job-plan-previous-001")):
         with pytest.raises(ValueError):

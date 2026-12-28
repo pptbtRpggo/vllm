@@ -720,8 +720,13 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
             "${net_args[@]}" --vnpu-fractions "$ratios" --create-vnpus
             --simulate-hbm-bandwidth 1233.8,1118.1,801.8 --gpu-memory-utilization 0.9
             --block-size 128 --api-port "$api" --master-port "$master" --startup-timeout 900
-            --max-model-len 4096 --max-num-batched-tokens 8192
-            --max-num-seqs 16 --num-gpu-blocks-override 512)
+            --num-gpu-blocks-override 512)
+      if [[ ${PP2_MIXED:-0} == 1 ]]; then
+        args+=(--max-model-len 4608 --max-num-batched-tokens 4096 --max-num-seqs 14
+               --profile-mixed --profile-mixed-chunk 0)
+      else
+        args+=(--max-model-len 4096 --max-num-batched-tokens 8192 --max-num-seqs 16)
+      fi
     elif [[ $pp == 4 && $fractions == 1,1,1,1/4 ]]; then
       [[ $action == profile && $layers == 12,12,12,12 && $transport == gloo &&
          ${cards:0:1} != "${cards:2:1}" ]] || exit 2
@@ -807,7 +812,8 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
     fi
     if [[ $action == profile ]]; then
       args+=(--profile)
-      if [[ $pp == 2 && ${PP2_MIXED:-0} != 1 && $cann_profile == false ]] || "$virtual_profile"; then
+      if [[ ${PP2_MIXED:-0} != 1 && $cann_profile == false ]] &&
+         { [[ $pp == 2 ]] || "$virtual_profile"; }; then
         args+=(--profile-dataset "$training")
       fi
     fi
