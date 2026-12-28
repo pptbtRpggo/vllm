@@ -231,7 +231,7 @@ def pack_files(files):
     return result.getvalue()
 
 
-def extended_rows(raw, counts=None, *, tokens=False):
+def extended_rows(raw, counts=None, *, tokens=False, shared_qwen=False):
     """Add records measured in 64-token units or exact Qwen2 text tokens."""
     lines = raw.splitlines()
     if counts is None:
@@ -248,7 +248,12 @@ def extended_rows(raw, counts=None, *, tokens=False):
         n, tail = divmod(count, 64) if tokens else (count, 0)
         if not n:
             # A short numeric header separated from the original question.
-            records.append("0" * (tail - 1) + "\n")
+            # A lone newline merges with the Qwen chat template's newline.
+            # The list marker adds one token on the pinned shared inputs.
+            if shared_qwen and tail == 1:
+                records.append("- ")
+            else:
+                records.append("0" * (tail - 1) + "\n")
         zeros, remainder = divmod(tail, n or 1)
         for i in range(n):
             width = 3 + zeros + int(i < remainder)
@@ -422,7 +427,12 @@ def workload_bundle(
                     data_addresses={"53": "192.168.23.28", "55": "192.168.23.29"},
                 )
         else:
-            sample = extended_rows(sample, length_trial["eval"], tokens=exact)
+            sample = extended_rows(
+                sample,
+                length_trial["eval"],
+                tokens=exact,
+                shared_qwen=vnpu and budget == 8192 and chunk == 4096,
+            )
             files["source.tar"], sha = pp4_chunk_source(
                 files["source.tar"], "gloo" if vnpu else "hccl", chunk
             )

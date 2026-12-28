@@ -1264,3 +1264,16 @@ def test_vnpu_pp4_measurements_preserve_sample_and_check_splits(monkeypatch):
     ):
         with pytest.raises(ValueError):
             v.validate_job(dict(job, parameters=dict(spec, **change)))
+
+
+def test_shared_qwen_single_token_padding():
+    sample = json.dumps(
+        dict(id="example", source="test", split="eval", question="Question?")
+    ).encode()
+    shared = v.extended_rows(sample, [1], tokens=True, shared_qwen=True)
+    assert json.loads(shared)["question"] == "- Question?"
+    assert json.loads(v.extended_rows(sample, [1], tokens=True))["question"] == "\nQuestion?"
+    for n in (0, 2, 65):
+        assert v.extended_rows(sample, [n], tokens=True) == v.extended_rows(
+            sample, [n], tokens=True, shared_qwen=True
+        )
