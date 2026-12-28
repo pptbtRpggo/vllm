@@ -35,11 +35,12 @@ enum Feature {
 };
 }  // namespace
 
-extern "C" int simulate_split(int n, const int* prompts, const int* outputs,
+extern "C" int simulate_split_with_sender(int n, const int* prompts, const int* outputs,
                               int concurrency, int stages, const int* layers,
                               int budget, int slots, int chunk,
                               const double* host, const double* weights,
                               const double* fixed, const double* links,
+                              const double* sender,
                               double* ttft) {
   std::vector<int> consumed(n), generated(n), running;
   std::vector<double> sent(n), arrivals(n), resource_free(2 * stages - 1);
@@ -130,7 +131,14 @@ extern "C" int simulate_split(int n, const int* prompts, const int* outputs,
           const double* link = links + 2 * (phase * (stages - 1) + rank);
           const double handoff = link[0] + link[1] * (budget - remaining);
           double& hop = resource_free[2 * rank + 1];
-          end = hop = std::max(end, hop) + handoff;
+          double begin = std::max(end, hop);
+          if (sender) {
+            begin = std::max(begin, resource_free[2 * rank + 2]);
+            const double* tx = sender + 2 * (phase * (stages - 1) + rank);
+            const double busy = tx[0] + tx[1] * (budget - remaining);
+            stage = begin + std::min(busy, handoff);
+          }
+          end = hop = begin + handoff;
         }
       }
       pipeline.push_back({end + host[4 + phase], std::move(sampled)});

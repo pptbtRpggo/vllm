@@ -109,6 +109,9 @@ Shape = tuple[tuple[int, int, int], ...]  # scheduled, preceding, prefill tokens
 class Durations:
     stages: tuple[float, ...]
     links: tuple[float, ...]
+    # For blocking Gloo, measured through work.wait(), excluding the DONE ACK.
+    # None preserves the independent-link model for other transports.
+    sender_ms: tuple[float, ...] | None = None
 
 
 @dataclass
@@ -142,7 +145,7 @@ def simulate(
     dispatch_lags: DispatchLags | None = None,
     explain_batches: bool = False,
 ) -> Simulation:
-    """Replay a workload with an active-sequence cap and independent FIFO links.
+    """Replay a workload with FIFO links and optional blocking Gloo workers.
 
     Observed (client send, scheduler admit) times and dispatch starts are
     optional diagnostic inputs. Predictions for unseen cuts must omit them.
@@ -392,6 +395,8 @@ def simulate(
             spans = cost(layers, tuple(shape))
             if len(spans.stages) != len(layers) or len(spans.links) != len(layers) - 1:
                 raise ValueError("one compute duration per stage and one per hop")
+            if spans.sender_ms is not None and len(spans.sender_ms) != len(spans.links):
+                raise ValueError("one sender duration per Gloo hop")
             finish = now + host.input_to_stage_ms
             intervals: list[tuple[float, float]] | None = (
                 [] if explain_batches else None
@@ -401,6 +406,14 @@ def simulate(
                 if not math.isfinite(ms) or ms < 0:
                     raise ValueError("resource cost must be finite and nonnegative")
                 start = max(finish, free[j])
+                if j % 2 and spans.sender_ms is not None:
+                    # recv -> execute -> send -> wait on the same worker. The
+                    # receive cannot start until the preceding send has drained.
+                    busy = spans.sender_ms[j // 2]
+                    if not math.isfinite(busy) or not 0 <= busy <= ms:
+                        raise ValueError("invalid Gloo sender duration")
+                    start = max(start, free[j + 1])
+                    free[j - 1] = start + busy
                 finish = start + ms
                 free[j] = finish
                 if intervals is not None:

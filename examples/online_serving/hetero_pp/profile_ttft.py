@@ -73,6 +73,19 @@ def fit_cost(records, *, paired=None):
             )
             if rank < len(layers) - 1:
                 hops = [measured_transfer_ms(row) for row in rows]
+                if all(row.get("transport") == "cpu_gloo" for row in rows):
+                    # The transmitter returns after the payload send. Do not
+                    # charge pre-READY stalls or waiting for DONE a second time.
+                    # Older traces only recorded the full handoff.
+                    busy = [
+                        row["send_ms"] if row.get("send_ms") is not None else hop
+                        for row, hop in zip(rows, hops, strict=True)
+                    ]
+                    stages[-1]["sender_ms"] = (
+                        _nonnegative_line(xs, busy)
+                        if min(xs) < max(xs)
+                        else (fmean(busy), 0.0)
+                    )
                 stages[-1]["handoff_ms"] = (
                     _nonnegative_line(xs, hops)
                     if min(xs) < max(xs)

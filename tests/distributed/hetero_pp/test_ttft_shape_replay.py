@@ -7,6 +7,32 @@ import pytest
 from vllm.distributed.pp_closed_loop import HostTiming, Limits, RequestSize, simulate
 
 
+def test_gloo_releases_sender_before_done_but_waits_for_receiver():
+    from examples.online_serving.hetero_pp.ttft_shape_replay import (
+        ShapeCost,
+        fast_scorer,
+    )
+
+    # One token per batch. First sender finishes at t=3, data arrives
+    # at t=6, receiver finishes at t=16. Only then can batch 2 transfer.
+    cost = ShapeCost(
+        np.zeros((2, 13)),
+        np.tile([0.99, 9.99], (3, 1)),
+        np.tile([5.0, 0.0], (3, 1, 1)),
+        sender=np.tile([2.0, 0.0], (3, 1, 1)),
+    )
+    work = [RequestSize(1, 1)] * 2
+    limits = Limits(2, 1, 2, 2)
+    host = HostTiming()
+    parts = (1, 1)
+    slow = simulate(parts, work, limits, host, cost, explain_batches=True)
+    assert slow.ttft_ms == pytest.approx([16, 31])
+    assert slow.batches[1]["stage_intervals_ms"][0] == pytest.approx((3, 4))
+    fast = fast_scorer(cost, work, limits, host)
+    if fast is not None:
+        assert fast(parts) == pytest.approx(slow.ttft_ms)
+
+
 @pytest.mark.parametrize("variable", [False, True])
 def test_compiled_replay_tracks_each_request_under_sequence_and_token_limits(variable):
     from examples.online_serving.hetero_pp.ttft_shape_replay import (

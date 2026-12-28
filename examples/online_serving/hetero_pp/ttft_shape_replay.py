@@ -74,12 +74,20 @@ class ShapeCost:
     weights: np.ndarray
     fixed: np.ndarray
     links: np.ndarray
+    sender: np.ndarray | None = None
 
     def __post_init__(self):
         # The C ABI receives flat buffers without dimension metadata.
         self.weights = np.ascontiguousarray(self.weights, dtype=np.float64)
         self.fixed = np.ascontiguousarray(self.fixed, dtype=np.float64)
         self.links = np.ascontiguousarray(self.links, dtype=np.float64)
+        if self.sender is not None:
+            self.sender = np.ascontiguousarray(self.sender, dtype=np.float64)
+            if self.sender.shape != self.links.shape:
+                raise ValueError("Gloo sender costs must match handoff dimensions")
+            active = np.isfinite(self.fixed[:, 0])
+            if not np.all(np.isfinite(self.sender[active]) & (self.sender[active] >= 0)):
+                raise ValueError("invalid Gloo sender costs")
         ranks = len(self.weights)
         if (
             not ranks
@@ -97,9 +105,16 @@ class ShapeCost:
         x = features(shape)
         layer = np.maximum(0.01, self.weights @ x)
         link = self.links[phase]
+        total = x[4] + x[5]
+        hops = link[:, 0] + link[:, 1] * total
+        busy = None
+        if self.sender is not None:
+            sender = self.sender[phase]
+            busy = tuple(np.minimum(hops, sender[:, 0] + sender[:, 1] * total))
         return Durations(
             tuple(self.fixed[phase] + parts * layer),
-            tuple(link[:, 0] + link[:, 1] * (x[4] + x[5])),
+            tuple(hops),
+            busy,
         )
 
 
@@ -129,13 +144,18 @@ def fit_shape_cost(tables, stages, fits):
     count = len(stages)
     fixed = np.full((3, count), np.nan)
     links = np.full((3, count - 1, 2), np.nan)
+    sender = None
+    if any("sender_ms" in fit["stages"][0] for fit in fits.values()):
+        sender = np.full_like(links, np.nan)
     for idx, phase in enumerate(PHASES):
         if phase in fits:
             for rank, stage in enumerate(fits[phase]["stages"]):
                 fixed[idx, rank] = stage["fixed_ms"]
                 if rank + 1 < count:
                     links[idx, rank] = stage["handoff_ms"]
-    return ShapeCost(np.array(weights), fixed, links)
+                    if sender is not None:
+                        sender[idx, rank] = stage["sender_ms"]
+    return ShapeCost(np.array(weights), fixed, links, sender=sender)
 
 
 @cache
@@ -163,7 +183,7 @@ def _native_library():
                 capture_output=True,
                 timeout=90,
             )
-            func = ctypes.CDLL(str(library)).simulate_split
+            func = ctypes.CDLL(str(library)).simulate_split_with_sender
         except (OSError, subprocess.SubprocessError) as exc:
             print(f"C++ replay unavailable ({exc}); using Python replay", flush=True)
             return None
@@ -184,6 +204,7 @@ def _native_library():
         doubles,
         doubles,
         doubles,
+        ctypes.c_void_p,
         doubles,
     ]
     func.restype = integer
@@ -260,6 +281,7 @@ def fast_scorer(cost, work, limits, host):
             cost.weights,
             cost.fixed,
             cost.links,
+            None if cost.sender is None else cost.sender.ctypes.data,
             ttft,
         )
         if 10 <= code < 13:
