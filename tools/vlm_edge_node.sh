@@ -409,7 +409,14 @@ uniform = not triple and config.get("max_output_tokens") == 80
 hybrid = not triple and config.get("max_output_tokens") == 256
 if hybrid:
     frozen = json.dumps(targets, separators=(",", ":")).encode()
-    if hashlib.sha256(frozen).hexdigest() != "18da0197df630af432291530a41665469915567ee94a10202f3e136f2d95c1f7":
+    if hashlib.sha256(frozen).hexdigest() not in {
+        "18da0197df630af432291530a41665469915567ee94a10202f3e136f2d95c1f7",
+        "d2b0b07c9a4d2a1127a8a5259bd8d45746257eafaea87e2db1cd24b8eddaa0f3",
+        "0a4cc264ea4c9b54c0205033971bce86cc01afe3bbc286684a8085353624290c",
+        "2b7407219691f670d6d5a33c2ea69588f9ea018e3f710f78aced141467cfd1fc",
+        "6e2cde0292c38c96df6fab1a35284590cdccf6cb35318e39b5d89c665e6aa187",
+        "391685b9ae9f0e26c99a82aca13ea4b57c330b69de49066fba20843bcbcf3bc0",
+    }:
         raise ValueError("Unexpected hybrid input lengths")
 elif uniform:
     frozen = json.dumps(targets, separators=(",", ":")).encode()
@@ -469,10 +476,10 @@ PY
     if [[ $pp == 4 ]] && grep -Eq '"max_output_tokens": 80[,}]' pp4.json; then
       expected=75812
     elif [[ $pp == 4 ]] && grep -Eq '"max_output_tokens": 256[,}]' pp4.json; then
-      expected=121852
+      expected=0  # The worker checks the pinned total and file hash.
     fi
     awk -F '"original": |, "target": ' '{if(NF!=3) exit 3; total+=$3; short+=($2+0>$3+0); pad+=($2+0<$3+0)}
-      END{if(NR!=150 || total!=expected) exit 4; printf "{\"total\":%d,\"trimmed\":%d,\"padded\":%d,\"sha256\":\"%s\"}\n",total,short,pad,sha}' sha="$sha" expected="$expected" llama_eval.jsonl
+      END{if(NR!=150 || (expected && total!=expected)) exit 4; printf "{\"total\":%d,\"trimmed\":%d,\"padded\":%d,\"sha256\":\"%s\"}\n",total,short,pad,sha}' sha="$sha" expected="$expected" llama_eval.jsonl
     ;;
   wait-ports)
     # The launcher probes with bind() without SO_REUSEADDR. A listener-only
@@ -673,8 +680,8 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
     elif [[ $pp == 4 ]]; then
       [[ $mode == pair && $cards =~ ^[0-7],[0-7]$ && $layers =~ ^[0-9]+(,[0-9]+){3}$ ]]
       if [[ $fractions == 1,1,1,1/4 && $action == serve ]]; then
-        [[ $transport == gloo && -z ${VNPU55:-} && $budget == 4096 && $context == 8192 &&
-           ($layers == 12,12,12,12 || $layers == 18,16,9,5) ]] || exit 2
+        [[ $transport == gloo && -z ${VNPU55:-} && $budget =~ ^(1024|2048|4096|8192)$ && $context == 8192 &&
+           ($layers == 12,12,12,12 || $layers == 18,16,9,5 || $layers == 20,26,1,1) ]] || exit 2
       elif [[ $fractions == 1,1,1/2,1/4 || $fractions == 1,1,1,1/4 ]]; then
         [[ $transport == gloo && -z ${VNPU55:-} && $action == profile &&
            $layers == 12,12,12,12 && $budget == 4096 && $context == 4608 ]] || exit 2
@@ -1064,7 +1071,9 @@ PY
       [[ -z "$fixed" && $4 == split-* && $mode == pair ]] || exit 2
       policy=eos
       fixed=512
-      if [[ $budget == 8192 && $transport == gloo ]]; then
+      if [[ $transport == gloo ]] && grep -Eq '"max_output_tokens": 256[,}]' pp4.json; then
+        fixed=256
+      elif [[ $budget == 8192 && $transport == gloo ]]; then
         fixed=80
       elif [[ $budget == 4096 && $transport == gloo ]]; then
         fixed=180

@@ -1486,6 +1486,20 @@ def test_hybrid_pp4_measurement_uses_pinned_schedule(monkeypatch):
     job = dict(id="job-plan-hybrid-bench", commit="a" * 40, parameters=spec)
     assert v.validate_job(job) == spec
     v.validate_pp4(dict(spec, runs=[dict(chosen, parallel=[96])]))
+    trial2 = dict(trial, chunk=528)
+    key = v.slo_key(trial2, cfg["lengths"])
+    monkeypatch.setitem(v.SLO_TRIALS, key, (2048, 528, 22, "f" * 64, "a" * 64))
+    check = dict(spec, length_trial=trial2, token_budget=2048, runs=[
+        dict(baseline, parallel=[8, 16]), dict(chosen, parallel=[12, 24]),
+    ])
+    assert v.validate_job(dict(job, parameters=check)) == check
+    for patch in [
+        dict(token_budget=4096), dict(length_trial=dict(trial2, chunk=512)),
+        dict(scheduler_trace=True), dict(pp4=dict(cfg, lengths=[10, 12])),
+        dict(runs=[dict(baseline, parallel=[12])]),
+    ]:
+        with pytest.raises(ValueError):
+            v.validate_job(dict(job, parameters=dict(check, **patch)))
     traced = dict(spec, scheduler_trace=True, runs=[
         dict(baseline, parallel=[32]), dict(chosen, parallel=[48]),
     ])

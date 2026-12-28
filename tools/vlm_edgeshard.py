@@ -494,6 +494,9 @@ def workload_bundle(
                 files["source.tar"], sha = pp4_chunk_source(
                     files["source.tar"], pp4["transport"], chunk
                 )
+                preset = SLO_TRIALS.get(slo_key(length_trial, pp4["lengths"]))
+                if preset:
+                    metadata["slo_input"] = dict(total=preset[2], sha256=preset[3])
                 metadata.update(
                     trial_source_sha256=sha,
                     max_output_tokens=pp4["max_output_tokens"],
@@ -621,10 +624,52 @@ HYBRID_TRIAL = "0263e6a0b7f08a3ea0d28969497c6bf2431858ba8626506baa799ef7e431a592
 HYBRID_TEXT = "6c52c4390f57df18703f2d3f1dc4566459b30615ee586f9d932fe47eb6f7d2da"
 
 
+# Frozen trials. Only digests are shipped in the worker, never the requests.
+# Each entry pins the budget, prefill cap, total, CodeLlama and Qwen input digests.
+SLO_TRIALS = {
+    "b4d42a236cd65be1f8dd4bac83d05a7d2c0c888a0d41e2bb5cf1a701334f160d": (
+        2048, 528, 117558,
+        "5b33b3696ba335bdd5ca84570e6e2f9a6350425cb9831c036aeb51f70b204ffd",
+        "10ea8e0a04a406a490168446e51f2a31e22058257ed03be53ad6d713280a0a50",
+    ),
+    "1992814199c9656bdd7e4b51656c854442dc36b3c620573bfee6d268286137f0": (
+        2048, 512, 117942,
+        "e9925f1b1bb9c56be6f069cbb116c77afc795437d853923c61b2ac1e374d13f2",
+        "50a2221a537fe1ea39a69ecd2dbd59e9d471bdc62a26ae1cf86ce858d5093b35",
+    ),
+    "fa61a566335163d8f9ced49b7e0f1ad04212ad23458ab61142ef788c3877d9df": (
+        4096, 1056, 121615,
+        "20503161fe4b8feaace4792b0ebd477398906211b5b7b0d57c3a7bce51620161",
+        "445e0af89c532ae07f2b721c48e8a549a200e737b691f2635c6f465c0c20e2bc",
+    ),
+    "6804f3755d805945a0798d8d8e1f9d5c87dbd1dbe24b10759e9886a7e64f632e": (
+        1024, 256, 121252,
+        "2e558f8fe486585735d1ab200608dd5174ffed5c8077e6c24cda1ddbadd14b1d",
+        "9b1fb04f25b33f19e5b0c576d18ee8f5cfa31d839bbb2fee01ccd969b73cfb40",
+    ),
+    "c4d85a4efacaac70dc6a427d158d741e28abeeeeba394ca50bfd1ef5bfa290e5": (
+        2048, 496, 121596,
+        "9f83409ade089b2b100a2fd42d6895d1ca078fef0408042bb9382573409e2049",
+        "4216026627938cd0a5b3e7632f75774f6225a5ba7eeed71ba45c2ee64d4f4f97",
+    ),
+}
+
+
+def slo_key(trial, lengths):
+    payload = json.dumps([trial, lengths], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
 def hybrid_matrix(params):
     """Allow the frozen four-card trial and non-duplicated partial retries."""
     runs = params.get("runs")
     allowed = {(12, 12, 12, 12): {32, 64}, (18, 16, 9, 5): {48, 96}}
+    if slo_key(params["length_trial"], params["pp4"]["lengths"]) in SLO_TRIALS:
+        allowed = {
+            (12, 12, 12, 12): {8, 16, 32, 64},
+            (18, 16, 9, 5): {12, 24, 48, 96},
+            (20, 26, 1, 1): {12, 24, 48, 96},
+        }
     if "scheduler_fill_rounds" in params:
         rounds = params["scheduler_fill_rounds"]
         if (
@@ -673,8 +718,10 @@ def validate_pp4(params):
         ("vnpu55" in params or "cann_hbm" in params)
         and not serving and params.get("token_budget") == 4096
     )
-    compact = mixed or (serving and params.get("token_budget") == 4096)
-    uniform = serving and params.get("token_budget") == 8192
+    pin = slo_key(params["length_trial"], cfg["lengths"])
+    preset = SLO_TRIALS.get(pin) if hybrid_bench else None
+    compact = bool(preset) or mixed or (serving and params.get("token_budget") == 4096)
+    uniform = not preset and serving and params.get("token_budget") == 8192
     if eos:
         if (
             type(cfg["max_output_tokens"]) is not int
@@ -707,7 +754,7 @@ def validate_pp4(params):
             or (uniform and trial["chunk"] != 4096)
             or (
                 hybrid_bench
-                and (trial["chunk"], cfg.get("max_output_tokens")) != (768, 256)
+                and (trial["chunk"], cfg.get("max_output_tokens")) != (preset[1] if preset else 768, 256)
             )
             or (
                 compact and not hybrid_bench
@@ -725,7 +772,9 @@ def validate_pp4(params):
     )
     schedule = PP4_INPUT_8192 if uniform else PP4_INPUT_128 if eos else PP4_INPUT
     if hybrid_bench:
-        schedule = HYBRID_TRIAL
+        schedule = pin if preset else HYBRID_TRIAL
+        if preset and ("scheduler_trace" in params or "cann_hbm" not in params):
+            raise ValueError("Use the normal hybrid worker for pinned SLO runs")
     if (
         transport not in PP4_CORES
         or hashlib.sha256(frozen.encode()).hexdigest() != schedule
@@ -749,7 +798,7 @@ def validate_pp4(params):
         core_fractions=PP4_CORES[transport],
         fixed_output_tokens=32,
         eval_count=150,
-        token_budget=8192 if uniform else 4096 if compact else 16384,
+        token_budget=preset[0] if preset else 8192 if uniform else 4096 if compact else 16384,
         extra_input_tokens=0,
         runs=pp4_runs(transport),
         devices=devices,
@@ -2947,9 +2996,10 @@ class Experiment:
         prepared = json.loads(raw.splitlines()[-1])
         uniform = self.workload.get("max_output_tokens") == 80
         hybrid = self.workload.get("hybrid_pp4") and self.workload.get("profiled_splits")
+        expected = self.workload.get("slo_input", {})
         if (
             not lower_hex(prepared["sha256"])
-            or prepared["total"] != (121852 if hybrid else 75812 if uniform else 99011)
+            or prepared["total"] != (expected.get("total", 121852) if hybrid else 75812 if uniform else 99011)
             or ((uniform or hybrid) and prepared.get("trimmed") != 0)
         ):
             raise ValueError("Wrong CodeLlama input lengths")
@@ -2958,7 +3008,7 @@ class Experiment:
         fresh = "vnpu55" in self.workload or self.workload.get("cann_hbm")
         if fresh and self.workload.get("profiled_splits"):
             if prepared["sha256"] != (
-                HYBRID_TEXT if hybrid else PP4_TEXT_8192 if uniform else
+                expected.get("sha256", HYBRID_TEXT) if hybrid else PP4_TEXT_8192 if uniform else
                 "77ca996da9fa4e123a817e318a942cf23906faf4544bde6c96ea697e55386a68"
             ):
                 raise ValueError("Tokenized PP4 benchmark changed")
