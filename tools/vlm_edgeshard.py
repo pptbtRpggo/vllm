@@ -1393,6 +1393,9 @@ def updated_bundle(directory, api, job, check_cancel):
     if "cann_nodes" in params:
         mode = params["topology"]
         if mode != "local":
+            script = (directory / "experiment_status.sh").read_text()
+            snippet = script.split("# BEGIN PP4 DSMI\n")[1].split("# END PP4 DSMI")[0]
+            files["node.sh"] = snippet.encode() + files["node.sh"]
             files["source.tar"], _ = pp4_gloo_source(
                 files["source.tar"], triple=mode == "triple"
             )
