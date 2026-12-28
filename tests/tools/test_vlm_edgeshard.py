@@ -1486,6 +1486,13 @@ def test_hybrid_pp4_measurement_uses_pinned_schedule(monkeypatch):
     job = dict(id="job-plan-hybrid-bench", commit="a" * 40, parameters=spec)
     assert v.validate_job(job) == spec
     v.validate_pp4(dict(spec, runs=[dict(chosen, parallel=[96])]))
+    traced = dict(spec, scheduler_trace=True, runs=[
+        dict(baseline, parallel=[32]), dict(chosen, parallel=[48]),
+    ])
+    assert v.validate_job(dict(job, parameters=traced)) == traced
+    with pytest.raises(ValueError):
+        v.validate_pp4(dict(spec, scheduler_trace="true"))
+
     for change in [
         dict(runs=[dict(chosen, parallel=[64])]), dict(runs=[baseline, baseline]),
         dict(runs=[dict(chosen, layers=[17, 17, 13, 1])]),
@@ -1497,3 +1504,57 @@ def test_hybrid_pp4_measurement_uses_pinned_schedule(monkeypatch):
     ]:
         with pytest.raises(ValueError):
             v.validate_job(dict(job, parameters=dict(spec, **change)))
+
+
+def test_scheduler_trace_round_trip(tmp_path):
+    from types import SimpleNamespace
+
+    # Apply the trace to a tiny scheduler with the same patch points.
+    key = "vllm/v1/core/sched/scheduler.py"
+    fixture = b'''import time
+from contextlib import nullcontext as record_function_or_nullcontext
+class Scheduler:
+    def __init__(self):
+        self.current_step = 0
+        self.requests = {}
+        self.running, self.waiting, self.skipped_waiting = [], [], []
+    def add(self, request):
+        if request:
+            self.requests[request.request_id] = request
+    def schedule(self, scheduled_new_reqs, num_scheduled_tokens, scheduler_output):
+        self.current_step += 1
+        preempted_reqs = []
+        with record_function_or_nullcontext("schedule: update_after_schedule"):
+            pass
+        return scheduler_output
+    def finish(self, scheduler_output, model_runner_output, outputs):
+        sampled_token_ids = model_runner_output.sampled_token_ids
+        engine_core_outputs = outputs
+        self.requests.clear()
+        return engine_core_outputs
+'''
+    raw = v.canonical_source({key: ("100644", fixture)})
+    new, sha = v.pp4_scheduler_trace_source(raw)
+    assert v.source_digest(v.source_entries(new)) == sha
+    target = tmp_path / "pp4_scheduler.jsonl"
+    src = v.source_entries(new)[key][1].decode()
+    ns = {}
+    exec(src.replace('"/work/hetero_logs/start/pp4_scheduler.jsonl"', repr(str(target))), ns)
+    s = ns["Scheduler"]()
+    r = SimpleNamespace(request_id="id", num_prompt_tokens=13)
+    s.add(r)
+    reqs = {"id": 13}
+    out = s.schedule([r], reqs, object())
+    reqs.clear()
+    assert not target.exists()
+    r.new_token_ids = [9999]
+    r.finish_reason = 1
+    s.finish(out, SimpleNamespace(sampled_token_ids=[]), {0: [r]})
+    add, dispatch, done = json.loads(target.read_text())
+    assert add[2:] == ["id", 13]
+    assert dispatch[5:] == [{"id": 13}, ["id"], []]
+    assert done[1] == dispatch[1] == 1
+    assert done[-1] == [["id", 1, True]]
+    assert s._pp4_events == [] and s._pp4_steps == {}
+    with pytest.raises(ValueError):
+        v.pp4_scheduler_trace_source(new.replace(b"self.current_step = 0", b"self.current_step = 1"))

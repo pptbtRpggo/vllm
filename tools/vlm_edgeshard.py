@@ -316,6 +316,62 @@ def pp4_chunk_source(raw, transport, chunk):
     return canonical_source(entries), source_digest(entries)
 
 
+def pp4_scheduler_trace_source(raw):
+    """Instrument only the pinned PP4 replay, without changing scheduling."""
+    entries = source_entries(raw)
+    key = "vllm/v1/core/sched/scheduler.py"
+    mode, src = entries[key]
+    # Store compact host events in memory until the wave drains. No device
+    # calls, request payloads, per-step printing or synchronous file writes.
+    hooks = [
+        ("        self.current_step = 0\n", """        self._pp4_events = []
+        self._pp4_steps = {}
+""", False),
+        ("            self.requests[request.request_id] = request\n", """            self._pp4_events.append((
+                "add", time.monotonic_ns(), request.request_id, request.num_prompt_tokens
+            ))
+""", False),
+        ("        self.current_step += 1\n", """        _pp4_tick = time.monotonic_ns()
+        _pp4_queue = (len(self.waiting), len(self.running), len(self.skipped_waiting))
+""", True),
+        ('        with record_function_or_nullcontext("schedule: update_after_schedule"):\n', """        if num_scheduled_tokens:
+            self._pp4_steps[id(scheduler_output)] = self.current_step
+            self._pp4_events.append((
+                "schedule", self.current_step, _pp4_tick, time.monotonic_ns(),
+                _pp4_queue, num_scheduled_tokens.copy(),
+                [r.request_id for r in scheduled_new_reqs],
+                [r.request_id for r in preempted_reqs],
+            ))
+""", True),
+        ("        sampled_token_ids = model_runner_output.sampled_token_ids\n", """        _pp4_ready = time.monotonic_ns()
+""", True),
+        ("        return engine_core_outputs\n", """        _pp4_step = self._pp4_steps.pop(id(scheduler_output), None)
+        if _pp4_step is not None:
+            self._pp4_events.append((
+                "result", _pp4_step, _pp4_ready, time.monotonic_ns(),
+                [(o.request_id, len(o.new_token_ids), o.finish_reason is not None)
+                 for group in outputs.values() for o in group],
+            ))
+        if not self.requests and self._pp4_events:
+            import json as _pp4_json
+            with open("/work/hetero_logs/start/pp4_scheduler.jsonl",
+                      "a", encoding="utf-8") as _pp4_log:
+                _pp4_log.write(_pp4_json.dumps(
+                    self._pp4_events, separators=(",", ":")
+                ) + "\\n")
+            self._pp4_events.clear()
+""", True),
+    ]
+    for marker, snippet, before in hooks:
+        if src.count(marker.encode()) != 1:
+            raise ValueError(f"Unknown PP4 Scheduler hook: {marker.strip()}")
+        added = snippet + marker if before else marker + snippet
+        src = src.replace(marker.encode(), added.encode())
+    compile(src, key, "exec")
+    entries[key] = mode, src
+    return canonical_source(entries), source_digest(entries)
+
+
 def pp4_rpc_diagnostics(raw):
     """Log the first Ray error before a later PP future reports shutdown."""
     entries = source_entries(raw)
@@ -382,7 +438,8 @@ def pp4_gloo_source(raw, *, triple=False):
 
 
 def workload_bundle(
-    blob, budget, extra, lane=None, length_trial=None, pp4=None, pp3=None, *, vnpu=False
+    blob, budget, extra, lane=None, length_trial=None, pp4=None, pp3=None,
+    *, vnpu=False, scheduler_trace=False,
 ):
     """Prepare identical training, warmup and evaluation inputs for both hosts."""
     with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as pkg:
@@ -476,6 +533,11 @@ def workload_bundle(
         api, master = PAIR_PORTS[lane]
         files["pair.ports"] = f"{api} {master}\n".encode()
     hybrid_bench = vnpu and pp4 and pp4.get("max_output_tokens") == 256
+    if scheduler_trace:
+        if not (hybrid_bench and pp4["transport"] == "gloo" and budget == 4096):
+            raise ValueError("Scheduler trace requires the hybrid PP4 replay")
+        files["source.tar"], sha = pp4_scheduler_trace_source(files["source.tar"])
+        metadata.update(scheduler_trace=True, trial_source_sha256=sha)
     return pack_files(files), dict(
         **metadata,
         token_budget=budget,
@@ -702,6 +764,8 @@ def validate_pp4(params):
             )
             if hybrid_bench:
                 expected.update(measure_only=True, runs=hybrid_matrix(params))
+                if params.get("scheduler_trace") is True:
+                    expected["scheduler_trace"] = True
     elif "vnpu55" in params:
         cut = params.get("vnpu_baseline")
         rates = params.get("hbm_gbps")
@@ -3158,6 +3222,7 @@ class Experiment:
                     resume.get("pp4"),
                     resume.get("pp3"),
                     vnpu=("vnpu55" in self.workload or "cann_hbm" in self.workload),
+                    scheduler_trace=resume.get("scheduler_trace", False),
                 )
                 self.workload.update(metadata)
                 if "pp4" in resume and resume.get("measure_only"):
