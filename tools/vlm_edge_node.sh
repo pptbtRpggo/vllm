@@ -638,7 +638,10 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
                 --gloo-links "192.168.23.29,192.168.23.28,192.168.24.25,192.168.24.35")
     elif [[ $pp == 4 ]]; then
       [[ $mode == pair && $cards =~ ^[0-7],[0-7]$ && $layers =~ ^[0-9]+(,[0-9]+){3}$ ]]
-      if [[ -n ${VNPU55:-} ]]; then
+      if [[ $fractions == 1,1,1/2,1/4 ]]; then
+        [[ $transport == gloo && -z ${VNPU55:-} && $action == profile &&
+           $layers == 12,12,12,12 && $budget == 4096 && $context == 4608 ]] || exit 2
+      elif [[ -n ${VNPU55:-} ]]; then
         [[ $transport == gloo && $context == 4608 &&
            ($budget == 16384 || $budget == 4096 || ($budget == 8192 && $action == serve)) ]] || exit 2
         case "$action:$layers" in
@@ -686,6 +689,14 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
             --block-size 128 --api-port "$api" --master-port "$master" --startup-timeout 900
             --max-model-len 4096 --max-num-batched-tokens 8192
             --max-num-seqs 16 --num-gpu-blocks-override 512)
+    elif [[ $pp == 4 && $fractions == 1,1,1/2,1/4 ]]; then
+      args=(--pp-size 4 --transport gloo --model "$model" --devices "$cards"
+            --name "$name" --layers "$layers" --log-dir "$dir" --head "$head_ip" --peer "$peer_ip"
+            --npu-core-fractions "$fractions" --simulate-hbm-bandwidth 1233.8,1233.8,1233.8
+            --gpu-memory-utilization 0.9 --block-size 128 --api-port "$api"
+            --master-port "$master" --startup-timeout 900
+            --max-model-len "$context" --max-num-batched-tokens "$budget"
+            --max-num-seqs 42 --num-gpu-blocks-override 1536 --profile-mixed)
     elif [[ -n ${VNPU55:-} ]]; then
       if [[ $pp == 4 ]]; then
         [[ ($action == profile || $action == serve) && $mode == pair && $transport == gloo &&

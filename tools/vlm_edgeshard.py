@@ -43,6 +43,7 @@ PAIRS = {"local": [(8, 12), (16, 24)], "pair": [(8, 12), (64, 96)]}
 EQUAL = "14,14"
 DEFAULT_CORES = "1/7,1/14"
 CORE_PAIRS = (DEFAULT_CORES, "1/4,1/14", "1/6,1/14")
+CANN_PP4 = "1,1,1/2,1/4"
 PP4_CORES = {"hccl": "1,1,1/4,1/8", "gloo": "1,1,1/3,1/6"}
 PP3_HOSTS = ("55", "53", "63")
 PP3_CORES = "1,1/6,1"
@@ -567,7 +568,8 @@ def validate_pp4(params):
     eos = "max_output_tokens" in cfg
     serving = "vnpu55" in params and "measure_only" in params
     mixed = (
-        "vnpu55" in params and not serving and params.get("token_budget") == 4096
+        ("vnpu55" in params or "cann_hbm" in params)
+        and not serving and params.get("token_budget") == 4096
     )
     compact = mixed or (serving and params.get("token_budget") == 4096)
     uniform = serving and params.get("token_budget") == 8192
@@ -626,7 +628,7 @@ def validate_pp4(params):
     devices = params["devices"]
     if set(devices) != {"53", "55"} or any(
         not isinstance(ids, list)
-        or not (2 <= len(ids) <= (8 if h == "53" and "vnpu55" in params else 2))
+        or not (2 <= len(ids) <= (8 if (h == "53" and "vnpu55" in params) or "cann_hbm" in params else 2))
         or any(type(i) is not int or i not in range(8) for i in ids)
         or len(set(ids)) != len(ids)
         for h, ids in devices.items()
@@ -650,7 +652,15 @@ def validate_pp4(params):
     if eos:
         del expected["fixed_output_tokens"]
         expected["runs"] = pp4_runs(transport, [17, 17, 13, 1])
-    if "vnpu55" in params:
+    if "cann_hbm" in params:
+        if not (mixed and eos and transport == "gloo"
+                and lower_hex(params.get("source_sha256"))):
+            raise ValueError("Expected fresh full-device Gloo sampling")
+        expected.update(
+            cann_hbm=True, core_fractions=CANN_PP4, hbm_gbps=[1233.8] * 3,
+            source_sha256=params["source_sha256"], runs=[],
+        )
+    elif "vnpu55" in params:
         cut = params.get("vnpu_baseline")
         rates = params.get("hbm_gbps")
         if (
@@ -1064,7 +1074,7 @@ def validate_job(job):
         ):
             raise ValueError("Expected a pinned one-card-per-host vNPU profile")
         return params
-    if "vnpu55" in params and "pp4" in params:
+    if ("vnpu55" in params or "cann_hbm" in params) and "pp4" in params:
         validate_pp4(params)
         return params
     if "vnpu55" in params:
@@ -1435,7 +1445,23 @@ def read_pp4(archive, transport, addresses, *, pp3_uniform=None, vnpu_plan=None)
         limits["max_num_batched_tokens"] = 4096
         if work.get("mixed_chunk_size") != 512 or not work.get("staggered"):
             raise ValueError("Missing wide mixed Gloo profile")
-    if vnpu_plan is not None:
+    if vnpu_plan is not None and vnpu_plan.get("cann_hbm"):
+        cores = CANN_PP4
+        limits.update(max_num_seqs=42, num_gpu_blocks_override=1536)
+        rates = [None, None, [1233.8, 1233.8], [1233.8, 1233.8]]
+        if (
+            triple or transport != "gloo" or not mixed or len(reports) != 4
+            or any(
+                any(r.get("vnpu_fraction", "1") != "1" for r in rows)
+                or [r.get("hbm_gbps") for r in rows] != rates
+                for rows in (observed, stages, reports)
+            )
+            or [r.get("hbm_target_gbps") for r in reports[2:]] != [616.9, 308.45]
+            or [r.get("npu_core_limit", {}).get("effective") for r in reports[2:]]
+            != [dict(cube_core_num=n, vector_core_num=2*n) for n in (10, 5)]
+        ):
+            raise ValueError("Unverified PP4 CANN quotas or HBM pacing")
+    elif vnpu_plan is not None:
         uniform = list(map(int, vnpu_plan["vnpu_baseline"].split(",")))
         cores = "1,1,1,1"
         limits.update(max_num_seqs=42, num_gpu_blocks_override=1536)
@@ -1909,6 +1935,10 @@ class Experiment:
                             if self.workload.get("pp3")
                             else "1/7"
                         )
+                    if self.workload.get("cann_hbm"):
+                        valid = (mode == "pair" and action == "profile"
+                                 and split == "12,12,12,12"
+                                 and self.core_fractions == CANN_PP4)
                     if not valid:
                         raise ValueError("Unsupported PP2 core fractions")
                     env = f"NPU_CORE_FRACTIONS={self.core_fractions} "
@@ -2055,8 +2085,11 @@ class Experiment:
             ]
             self.publish("triple-inventory-63.log", info)
         cards = available if required is None else required.split(",")
-        if self.workload.get("vnpu_baseline") and host == "53" and mode == "pair":
-            self.publish("pair-inventory-53.log", info)
+        if mode == "pair" and (
+            (self.workload.get("vnpu_baseline") and host == "53")
+            or self.workload.get("cann_hbm")
+        ):
+            self.publish(f"pair-inventory-{host}.log", info)
             # Every candidate is locked by paired_cards for this experiment.
             cards = [c for c in cards if c in available]
         elif required is not None and (
@@ -2534,7 +2567,7 @@ class Experiment:
         devices = params.get("devices")
         if params.get("pair_lane"):
             with self.paired_cards(params) as selected:
-                if mode == "pair" and "vnpu_baseline" not in params:
+                if mode == "pair" and "vnpu_baseline" not in params and not params.get("cann_hbm"):
                     self.wait_pair_cards(selected)
                 return self.run_matrix(params, mode, hosts, selected)
         return self.run_matrix(params, mode, hosts, devices)
@@ -2658,8 +2691,8 @@ class Experiment:
             raise ValueError("Wrong CodeLlama input lengths")
         self.workload.update(eval_sha256=prepared["sha256"], input_stats=prepared)
         self.node("53", "pair", "wait-ports", timeout=160)
-        virtual = "vnpu55" in self.workload
-        if virtual and self.workload.get("profiled_splits"):
+        fresh = "vnpu55" in self.workload or self.workload.get("cann_hbm")
+        if fresh and self.workload.get("profiled_splits"):
             if prepared["sha256"] != (
                 PP4_TEXT_8192 if uniform else
                 "77ca996da9fa4e123a817e318a942cf23906faf4544bde6c96ea697e55386a68"
@@ -2667,7 +2700,7 @@ class Experiment:
                 raise ValueError("Tokenized PP4 benchmark changed")
             self.status("pair-pinned-measurements", runs=self.workload["matrix"])
             return self.workload["matrix"]
-        if pinned is not None and not virtual:
+        if pinned is not None and not fresh:
             # The two controls are rerun from scratch. Only the split is reused.
             self.checkpoint = pinned["checkpoint"]
             runs = (
@@ -2690,10 +2723,10 @@ class Experiment:
             self.out / f"{self.run}-pair-profile-53.tar.gz", "r:gz"
         ) as src:
             cut, self.checkpoint = read_pp4(
-                src, transport, addresses, vnpu_plan=self.workload if virtual else None
+                src, transport, addresses, vnpu_plan=self.workload if fresh else None
             )
         self.recommendations["latency"] = cut
-        runs = [] if virtual else pp4_runs(transport, cut)
+        runs = [] if fresh else pp4_runs(transport, cut)
         self.status("pair-latency-recommended", runs=runs)
         return runs
 
@@ -2874,6 +2907,9 @@ class Experiment:
                 hbm_gbps=[1233.8, 1118.1, 801.8], transport="gloo",
                 token_budget=8192, max_num_seqs=16, kv_blocks=512,
             )
+        if source_job and params.get("cann_hbm"):
+            self.workload.update(cann_hbm=True, hbm_gbps=params["hbm_gbps"],
+                                 profile_max_num_seqs=42)
         if source_job and "vnpu55" in params:
             self.head = "55"
             self.workload.update(vnpu55=params["vnpu55"], vnpu_fractions="1/2,1/4")
@@ -2941,7 +2977,7 @@ class Experiment:
                     resume.get("length_trial"),
                     resume.get("pp4"),
                     resume.get("pp3"),
-                    vnpu="vnpu55" in self.workload,
+                    vnpu=("vnpu55" in self.workload or "cann_hbm" in self.workload),
                 )
                 self.workload.update(metadata)
                 if "vnpu55" in resume and "pp4" in resume and resume.get("measure_only"):
