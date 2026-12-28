@@ -1277,3 +1277,41 @@ def test_shared_qwen_single_token_padding():
         assert v.extended_rows(sample, [n], tokens=True) == v.extended_rows(
             sample, [n], tokens=True, shared_qwen=True
         )
+
+
+def test_pp4_rpc_diagnostics_preserve_failure_and_cleanup(capsys):
+    import time
+    from contextlib import suppress
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    key = "vllm/v1/executor/hetero_pp_executor.py"
+    raw = b"""class Handler:
+    def collect(self, refs, deadline):
+        try:
+            return self.ray.get(refs, timeout=max(0, deadline - time.monotonic()))
+        except BaseException:
+            self._kill_owned()
+            raise
+"""
+    bundle = v.canonical_source({key: ("100644", raw)})
+    result, digest = v.pp4_rpc_diagnostics(bundle)
+    files = v.source_entries(result)
+    assert v.source_digest(files) == digest
+    ns = {"time": time, "suppress": suppress}
+    exec(compile(files[key][1], key, "exec"), ns)
+    obj = ns["Handler"]()
+    obj._kill_owned = Mock()
+    obj.ray = SimpleNamespace(get=Mock(return_value=[42]))
+    assert obj.collect([0], time.monotonic() + 1) == [42]
+    assert not capsys.readouterr().err
+    obj._kill_owned.assert_not_called()
+    error = RuntimeError("first RPC failed")
+    obj.ray.get.side_effect = error
+    with pytest.raises(RuntimeError) as exc:
+        obj.collect([0], time.monotonic() + 1)
+    assert exc.value is error
+    assert "first RPC failed" in capsys.readouterr().err
+    obj._kill_owned.assert_called_once()
+    with pytest.raises(ValueError, match="Unknown PP4 RPC"):
+        v.pp4_rpc_diagnostics(result)

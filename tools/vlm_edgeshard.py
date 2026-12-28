@@ -313,6 +313,27 @@ def pp4_chunk_source(raw, transport, chunk):
     return canonical_source(entries), source_digest(entries)
 
 
+def pp4_rpc_diagnostics(raw):
+    """Log the first Ray error before a later PP future reports shutdown."""
+    entries = source_entries(raw)
+    key = "vllm/v1/executor/hetero_pp_executor.py"
+    mode, executor = entries[key]
+    marker = (
+        b"            return self.ray.get(refs, timeout=max(0, deadline - time.monotonic()))\n"
+        b"        except BaseException:\n"
+    )
+    cleanup = b"            self._kill_owned()\n            raise\n"
+    if executor.count(marker + cleanup) != 1:
+        raise ValueError("Unknown PP4 RPC failure handler")
+    diagnostic = (
+        b"            with suppress(Exception):\n"
+        b"                import traceback\n"
+        b"                traceback.print_exc()\n"
+    )
+    entries[key] = (mode, executor.replace(marker, marker + diagnostic))
+    return canonical_source(entries), source_digest(entries)
+
+
 def pp4_gloo_source(raw, *, triple=False):
     """Separate Ray node identity from the Gloo data NIC in this job only."""
     entries = source_entries(raw)
@@ -421,6 +442,8 @@ def workload_bundle(
                 )
             if pp4["transport"] == "gloo":
                 files["source.tar"], sha = pp4_gloo_source(files["source.tar"])
+                if vnpu and budget == 8192 and pp4.get("max_output_tokens") == 80:
+                    files["source.tar"], sha = pp4_rpc_diagnostics(files["source.tar"])
                 metadata.update(
                     trial_source_sha256=sha,
                     data_interface="enp61s0f3",
