@@ -46,6 +46,16 @@ class PipelineActor:
             "device_id": int(ids[0]),
         }
 
+    def unthrottled_capacity(self) -> tuple[int, int]:
+        """Probe the same local device used by init_worker, before assigning a rank."""
+        import torch
+        import torch_npu  # noqa: F401
+
+        from vllm.distributed.hetero_pp.vnpu import current_cube_cores
+
+        torch.npu.set_device(0)
+        return torch.npu.mem_get_info()[1], current_cube_cores()
+
     def initialize(self, cfg, rank, plan, rendezvous):
         import ray
 

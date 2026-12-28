@@ -447,3 +447,20 @@ def test_hybrid_pp4_uses_one_virtual_device_and_one_full_card(tmp_path):
     data["plan"]["stages"][2]["npu_core_fraction"] = "1/2"
     with pytest.raises(ValueError):
         PipelinePlan.from_dict(data["plan"], 48)
+
+
+def test_hybrid_order_uses_device_capacity():
+    full = (65452113920, 20)
+    half = (30 * 2**30, 10)
+    assert vnpu.hybrid_order([full, half]) == (1, 0)
+    assert vnpu.hybrid_order([half, full]) == (0, 1)
+    for bad in (
+        [full, full],
+        [half, half],
+        [full, (15 * 2**30, 10)],
+        [full, (30 * 2**30, 5)],
+        [half, (60 * 2**30, 10)],
+        [half],
+    ):
+        with pytest.raises(RuntimeError, match="expected one"):
+            vnpu.hybrid_order(bad)

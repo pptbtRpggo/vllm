@@ -20,18 +20,41 @@ def check_capacity(fraction: str, total_bytes: int) -> None:
         )
 
 
-def read_cores(fraction: str) -> int:
-    """Read the runtime's Cube quota without writing any CANN resource limit."""
+def current_cube_cores() -> int:
+    """Read the bound device's Cube quota without writing any CANN limit."""
     import acl
 
     device, rc = acl.rt.get_device()
     if rc:
         raise RuntimeError(f"cannot read current vNPU, ACL error {rc}")
     cores, rc = acl.rt.get_device_res_limit(device, 0)
+    if rc:
+        raise RuntimeError(f"cannot read current Cube quota, ACL error {rc}")
+    return cores
+
+
+def hybrid_order(capacities: list[tuple[int, int]]) -> tuple[int, int]:
+    """Identify the 32 GiB half slice and the full 910B before CANN limiting."""
+    if len(capacities) == 2:
+        for half, full in ((0, 1), (1, 0)):
+            half_bytes, half_cores = capacities[half]
+            full_bytes, full_cores = capacities[full]
+            if (
+                half_cores == 10
+                and 24 * 2**30 <= half_bytes <= 32 * 2**30
+                and full_cores == 20
+                and 48 * 2**30 <= full_bytes <= 64 * 2**30
+            ):
+                return half, full
+    raise RuntimeError(f"expected one 32 GiB half slice and one full NPU: {capacities}")
+
+
+def read_cores(fraction: str) -> int:
+    cores = current_cube_cores()
     expected = {"1/2": 10, "1/4": 5}[fraction]
-    if rc or cores != expected:
+    if cores != expected:
         raise RuntimeError(
-            f"expected {expected} vNPU Cube cores, got {cores}, ACL status {rc}"
+            f"expected {expected} vNPU Cube cores, got {cores}"
         )
     return cores
 

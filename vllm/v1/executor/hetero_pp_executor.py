@@ -132,9 +132,29 @@ class HeteroPPExecutor(Executor):
                     raise ValueError(
                         f"Ray did not reserve {count} distinct devices on {ip}"
                     )
-                ordered.extend(
-                    w for w, _ in sorted(owned, key=lambda item: item[1]["device_id"])
-                )
+                owned.sort(key=lambda item: item[1]["device_id"])
+                local = [s for s in self.plan.stages if s.node_ip == ip]
+                if (
+                    len(local) == 2
+                    and local[0].vnpu_fraction == "1/2"
+                    and local[1].npu_core_fraction == "1/4"
+                ):
+                    # ACL can enumerate a full NPU before a vNPU even when
+                    # Docker mounts the latter at /dev/davinci0.
+                    from vllm.distributed.hetero_pp.vnpu import hybrid_order
+
+                    capacities = ray.get(
+                        [w.unthrottled_capacity.remote() for w, _ in owned],
+                        timeout=self.timeout_s,
+                    )
+                    order = hybrid_order(capacities)
+                    print(
+                        f"Hybrid NPU {ip} (bytes, Cube)={capacities}, "
+                        f"stage device IDs={[owned[i][1]['device_id'] for i in order]}",
+                        flush=True,
+                    )
+                    owned = [owned[i] for i in order]
+                ordered.extend(w for w, _ in owned)
             self.workers = ordered
             rendezvous = f"tcp://{self.plan.nodes[0]}:{get_open_port()}"
             # All initialize RPCs are submitted before waiting (group creation
