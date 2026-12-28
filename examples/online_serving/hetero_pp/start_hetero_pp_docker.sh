@@ -64,6 +64,7 @@ usage() {
   --npu-core-fractions LIST
                        每个 stage 一个核心比例，例如三机 PP3 用 1,1/2,1
   --profile           Gloo 或 HCCL：head 采集/打印统计/生成 DP，不启动 API
+  --profile-mixed      与 --profile 同用，Gloo 采集大批、混合批和解码批
   --device-selection  与 --profile 同用，按 prefill latency 联合选卡和分层
   --replan-devices DIR  用已有采样离线选卡，可附 --link-ms 0,2,3.5 和 --return-ms 0,0.2,0.3
   --profile-dataset FILE   训练 JSONL，使用原生对话模板，TTFT 输出上限默认 1024
@@ -228,6 +229,7 @@ while (($#)); do
       (($# >= 2)) && [[ -n "$2" && "$2" != --* ]] || die '--gloo-links 缺少数据 IP'
       gloo_links="$2"; shift 2 ;;
     --two-plus-one) two_plus_one=true; forward+=("$1"); shift ;;
+    --profile-mixed) forward+=("$1"); shift ;;
     --profile) profile=true; shift ;;
     --device-selection) device_selection=true; forward+=("$1"); shift ;;
     --create-vnpus) create_vnpus=true; shift ;;

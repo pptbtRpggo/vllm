@@ -167,6 +167,11 @@ def argument_parser():
         help="按客户端并发 C 做闭环 TTFT 分层（默认 P90）",
     )
     parser.add_argument(
+        "--profile-mixed",
+        action="store_true",
+        help="Gloo 宽批与混合批采集，预算 4096，每请求每步最多预填充 512 token",
+    )
+    parser.add_argument(
         "--profile-dataset",
         type=Path,
         help="含 question 的训练 JSONL，TTFT 采样时按自然 EOS 停止",
@@ -286,6 +291,14 @@ def validate_options(args):
         ):
             raise ValueError("--profile-ttft 的并发数、请求数和输出长度须为正整数")
         args.profile = True
+    if args.profile_mixed and (
+        not args.profile
+        or args.profile_ttft is not None
+        or args.profile_closed_loop
+        or args.profile_dataset
+        or args.transport != "gloo"
+    ):
+        raise ValueError("--profile-mixed 仅支持 Gloo 合成数据的普通 --profile")
     if args.device_selection and (
         not args.profile or args.profile_ttft is not None or args.profile_closed_loop
     ):
@@ -709,6 +722,8 @@ def profile_head_command(args, role):
         environment["PROFILE_VNPU"] = "1"
     if args.profile_dataset is not None:
         environment["PROFILE_DATASET"] = str(args.profile_dataset)
+    if args.profile_mixed:
+        environment["PROFILE_MIXED"] = "1"
     if args.profile_ttft is not None:
         environment["PROFILE_TTFT_CONCURRENCY"] = str(args.profile_ttft)
         environment["PROFILE_TTFT_METRIC"] = args.ttft_metric or "p90"

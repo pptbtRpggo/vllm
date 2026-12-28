@@ -33,6 +33,27 @@ def load_profile():
     return module
 
 
+def test_mixed_shape_workload_uses_short_and_chunked_prompts():
+    profile = load_profile()
+    args = NS(
+        pp_transport="gloo", skip_run=False, profile_dataset=None,
+        staggered_calibration=False, ttft_calibration=False, enable_chunked_prefill=True,
+        long_prefill_token_threshold=512, max_num_batched_tokens=4096, max_num_seqs=42,
+        max_model_len=4608, output_len=6, vocab_size=32000, seed=7,
+    )
+    work = profile.mixed_shape_workload(args)
+    assert work == profile.mixed_shape_workload(args)
+    assert sum(map(len, work.warmup_batches())) == 32
+    assert work.staggered and work.mixed_chunk_size == 512
+    shapes = [[len(p["prompt_token_ids"]) for p in r] for r in work.iteration_prompts]
+    assert [512] * 8 in shapes
+    assert any(4096 in s and 32 in s for s in shapes)
+    assert max(map(len, shapes)) <= args.max_num_seqs
+    args.max_num_batched_tokens = 2048
+    with pytest.raises(ValueError, match="invalid Gloo"):
+        profile.mixed_shape_workload(args)
+
+
 def test_closed_loop_calibration_covers_batch_widths_and_preserves_every_prompt():
     profile = load_profile()
     workload = profile.build_profile_workload(

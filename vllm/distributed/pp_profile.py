@@ -85,6 +85,7 @@ class ProfileWorkload:
     staggered: bool = False
     ttft_calibration: bool = False
     dataset_sha256: str | None = None
+    mixed_chunk_size: int | None = None
 
     def warmup_batches(self) -> list[list[dict[str, list[int]]]]:
         """Return the warmup rounds, accepting a single reusable legacy batch."""
@@ -202,6 +203,61 @@ def build_profile_workload(
         warmup_iteration_prompts=warmup,
         staggered=staggered,
         ttft_calibration=ttft_calibration,
+    )
+
+
+def mixed_shape_workload(args):
+    """Sample 512-token chunks alongside live decoders on a 4096-token budget.
+
+    Release each cohort together. Short prompts enter decode before the long
+    prompts finish, including with four in-flight PP batches. The trace, not
+    the requested cohort shape, determines the actual batch type and width.
+    """
+    if (
+        args.pp_transport != "gloo"
+        or args.skip_run
+        or args.profile_dataset
+        or args.staggered_calibration
+        or args.ttft_calibration
+        or not args.enable_chunked_prefill
+        or args.long_prefill_token_threshold != 512
+        or args.max_num_batched_tokens != 4096
+        or (args.max_num_seqs or 0) < 32
+        or (args.max_model_len or 0) < 4102
+        or args.output_len != 6
+        or args.vocab_size < 128
+    ):
+        raise ValueError("invalid Gloo mixed profiling settings")
+    rng = random.Random(args.seed or 0)
+
+    def group(sizes):
+        return [
+            {"prompt_token_ids": [rng.randrange(1, args.vocab_size) for _ in range(n)]}
+            for n in sizes
+        ]
+
+    warmup = [group([64] * 8), group([512] * 8)]
+    warmup.extend([group([64] * 6 + [4096] * 2), group([512] * 8)])
+    rounds = []
+    for repeat in range(2):
+        for tokens in (64, 192, 256, 512, 1024, 2048, 3072, 4096):
+            rounds.append(group([min(512, tokens)] * max(1, tokens // 512)))
+        for long_count in (1, 2, 3, 4, 5, 6, 7):
+            short = (1, 4, 8, 16, 24, 12, 4)[long_count - 1]
+            if repeat:
+                short = (16, 24, 12, 4, 8, 1, 16)[long_count - 1]
+            rounds.append(group([32] * short + [4096] * long_count))
+        rounds.append(group([64] * 32))
+        rounds.append(group([32] * 8 + [4096] * 8))
+    return ProfileWorkload(
+        prompts=rounds[0],
+        max_tokens=args.output_len,
+        num_iters=len(rounds),
+        num_iters_warmup=len(warmup),
+        iteration_prompts=rounds,
+        warmup_iteration_prompts=warmup,
+        staggered=True,
+        mixed_chunk_size=512,
     )
 
 
@@ -441,7 +497,7 @@ def run_traced_generate(llm: Any, workload: ProfileWorkload, *, pp_size=4):
                 prompts,
                 params,
                 i,
-                full_prefill=i in wide_rounds,
+                full_prefill=workload.mixed_chunk_size is not None or i in wide_rounds,
                 **(
                     {"observations": observations}
                     if observations is not None and not warmup
@@ -1725,6 +1781,7 @@ def add_cli_args(parser):
             "including a separate singleton for TTFT tail batches."
         ),
     )
+    parser.add_argument("--mixed-shapes", action="store_true")
     parser.add_argument("--vocab-size", type=int, default=32000)
     parser.add_argument(
         "--objective",
@@ -1771,7 +1828,9 @@ def run_from_cli_args(args):
 
         engine_args = EngineArgs.from_cli_args(args)
     workload = None
-    if getattr(args, "profile_dataset", None):
+    if getattr(args, "mixed_shapes", False):
+        workload = mixed_shape_workload(args)
+    elif getattr(args, "profile_dataset", None):
         if args.skip_run or (args.staggered_calibration and not args.ttft_calibration):
             raise ValueError("training rows require live latency or TTFT profiling")
         from transformers import AutoTokenizer
