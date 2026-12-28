@@ -756,6 +756,11 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
         args+=(--max-num-seqs 42 --num-gpu-blocks-override 1536 --profile-mixed)
       else
         args+=(--max-num-seqs 96)
+        # The 9-layer vNPU auto-reserves 3,630 blocks, leaving too little
+        # workspace for prefill. Match the measured 12-layer KV pool instead.
+        if [[ $layers == 18,16,9,5 ]]; then
+          args+=(--num-gpu-blocks-override 2062)
+        fi
       fi
     elif [[ $pp == 4 && $fractions == 1,1,1/2,1/4 ]]; then
       args=(--pp-size 4 --transport gloo --model "$model" --devices "$cards"

@@ -2999,6 +2999,9 @@ class Experiment:
                 suffix = split.replace(",", "-")
                 label = "split-" + suffix
                 self.plans[mode] = split
+                if self.workload.get("hybrid_pp4"):
+                    # Match the frozen equal-split run's 263,936 token KV pool.
+                    self.workload["kv_blocks"] = 2062 if split == "18,16,9,5" else None
                 with self.running(mode, "serve", split):
                     for width in run["parallel"]:
                         self.bench(mode, label, width)
