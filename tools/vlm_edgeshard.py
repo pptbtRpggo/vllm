@@ -44,6 +44,8 @@ EQUAL = "14,14"
 DEFAULT_CORES = "1/7,1/14"
 CORE_PAIRS = (DEFAULT_CORES, "1/4,1/14", "1/6,1/14")
 CANN_PP4 = "1,1,1/2,1/4"
+HYBRID_CORES = "1,1,1,1/4"
+HYBRID_HBM = [1233.8, 1118.1, 1233.8]
 PP4_CORES = {"hccl": "1,1,1/4,1/8", "gloo": "1,1,1/3,1/6"}
 PP3_HOSTS = ("55", "53", "63")
 PP3_CORES = "1,1/6,1"
@@ -660,6 +662,10 @@ def validate_pp4(params):
             cann_hbm=True, core_fractions=CANN_PP4, hbm_gbps=[1233.8] * 3,
             source_sha256=params["source_sha256"], runs=[],
         )
+        if params.get("hybrid_pp4") is True:
+            expected.update(
+                hybrid_pp4=True, core_fractions=HYBRID_CORES, hbm_gbps=HYBRID_HBM,
+            )
     elif "vnpu55" in params:
         cut = params.get("vnpu_baseline")
         rates = params.get("hbm_gbps")
@@ -1484,7 +1490,30 @@ def read_pp4(archive, transport, addresses, *, pp3_uniform=None, vnpu_plan=None)
         limits["max_num_batched_tokens"] = 4096
         if work.get("mixed_chunk_size") != 512 or not work.get("staggered"):
             raise ValueError("Missing wide mixed Gloo profile")
-    if vnpu_plan is not None and vnpu_plan.get("cann_hbm"):
+    if vnpu_plan is not None and vnpu_plan.get("hybrid_pp4"):
+        cores = HYBRID_CORES
+        limits.update(max_num_seqs=42, num_gpu_blocks_override=1536)
+        rates = [None, None, HYBRID_HBM[:2], [HYBRID_HBM[0], HYBRID_HBM[2]]]
+        if (
+            triple or transport != "gloo" or not mixed or len(reports) != 4
+            or not vnpu_plan.get("cann_hbm")
+            or vnpu_plan.get("hbm_gbps") != HYBRID_HBM
+            or any(
+                [r.get("vnpu_fraction", "1") for r in rows] != ["1", "1", "1/2", "1"]
+                or [r.get("hbm_gbps") for r in rows] != rates
+                for rows in (observed, stages, reports)
+            )
+            or [r.get("hbm_target_gbps") for r in reports[2:]] != [616.9, 308.45]
+            or reports[2].get("vnpu_cube_cores") != 10
+            or not 24 * 2**30 <= reports[2].get("vnpu_memory_bytes", 0) <= 32 * 2**30
+            or any(r.get("npu_core_limit") for r in reports[:3])
+            or reports[3].get("npu_core_limit", {}).get("original")
+            != {"cube_core_num": 20, "vector_core_num": 40}
+            or reports[3].get("npu_core_limit", {}).get("effective")
+            != {"cube_core_num": 5, "vector_core_num": 10}
+        ):
+            raise ValueError("Unverified hybrid PP4 template, CANN limits or HBM pacing")
+    elif vnpu_plan is not None and vnpu_plan.get("cann_hbm"):
         cores = CANN_PP4
         limits.update(max_num_seqs=42, num_gpu_blocks_override=1536)
         rates = [None, None, [1233.8, 1233.8], [1233.8, 1233.8]]
@@ -1977,7 +2006,10 @@ class Experiment:
                     if self.workload.get("cann_hbm"):
                         valid = (mode == "pair" and action == "profile"
                                  and split == "12,12,12,12"
-                                 and self.core_fractions == CANN_PP4)
+                                 and self.core_fractions == (
+                                     HYBRID_CORES if self.workload.get("hybrid_pp4")
+                                     else CANN_PP4
+                                 ))
                     if "cann_nodes" in self.workload:
                         valid = (
                             action == "profile"
@@ -2107,6 +2139,13 @@ class Experiment:
                     if f"已回收本轮 vNPU {vid}".encode() not in raw:
                         clean = False
                         print("Check vNPU cleanup", host, vid, flush=True)
+                if host == "55" and self.workload.get("hybrid_pp4"):
+                    card = int(self.devices[mode][host].split(",")[0])
+                    vid = 100 + 16 * card
+                    if (f"已回收本轮 vNPU {vid}".encode() not in raw
+                            or f"已创建并核对本轮 vNPU {vid} (vir10_3c_32g)".encode() not in raw):
+                        clean = False
+                        print("Check hybrid vNPU creation and cleanup", host, vid, flush=True)
                 if (host == "55" and "vnpu55" in self.workload
                         and (action == "serve" or self.workload.get("pp4"))):
                     for card in self.workload["vnpu55"]:
@@ -2994,6 +3033,8 @@ class Experiment:
         if source_job and params.get("cann_hbm"):
             self.workload.update(cann_hbm=True, hbm_gbps=params["hbm_gbps"],
                                  profile_max_num_seqs=42)
+            if params.get("hybrid_pp4"):
+                self.workload.update(hybrid_pp4=True, hybrid_vnpu="1,1,1/2,1")
         if source_job and "vnpu55" in params:
             self.head = "55"
             self.workload.update(vnpu55=params["vnpu55"], vnpu_fractions="1/2,1/4")

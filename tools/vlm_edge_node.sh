@@ -662,7 +662,7 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
                 --gloo-links "192.168.23.29,192.168.23.28,192.168.24.25,192.168.24.35")
     elif [[ $pp == 4 ]]; then
       [[ $mode == pair && $cards =~ ^[0-7],[0-7]$ && $layers =~ ^[0-9]+(,[0-9]+){3}$ ]]
-      if [[ $fractions == 1,1,1/2,1/4 ]]; then
+      if [[ $fractions == 1,1,1/2,1/4 || $fractions == 1,1,1,1/4 ]]; then
         [[ $transport == gloo && -z ${VNPU55:-} && $action == profile &&
            $layers == 12,12,12,12 && $budget == 4096 && $context == 4608 ]] || exit 2
       elif [[ -n ${VNPU55:-} ]]; then
@@ -722,6 +722,18 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
             --block-size 128 --api-port "$api" --master-port "$master" --startup-timeout 900
             --max-model-len 4096 --max-num-batched-tokens 8192
             --max-num-seqs 16 --num-gpu-blocks-override 512)
+    elif [[ $pp == 4 && $fractions == 1,1,1,1/4 ]]; then
+      [[ $action == profile && $layers == 12,12,12,12 && $transport == gloo &&
+         ${cards:0:1} != "${cards:2:1}" ]] || exit 2
+      # The 32 GiB template reports 30 GiB. Reserve the same KV cache and
+      # keep the profiler's safety reserve when moving from 11 to 12 layers.
+      args=(--pp-size 4 --transport gloo --model "$model" --devices "$cards"
+            --name "$name" --layers "$layers" --log-dir "$dir" --head "$head_ip" --peer "$peer_ip"
+            --vnpu-fractions 1,1,1/2,1 --create-vnpus --npu-core-fractions "$fractions"
+            --simulate-hbm-bandwidth 1233.8,1118.1,1233.8 --gpu-memory-utilization 0.95
+            --block-size 128 --api-port "$api" --master-port "$master" --startup-timeout 900
+            --max-model-len "$context" --max-num-batched-tokens "$budget"
+            --max-num-seqs 42 --num-gpu-blocks-override 1536 --profile-mixed)
     elif [[ $pp == 4 && $fractions == 1,1,1/2,1/4 ]]; then
       args=(--pp-size 4 --transport gloo --model "$model" --devices "$cards"
             --name "$name" --layers "$layers" --log-dir "$dir" --head "$head_ip" --peer "$peer_ip"

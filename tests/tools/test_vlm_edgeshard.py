@@ -1148,6 +1148,18 @@ def test_vnpu_pp4_requires_fresh_profile(monkeypatch):
     cann = dict(mixed, cann_hbm=True, core_fractions=v.CANN_PP4, hbm_gbps=[1233.8]*3)
     del cann["vnpu55"], cann["vnpu_baseline"]
     assert v.validate_job(dict(job, parameters=cann)) == cann
+    hybrid = dict(
+        cann, hybrid_pp4=True, core_fractions="1,1,1,1/4",
+        hbm_gbps=[1233.8, 1118.1, 1233.8],
+    )
+    assert v.validate_job(dict(job, parameters=hybrid)) == hybrid
+    for change in (
+        dict(hbm_gbps=[1233.8] * 3), dict(core_fractions=v.CANN_PP4),
+        dict(vnpu55=[3, 4]), dict(cann_hbm=False), dict(hybrid_pp4=False),
+        dict(runs=v.pp4_runs("gloo")), dict(measure_only=True),
+    ):
+        with pytest.raises(ValueError):
+            v.validate_job(dict(job, parameters=dict(hybrid, **change)))
     for change in (
         dict(hbm_gbps=[1233.8, 1118.1, 801.8]), dict(core_fractions="1,1,1/3,1/6"),
         dict(runs=v.pp4_runs("gloo")), dict(vnpu55=[2, 5]), dict(cann_hbm=False),
