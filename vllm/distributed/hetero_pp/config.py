@@ -118,8 +118,14 @@ class PipelinePlan:
             and [s.soc for s in stages] == ["910B", "910B", "310P"]
             and [s.vnpu_fraction for s in stages] == ["1", "1/2", "1"]
         )
+        hybrid = (
+            mode == "910b_only"
+            and [s.vnpu_fraction for s in stages] == ["1", "1", "1/2", "1"]
+            and [s.npu_core_fraction for s in stages] == ["1", "1", "1", "1/4"]
+            and [bool(s.hbm_gbps) for s in stages] == [False, False, True, True]
+        )
         if virtual and (
-            any(s.npu_core_fraction != "1" for s in stages)
+            (not hybrid and any(s.npu_core_fraction != "1" for s in stages))
             or not (
                 half_middle
                 or (
@@ -128,7 +134,7 @@ class PipelinePlan:
                 )
             )
         ):
-            raise ValueError("vNPU requires Gloo on 910B without CANN quotas")
+            raise ValueError("vNPU requires Gloo on 910B and a separate stage for CANN")
         if not virtual and any(s.hbm_gbps for s in stages):
             if any((s.npu_core_fraction != "1") != bool(s.hbm_gbps) for s in stages):
                 raise ValueError("each limited stage requires its own HBM rates")

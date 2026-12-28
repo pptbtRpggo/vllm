@@ -58,7 +58,9 @@ usage() {
   --api-port PORT      默认 8000；gloo 在 head 回环监听，hccl 在所有网卡监听
   --layers LIST        每个 stage 一个层数；双机 910B→310P 默认 18,18,6,6，其他组合均分
   --vnpu-fractions LIST   910B4-1 Gloo，按全局 stage 顺序，例如 1/2,1/4
-  --vnpu-ids LIST         已分配给自己的本机虚拟卡 ID，按 --devices 顺序
+  --vnpu-ids LIST         已分配给自己的本机虚拟卡 ID，只列虚拟卡，按 --devices 顺序
+  双机四卡混用示例：--vnpu-fractions 1,1,1/2,1 --npu-core-fractions 1,1,1,1/4
+  同时传 --simulate-hbm-bandwidth，第三项使用未限核整卡的带宽。
   --create-vnpus          仅在指定空闲整卡上创建临时实例，退出时回收
   --simulate-hbm-bandwidth FULL,HALF,QUARTER  实测 GB/s，按小批的权重读量补时
   --npu-core-fractions LIST
@@ -316,6 +318,11 @@ elif [[ -n "$middle" || -n "$middle_soc" ]]; then
   die '--middle 和 --middle-soc 仅用于三机 PP3'
 fi
 head_soc="$(normalize_soc "${head_soc:-910b}")"
+hybrid_pp4=false
+if [[ "$pp_size" == 4 && "$vnpu_fractions" == 1,1,1/2,1 &&
+      "$npu_core_fractions" == 1,1,1,1/4 && -n "$hbm_bandwidth" ]]; then
+  hybrid_pp4=true
+fi
 if [[ -n "$vnpu_fractions" ]]; then
   if [[ "$pp_size" == 3 ]]; then
     [[ "$profile" == true && "$two_plus_one" == false && "$head_soc" == 910b &&
@@ -326,13 +333,13 @@ if [[ -n "$vnpu_fractions" ]]; then
       die '双卡和四卡 vNPU 仅支持 910B'
   fi
   [[ "${transport:-gloo}" == gloo && "$debug_shell" == false &&
-     -z "$npu_core_fractions" && -n "$devices" ]] ||
-    die 'vNPU 需要 Gloo 和显式 --devices，不能叠加 CANN 限核或 --shell'
+     ( -z "$npu_core_fractions" || "$hybrid_pp4" == true ) && -n "$devices" ]] ||
+    die '请使用 Gloo、显式 --devices 和独立的 vNPU、CANN stage，不能使用 --shell'
   [[ "$vnpu_fractions" =~ ^(1|1/2|1/4)(,(1|1/2|1/4))+$ && "$vnpu_fractions" == */* ]] ||
     die '--vnpu-fractions 只接受 1、1/2、1/4，至少一个 vNPU'
   IFS=, read -r -a ratios <<< "$vnpu_fractions"
   [[ "${#ratios[@]}" == "$pp_size" ]] || die '--vnpu-fractions 需要每个 stage 一个比例'
-  if [[ "$pp_size" == 4 || -z "$peer" ]]; then
+  if [[ "$hybrid_pp4" == false && ( "$pp_size" == 4 || -z "$peer" ) ]]; then
     for ((j=0; j<pp_size; j+=2)); do
       if [[ "${ratios[j]}" == 1 && "${ratios[j+1]}" != 1 ||
             "${ratios[j]}" != 1 && "${ratios[j+1]}" == 1 ]]; then

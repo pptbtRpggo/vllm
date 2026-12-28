@@ -405,3 +405,45 @@ def test_physical_qwen_gloo(tmp_path, topology):
             assert env["PROFILE_LANGUAGE_ONLY"] == "1"
             assert "--language-model-only" in env["PROFILE_SERVE_ARGV"]
             assert env["PROFILE_MIXED_CHUNK"] == "0"
+
+
+def test_hybrid_pp4_uses_one_virtual_device_and_one_full_card(tmp_path):
+    args = [
+        "--head", "10.0.0.1", "--peer", "10.0.0.2", "--pp-size", "4",
+        "--head-soc", "910b", "--peer-soc", "910b", "--transport", "gloo",
+        "--devices", "2,5", "--layers", "12,12,12,12",
+        "--vnpu-fractions", "1,1,1/2,1", "--npu-core-fractions", "1,1,1,1/4",
+        "--simulate-hbm-bandwidth", "1233.8,1118.1,1233.8",
+        "--profile", "--profile-mixed",
+    ]
+    for ip in ("10.0.0.1", "10.0.0.2"):
+        cmd, data, plan = launch(
+            host(tmp_path, *args, "--create-vnpus", local=ip), qwen=False
+        )
+        assert [s.layers for s in plan.stages] == [12] * 4
+        assert [s.vnpu_fraction for s in plan.stages] == ["1", "1", "1/2", "1"]
+        assert [s.npu_core_fraction for s in plan.stages] == ["1", "1", "1", "1/4"]
+        assert [s.hbm_gbps for s in plan.stages] == [
+            None, None, (1233.8, 1118.1), (1233.8, 1233.8),
+        ]
+        if ip.endswith(".1"):
+            assert "/dev/davinci2" in cmd and "/dev/davinci5" in cmd
+            assert "vdavinci" not in str(cmd)
+            assert data["profile_environment"]["PROFILE_MIXED"] == "1"
+            head = plan
+        else:
+            assert head == plan
+            assert "/dev/vdavinci132:/dev/davinci0" in cmd
+            assert "/dev/davinci5:/dev/davinci1" in cmd
+            assert "/dev/davinci2" not in cmd and str(cmd).count("vdavinci") == 1
+    for name, value in (
+        ("--devices", "2,2"), ("--transport", "hccl"),
+        ("--npu-core-fractions", "1,1,1/2,1/4"),
+        ("--vnpu-fractions", "1,1,1/2,1/4"),
+    ):
+        bad = list(args)
+        bad[bad.index(name)+1] = value
+        assert host(tmp_path, *bad, "--create-vnpus", local="10.0.0.2").returncode
+    data["plan"]["stages"][2]["npu_core_fraction"] = "1/2"
+    with pytest.raises(ValueError):
+        PipelinePlan.from_dict(data["plan"], 48)

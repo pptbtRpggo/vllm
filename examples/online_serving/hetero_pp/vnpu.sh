@@ -93,6 +93,7 @@ vnpu_create_one() {
 vnpu_devices() {
   local start=0 i card ratio vid template available
   local -a ratios ids templates
+  local slices=$local_count
   IFS=, read -r -a ratios <<< "$vnpu_fractions"
   if "$owns_middle"; then
     start=1
@@ -104,15 +105,23 @@ vnpu_devices() {
     for card in "${local_devices[@]}"; do command+=(--device "/dev/davinci$card"); done
     return
   fi
+  # Hybrid peer: only its first physical device is partitioned. Never pass
+  # the second device to any vNPU create/destroy command.
+  if [[ ${hybrid_pp4:-false} == true ]]; then
+    [[ $start == 2 && $local_count == 2 && ${ratios[2]} == 1/2 &&
+       ${ratios[3]} == 1 && ${local_devices[0]} != "${local_devices[1]}" ]] ||
+      die '半卡 vNPU 和 CANN 必须使用不同物理卡'
+    slices=1
+  fi
   if "$create_vnpus"; then
     [[ -z "$vnpu_ids" ]] || die '不能同时指定 --create-vnpus 和 --vnpu-ids'
   else
     [[ "$vnpu_ids" =~ ^[1-9][0-9]{2}(,[1-9][0-9]{2})?$ ]] ||
       die '需要已分配的本机 --vnpu-ids 或显式 --create-vnpus'
     IFS=, read -r -a ids <<< "$vnpu_ids"
-    [[ "${#ids[@]}" == "$local_count" ]] || die '--vnpu-ids 数量与本机卡数不一致'
+    [[ "${#ids[@]}" == "$slices" ]] || die '--vnpu-ids 数量与本机卡数不一致'
   fi
-  for ((i=0; i<local_count; i++)); do
+  for ((i=0; i<slices; i++)); do
     card=${local_devices[i]}
     [[ $card =~ ^[0-7]$ ]] || die '仅支持 910B4-1 物理卡 0..7'
     ratio=${ratios[start+i]}
@@ -129,6 +138,9 @@ vnpu_devices() {
       [[ -c /dev/vdavinci$vid ]] || die "缺少 /dev/vdavinci$vid"
     fi
   done
+  if ((slices < local_count)); then
+    command+=(--device "/dev/davinci${local_devices[1]}:/dev/davinci1")
+  fi
   if "$dry_run" || ! "$create_vnpus"; then return; fi
   command -v docker >/dev/null || die '找不到 docker 命令'
   available=""
@@ -138,9 +150,9 @@ vnpu_devices() {
     available=""
   done
   [[ -n $available ]] || die '无法读取 vNPU 模板，请核对 npu-smi 权限'
-  for ((i=0; i<local_count; i++)); do
+  for ((i=0; i<slices; i++)); do
     card=${local_devices[i]}
-    if [[ "${templates[i]}" == vir10_3c_32g ]] &&
+    if [[ ${hybrid_pp4:-false} != true && "${templates[i]}" == vir10_3c_32g ]] &&
        ! grep -qw vir10_3c_32g <<< "$available" &&
        grep -Eq '[|[:space:]]vir10_3c_16g[[:space:]]+10[[:space:]]+16[[:space:]]' <<< "$available"; then
       templates[i]=vir10_3c_16g
@@ -157,7 +169,7 @@ vnpu_devices() {
   done
   vnpu_owned=0
   trap vnpu_cleanup EXIT
-  for ((i=0; i<local_count; i++)); do
+  for ((i=0; i<slices; i++)); do
     vnpu_create_one "${local_devices[i]}" "${ids[i]}" "${templates[i]}"
   done
 }

@@ -336,12 +336,18 @@ def validate_options(args):
             and tuple(args.vnpu_fractions) == ("1", "1/2", "1")
         ):
             raise ValueError("三机 vNPU 需要 910B、半卡 910B、310P 的 Gloo profiling")
-        if args.pp_size == 4 or (args.pp_size == 2 and not args.peer):
+        hybrid = (
+            args.pp_size == 4
+            and args.vnpu_fractions == ("1", "1", "1/2", "1")
+            and args.npu_core_fractions == ("1", "1", "1", "1/4")
+            and args.simulate_hbm_bandwidth is not None
+        )
+        if not hybrid and (args.pp_size == 4 or (args.pp_size == 2 and not args.peer)):
             for i in range(0, args.pp_size, 2):
                 if args.vnpu_fractions[i : i + 2].count("1") == 1:
                     raise ValueError("同一台机器不能同时挂载整卡与 vNPU")
-        if args.npu_core_fractions or args.transport == "hccl":
-            raise ValueError("vNPU 使用 Gloo，不叠加 CANN 限核")
+        if (args.npu_core_fractions and not hybrid) or args.transport == "hccl":
+            raise ValueError("vNPU 使用 Gloo，不能在同一个 stage 叠加 CANN 限核")
         args.transport = "gloo"
         args.peer_soc = args.peer_soc or "910b"
         if args.pp_size != 3 and (args.head_soc or "910b", args.peer_soc) != (
@@ -593,8 +599,8 @@ def make_launch(args, node_ip, python, environment, output=None):
             stage["vnpu_fraction"] = ratio
     if args.simulate_hbm_bandwidth:
         full, half, quarter = map(float, args.simulate_hbm_bandwidth.split(","))
-        ratios = args.vnpu_fractions or args.npu_core_fractions
-        for stage, ratio in zip(plan["stages"], ratios, strict=True):
+        for stage in plan["stages"]:
+            ratio = stage.get("vnpu_fraction", stage.get("npu_core_fraction", "1"))
             if ratio != "1":
                 stage["hbm_gbps"] = [full, half if ratio == "1/2" else quarter]
     if args.pp_size == 2 and args.transport == "gloo":
