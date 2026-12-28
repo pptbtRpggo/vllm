@@ -106,9 +106,20 @@ class PipelinePlan:
                 )
             )
         virtual = any(s.vnpu_fraction != "1" for s in stages)
+        half_middle = (
+            mode == "gloo_pp3"
+            and [s.soc for s in stages] == ["910B", "910B", "310P"]
+            and [s.vnpu_fraction for s in stages] == ["1", "1/2", "1"]
+        )
         if virtual and (
-            mode not in ("gloo_pp2", "910b_only")
-            or any(s.soc != "910B" or s.npu_core_fraction != "1" for s in stages)
+            any(s.npu_core_fraction != "1" for s in stages)
+            or not (
+                half_middle
+                or (
+                    mode in ("gloo_pp2", "910b_only")
+                    and all(s.soc == "910B" for s in stages)
+                )
+            )
         ):
             raise ValueError("vNPU requires Gloo on 910B without CANN quotas")
         if mode == "gloo_pp2" and not virtual:

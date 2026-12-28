@@ -94,7 +94,11 @@ vnpu_devices() {
   local start=0 i card ratio vid template available
   local -a ratios ids templates
   IFS=, read -r -a ratios <<< "$vnpu_fractions"
-  "$owns_head" || start=$((pp_size - local_count))
+  if "$owns_middle"; then
+    start=1
+  elif ! "$owns_head"; then
+    start=$((pp_size - local_count))
+  fi
   if [[ "${ratios[start]}" == 1 ]]; then
     [[ -z "$vnpu_ids" ]] || die '整卡节点不能指定 --vnpu-ids'
     for card in "${local_devices[@]}"; do command+=(--device "/dev/davinci$card"); done
@@ -118,7 +122,9 @@ vnpu_devices() {
     vid=${ids[i]}
     ((100+16*card <= vid && vid <= 115+16*card)) || die "虚拟 ID $vid 不属于卡 $card"
     command+=(--device "/dev/vdavinci$vid:/dev/davinci$i")
-    echo "卡 $card → vNPU $vid ($template) → 容器 davinci$i" >&2
+    if "$dry_run" || ! "$create_vnpus"; then
+      echo "卡 $card → vNPU $vid → 容器 davinci$i" >&2
+    fi
     if ! "$dry_run" && ! "$create_vnpus"; then
       [[ -c /dev/vdavinci$vid ]] || die "缺少 /dev/vdavinci$vid"
     fi
@@ -134,7 +140,13 @@ vnpu_devices() {
   [[ -n $available ]] || die '无法读取 vNPU 模板，请核对 npu-smi 权限'
   for ((i=0; i<local_count; i++)); do
     card=${local_devices[i]}
+    if [[ "${templates[i]}" == vir10_3c_32g ]] &&
+       ! grep -qw vir10_3c_32g <<< "$available" &&
+       grep -Eq '[|[:space:]]vir10_3c_16g[[:space:]]+10[[:space:]]+16[[:space:]]' <<< "$available"; then
+      templates[i]=vir10_3c_16g
+    fi
     grep -qw "${templates[i]}" <<< "$available" || die "驱动没有模板 ${templates[i]}"
+    echo "卡 $card → vNPU ${ids[i]} (${templates[i]}) → 容器 davinci$i" >&2
     if ((EUID != 0)); then
       sudo -n -l -- "$vnpu_tool" set -t create-vnpu -i "$card" -c 0 -f "${templates[i]}" -v "${ids[i]}" </dev/null >/dev/null ||
         die "无权在卡 $card 上创建临时实例"

@@ -10,11 +10,12 @@ from fractions import Fraction
 
 def check_capacity(fraction: str, total_bytes: int) -> None:
     """Reject swapped or unsliced mappings before allocating weights."""
-    expected = {"1/2": 32, "1/4": 16}[fraction]
-    # ACL can report a smaller usable capacity than the nominal template.
-    if not expected * 0.75 <= total_bytes / 2**30 <= expected:
+    # The 10-core template has two memory variants. Always verify the
+    # Cube quota separately, since a 5-core slice can also expose 16 GiB.
+    sizes = {"1/2": (32, 16), "1/4": (16,)}[fraction]
+    if not any(gib * 0.75 <= total_bytes / 2**30 <= gib for gib in sizes):
         raise RuntimeError(
-            f"vNPU {fraction} expects a {expected} GiB slice, "
+            f"vNPU {fraction} expects one of {sizes} GiB, "
             f"runtime reports {total_bytes} bytes"
         )
 

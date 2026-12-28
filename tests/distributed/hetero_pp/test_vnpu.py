@@ -163,6 +163,10 @@ def test_actor_capacity_and_quota(monkeypatch):
     rt = NS(get_device=lambda: (0, 0), get_device_res_limit=lambda d, k: (5, 0))
     monkeypatch.setitem(sys.modules, "acl", NS(rt=rt))
     vnpu.check_capacity("1/4", 15 * 2**30)
+    vnpu.check_capacity("1/2", 15 * 2**30)
+    vnpu.check_capacity("1/2", 30 * 2**30)
+    with pytest.raises(RuntimeError):
+        vnpu.check_capacity("1/2", 60 * 2**30)
     assert vnpu.read_cores("1/4") == 5
     with pytest.raises(RuntimeError):
         vnpu.check_capacity("1/4", 32 * 2**30)
@@ -290,3 +294,44 @@ vnpu_idle 3
         capture_output=True,
     )
     assert (proc.returncode == 0) == idle
+
+
+def test_vnpu_middle_profile(tmp_path):
+    args = [
+        "--head",
+        "10.0.0.1",
+        "--middle",
+        "10.0.0.2",
+        "--peer",
+        "10.0.0.3",
+        "--head-soc",
+        "910b",
+        "--middle-soc",
+        "910b",
+        "--peer-soc",
+        "310p",
+        "--pp-size",
+        "3",
+        "--transport",
+        "gloo",
+        "--vnpu-fractions",
+        "1,1/2,1",
+        "--layers",
+        "10,9,9",
+        "--devices",
+        "5",
+        "--create-vnpus",
+        "--simulate-hbm-bandwidth",
+        "1233.8,1118.1,801.8",
+        "--profile",
+    ]
+    for last in (1, 2, 3):
+        cmd, data, plan = launch(host(tmp_path, *args, local=f"10.0.0.{last}"))
+        assert [s.vnpu_fraction for s in plan.stages] == ["1", "1/2", "1"]
+        assert [s.soc for s in plan.stages] == ["910B", "910B", "310P"]
+        assert ("/dev/vdavinci180:/dev/davinci0" in cmd) == (last == 2)
+        assert ("/dev/davinci5" in cmd) == (last != 2)
+    for key, value in (("--vnpu-fractions", "1,1,1/2"), ("--middle-soc", "310p")):
+        bad = list(args)
+        bad[bad.index(key) + 1] = value
+        assert host(tmp_path, *bad).returncode != 0

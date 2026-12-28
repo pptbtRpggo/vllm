@@ -311,10 +311,17 @@ elif [[ -n "$middle" || -n "$middle_soc" ]]; then
 fi
 head_soc="$(normalize_soc "${head_soc:-910b}")"
 if [[ -n "$vnpu_fractions" ]]; then
-  [[ "$pp_size" =~ ^(2|4)$ && "${transport:-gloo}" == gloo &&
-     "$head_soc" == 910b && "$peer_soc" != 310p && "$debug_shell" == false &&
+  if [[ "$pp_size" == 3 ]]; then
+    [[ "$profile" == true && "$two_plus_one" == false && "$head_soc" == 910b &&
+       "$middle_soc" == 910b && "$peer_soc" == 310p && "$vnpu_fractions" == 1,1/2,1 ]] ||
+      die '三机 vNPU 仅支持 910B、半卡 910B、310P 的 Gloo profiling'
+  else
+    [[ "$pp_size" =~ ^(2|4)$ && "$head_soc" == 910b && "$peer_soc" != 310p ]] ||
+      die '双卡和四卡 vNPU 仅支持 910B'
+  fi
+  [[ "${transport:-gloo}" == gloo && "$debug_shell" == false &&
      -z "$npu_core_fractions" && -n "$devices" ]] ||
-    die 'vNPU 需要 PP2/PP4、910B、Gloo 和显式 --devices，不能叠加 CANN 限核或 --shell'
+    die 'vNPU 需要 Gloo 和显式 --devices，不能叠加 CANN 限核或 --shell'
   [[ "$vnpu_fractions" =~ ^(1|1/2|1/4)(,(1|1/2|1/4))+$ && "$vnpu_fractions" == */* ]] ||
     die '--vnpu-fractions 只接受 1、1/2、1/4，至少一个 vNPU'
   IFS=, read -r -a ratios <<< "$vnpu_fractions"
@@ -352,7 +359,7 @@ if [[ -z "$peer_soc" ]]; then
   if [[ "$transport" == hccl ]]; then peer_soc=910b; else peer_soc=310p; fi
 fi
 peer_soc="$(normalize_soc "$peer_soc")"
-[[ -z "$vnpu_fractions" || "$peer_soc" == 910b ]] || die 'vNPU 只支持 910B'
+[[ -z "$vnpu_fractions" || "$peer_soc" == 910b || "$pp_size" == 3 ]] || die 'vNPU 只支持 910B'
 if [[ -n "$npu_core_fractions" ]]; then
   if "$debug_shell"; then
     die '--npu-core-fractions 需要服务或 profiling，不能和 --shell 一起用'

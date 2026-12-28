@@ -302,15 +302,22 @@ def validate_options(args):
             args.output_tokens = 1024
     if args.vnpu_fractions:
         if (
-            args.pp_size not in (2, 4)
+            args.pp_size not in (2, 3, 4)
             or len(args.vnpu_fractions) != args.pp_size
             or not set(args.vnpu_fractions) <= {"1", "1/2", "1/4"}
             or all(f == "1" for f in args.vnpu_fractions)
         ):
-            raise ValueError(
-                "--vnpu-fractions 按 PP2/PP4 的各 stage 指定 1、1/2 或 1/4"
-            )
-        if not args.peer or args.pp_size == 4:
+            raise ValueError("--vnpu-fractions 按各 stage 指定 1、1/2 或 1/4")
+        if args.pp_size == 3 and not (
+            args.profile
+            and not args.two_plus_one
+            and args.head_soc == "910b"
+            and (args.middle_soc or "910b") == "910b"
+            and args.peer_soc == "310p"
+            and tuple(args.vnpu_fractions) == ("1", "1/2", "1")
+        ):
+            raise ValueError("三机 vNPU 需要 910B、半卡 910B、310P 的 Gloo profiling")
+        if args.pp_size == 4 or (args.pp_size == 2 and not args.peer):
             for i in range(0, args.pp_size, 2):
                 if args.vnpu_fractions[i : i + 2].count("1") == 1:
                     raise ValueError("同一台机器不能同时挂载整卡与 vNPU")
@@ -318,7 +325,10 @@ def validate_options(args):
             raise ValueError("vNPU 使用 Gloo，不叠加 CANN 限核")
         args.transport = "gloo"
         args.peer_soc = args.peer_soc or "910b"
-        if (args.head_soc or "910b", args.peer_soc) != ("910b", "910b"):
+        if args.pp_size != 3 and (args.head_soc or "910b", args.peer_soc) != (
+            "910b",
+            "910b",
+        ):
             raise ValueError("vNPU 模板需要 910B")
     if args.simulate_hbm_bandwidth is not None:
         if not args.vnpu_fractions or args.profile_ttft or args.profile_closed_loop:

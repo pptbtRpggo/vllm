@@ -6,7 +6,15 @@
 | PP 阶段比例 | 模板 | Cube 核 | 标称显存 |
 | --- | --- | ---: | ---: |
 | 1/2 | `vir10_3c_32g` | 10 | 32 GiB |
+| 1/2 | `vir10_3c_16g` | 10 | 16 GiB |
 | 1/4 | `vir05_1c_16g` | 5 | 16 GiB |
+
+临时创建 1/2 卡时优先用 32 GiB 模板。驱动仅提供 16 GiB 的 10 核模板时，
+按实际容量规划能放的层数。启动时同时校验显存和 Cube 核数。
+
+三机 Gloo profiling 支持 910B 整卡、910B 半卡、310P 整卡依次连接。
+在三端指定 `--pp-size 3 --head-soc 910b --middle-soc 910b --peer-soc 310p`、
+`--vnpu-fractions 1,1/2,1 --create-vnpus --profile`，仅中间机器创建临时 vNPU。
 
 ## 在两张空闲卡上临时创建
 
