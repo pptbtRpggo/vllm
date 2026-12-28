@@ -381,8 +381,14 @@ if triple:
     template = Template(Path("pp3_chat.jinja").read_text())
 else:
     template = Template((Path(sys.argv[1]) / "codellama_instruct.jinja").read_text())
-targets = json.loads(Path("pp3.json" if triple else "pp4.json").read_bytes())["lengths"]
-if len(targets) != 150 or targets.count(4096) != 22 or sum(targets) != 99011:
+config = json.loads(Path("pp3.json" if triple else "pp4.json").read_bytes())
+targets = config["lengths"]
+uniform = not triple and config.get("max_output_tokens") == 80
+if uniform:
+    frozen = json.dumps(targets, separators=(",", ":")).encode()
+    if hashlib.sha256(frozen).hexdigest() != "9d95fdab04edb89385fa4617181427bb947fdf16e91ec606b30f38c81112c8b4":
+        raise ValueError("Unexpected shared PP4 lengths")
+elif len(targets) != 150 or targets.count(4096) != 22 or sum(targets) != 99011:
     raise ValueError("Unexpected PP4 schedule")
 
 def size(text):
@@ -395,6 +401,8 @@ def fit(text, target, pos):
     text = text.strip()
     original = size(text)
     if original > target:
+        if uniform:
+            raise ValueError(f"Would truncate original question at {pos}")
         left, right = 1, len(text)
         while left < right:
             mid = (left + right + 1) // 2
@@ -430,8 +438,12 @@ for pos, (line, target) in enumerate(zip(rows,targets,strict=True)):
 PY
     sha256sum llama_eval.jsonl | cut -d ' ' -f1 >llama.sha256
     read -r sha <llama.sha256
+    expected=99011
+    if [[ $pp == 4 ]] && grep -Eq '"max_output_tokens": 80[,}]' pp4.json; then
+      expected=75812
+    fi
     awk -F '"original": |, "target": ' '{if(NF!=3) exit 3; total+=$3; short+=($2+0>$3+0); pad+=($2+0<$3+0)}
-      END{if(NR!=150 || total!=99011) exit 4; printf "{\"total\":%d,\"trimmed\":%d,\"padded\":%d,\"sha256\":\"%s\"}\n",total,short,pad,sha}' sha="$sha" llama_eval.jsonl
+      END{if(NR!=150 || total!=expected) exit 4; printf "{\"total\":%d,\"trimmed\":%d,\"padded\":%d,\"sha256\":\"%s\"}\n",total,short,pad,sha}' sha="$sha" expected="$expected" llama_eval.jsonl
     ;;
   wait-ports)
     # The launcher probes with bind() without SO_REUSEADDR. A listener-only
@@ -602,7 +614,7 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
       [[ $mode == pair && $cards =~ ^[0-7],[0-7]$ && $layers =~ ^[0-9]+(,[0-9]+){3}$ ]]
       if [[ -n ${VNPU55:-} ]]; then
         [[ $transport == gloo && $context == 4608 &&
-           ($budget == 16384 || ($budget == 4096 && $action == serve)) ]] || exit 2
+           ($budget == 16384 || (($budget == 4096 || $budget == 8192) && $action == serve)) ]] || exit 2
         case "$action:$layers" in
           profile:16,16,11,5|profile:17,16,11,4|profile:17,17,10,4) ;;
           serve:17,16,11,4|serve:18,17,9,4|serve:21,25,1,1) ;;
@@ -668,7 +680,7 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
           args+=(--max-model-len 4096 --max-num-batched-tokens 8192
                  --max-num-seqs 16 --num-gpu-blocks-override 512)
         elif [[ $action == serve && -f bench.conf && $context == 4608 &&
-                ($budget == 4096 || $budget == 16384) &&
+                ($budget == 4096 || $budget == 8192 || $budget == 16384) &&
                 ($layers == 14,14 || $layers == 27,1) ]]; then
           # The full-card 3456-block cache cannot fit into the 16 GiB slice.
           # Size each deployment from actual free memory during engine startup.
@@ -912,7 +924,9 @@ PY
       [[ -z "$fixed" && $4 == split-* && $mode == pair ]] || exit 2
       policy=eos
       fixed=512
-      if [[ $budget == 4096 && $transport == gloo ]]; then
+      if [[ $budget == 8192 && $transport == gloo ]]; then
+        fixed=80
+      elif [[ $budget == 4096 && $transport == gloo ]]; then
         fixed=180
         for cap in 376 377; do
           if grep -Eq '"max_output_tokens": '"$cap"'[,}]' pp4.json; then fixed=$cap; fi
@@ -956,7 +970,7 @@ if len(rows) != count:
 for i, (raw, ok, tokens) in enumerate(rows):
     request = json.loads(raw)
     if sys.argv[4] == "eos":
-        if (not ok or length not in (180, 376, 377, 512) or not 1 <= tokens <= length
+        if (not ok or length not in (80, 180, 376, 377, 512) or not 1 <= tokens <= length
                 or request.get("ignore_eos", False) is not False
                 or request.get("min_tokens") not in (None, 0)
                 or request.get("max_tokens") != length):

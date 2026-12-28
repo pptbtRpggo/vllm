@@ -55,6 +55,10 @@ PP3_CHAT = (
     "{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}"
 )
 PP3_LINKS = ["192.168.23.29", "192.168.23.28", "192.168.24.25", "192.168.24.35"]
+# Shared PP2/PP4 input lengths, including the longest original tokenization.
+PP2_INPUT_8192 = "bcd2887966ecfa17540131ba0a550bae2bcb5f6bc72c8edbdba3c46e16e8ccc3"
+PP4_INPUT_8192 = "68bc100add212716bb934d855e4b73d541aa84151ca951a312b7f4a83b249f59"
+PP4_TEXT_8192 = "384293789faef56310400d6a98a71fedbafea809086f23a8bd086148ac767e07"
 PP4_INPUT_128 = "99897aaa129122c3410aed6ec0dc03417289feb49614f900428f32fca0acc4fe"
 PP4_INPUT = "ca1b540dc48207dcd2d88019615b1e33eded306b060d2e99695afda87df3b235"
 SAMPLE_SHA = "a5144ae3562c1b0ff1351bb5c2c68002b392a69b49e375dbc5e77fd7b9e21bb8"
@@ -530,10 +534,11 @@ def validate_pp4(params):
     eos = "max_output_tokens" in cfg
     serving = "vnpu55" in params and "measure_only" in params
     compact = serving and params.get("token_budget") == 4096
+    uniform = serving and params.get("token_budget") == 8192
     if eos:
         if (
             type(cfg["max_output_tokens"]) is not int
-            or (not compact and cfg["max_output_tokens"] != 512)
+            or (not compact and cfg["max_output_tokens"] != (80 if uniform else 512))
             or "resume" in cfg
             or "checkpoint" not in cfg
             or (transport == "hccl" and not lower_hex(cfg["checkpoint"]))
@@ -558,6 +563,7 @@ def validate_pp4(params):
             not isinstance(trial, dict)
             or type(trial.get("chunk")) is not int
             or not 0 <= trial["chunk"] <= 4096
+            or (uniform and trial["chunk"] != 4096)
             or (
                 compact
                 and (trial["chunk"], cfg.get("max_output_tokens"))
@@ -567,14 +573,15 @@ def validate_pp4(params):
             raise ValueError("Invalid PP4 prefill chunk")
         # The old digest pins the entire dataset and order, including a
         # default chunk of 128. Only the per-request chunk is variable.
-        trial = dict(trial, chunk=128)
+        if not uniform:
+            trial = dict(trial, chunk=128)
     frozen = json.dumps(
         [trial, cfg["lengths"]], sort_keys=True, separators=(",", ":")
     )
     if (
         transport not in PP4_CORES
         or hashlib.sha256(frozen.encode()).hexdigest()
-        != (PP4_INPUT_128 if eos else PP4_INPUT)
+        != (PP4_INPUT_8192 if uniform else PP4_INPUT_128 if eos else PP4_INPUT)
         or type(params.get("pair_lane")) is not int
         or params["pair_lane"] not in PAIR_PORTS
     ):
@@ -595,7 +602,7 @@ def validate_pp4(params):
         core_fractions=PP4_CORES[transport],
         fixed_output_tokens=32,
         eval_count=150,
-        token_budget=4096 if compact else 16384,
+        token_budget=8192 if uniform else 4096 if compact else 16384,
         extra_input_tokens=0,
         runs=pp4_runs(transport),
         devices=devices,
@@ -1039,11 +1046,18 @@ def validate_job(job):
                 set(params) != expected
                 or params.get("measure_only") is not True
                 or not isinstance(params.get("length_trial"), dict)
-                or params["length_trial"].get("chunk") != 0
                 or params.get("fixed_output_tokens") != 32
-                or params.get("token_budget") not in (4096, 16384)
+                or params.get("token_budget") not in (4096, 8192, 16384)
+                or params["length_trial"].get("chunk")
+                != (4096 if params.get("token_budget") == 8192 else 0)
             ):
                 raise ValueError("Expected the local vNPU PP2 benchmark")
+            if params["token_budget"] == 8192:
+                frozen = json.dumps(
+                    params["length_trial"], sort_keys=True, separators=(",", ":")
+                )
+                if hashlib.sha256(frozen.encode()).hexdigest() != PP2_INPUT_8192:
+                    raise ValueError("Changed PP2 benchmark input schedule")
         validate_matrix(params)
         if "vnpu55" in params and any(
             run["layers"] not in ([14, 14], [27, 1]) for run in params["runs"]
@@ -2491,13 +2505,19 @@ class Experiment:
         raw = self.node("53", "pair", "pp4-input", timeout=360)
         self.publish("pair-tokenization.log", raw)
         prepared = json.loads(raw.splitlines()[-1])
-        if not lower_hex(prepared["sha256"]) or prepared["total"] != 99011:
+        uniform = self.workload.get("max_output_tokens") == 80
+        if (
+            not lower_hex(prepared["sha256"])
+            or prepared["total"] != (75812 if uniform else 99011)
+            or (uniform and prepared.get("trimmed") != 0)
+        ):
             raise ValueError("Wrong CodeLlama input lengths")
         self.workload.update(eval_sha256=prepared["sha256"], input_stats=prepared)
         self.node("53", "pair", "wait-ports", timeout=160)
         virtual = "vnpu55" in self.workload
         if virtual and self.workload.get("profiled_splits"):
             if prepared["sha256"] != (
+                PP4_TEXT_8192 if uniform else
                 "77ca996da9fa4e123a817e318a942cf23906faf4544bde6c96ea697e55386a68"
             ):
                 raise ValueError("Tokenized PP4 benchmark changed")

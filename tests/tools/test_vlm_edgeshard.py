@@ -1040,8 +1040,8 @@ def test_vnpu55_pinned_profile():
             v.validate_job(dict(job, parameters=params | patch))
 
 
-@pytest.mark.parametrize("budget", [4096, 16384])
-def test_vnpu55_matrix_preserves_real_devices_and_hbm(tmp_path, budget):
+@pytest.mark.parametrize("budget", [4096, 8192, 16384])
+def test_vnpu55_matrix_preserves_real_devices_and_hbm(tmp_path, budget, monkeypatch):
     params = dict(
         action="vlm_edgeshard",
         topology="local",
@@ -1063,6 +1063,14 @@ def test_vnpu55_matrix_preserves_real_devices_and_hbm(tmp_path, budget):
         ],
     )
     job = dict(id="job-plan-vnpu55-bench-001", commit="a" * 40, parameters=params)
+    if budget == 8192:
+        with pytest.raises(ValueError):
+            v.validate_job(job)
+        params["length_trial"]["chunk"] = 4096
+        with pytest.raises(ValueError, match="input schedule"):
+            v.validate_job(job)
+        raw = json.dumps(params["length_trial"], sort_keys=True, separators=(",", ":"))
+        monkeypatch.setattr(v, "PP2_INPUT_8192", hashlib.sha256(raw.encode()).hexdigest())
     assert v.validate_job(job) == params
     for patch in (
         dict(devices={"55": [0, 1]}),
@@ -1203,6 +1211,23 @@ def test_vnpu_pp4_measurements_preserve_sample_and_check_splits(monkeypatch):
         ],
     )
     assert v.validate_job(dict(job, parameters=recalibrated)) == recalibrated
+    shared = dict(
+        recalibrated,
+        token_budget=8192,
+        length_trial=dict(trial, chunk=4096),
+        pp4=dict(cfg, max_output_tokens=80),
+    )
+    pinned = json.dumps([shared["length_trial"], [10]], sort_keys=True, separators=(",", ":"))
+    monkeypatch.setattr(v, "PP4_INPUT_8192", hashlib.sha256(pinned.encode()).hexdigest())
+    assert v.validate_job(dict(job, parameters=shared)) == shared
+    for patch in (
+        dict(token_budget=4096),
+        dict(pp4=dict(cfg, max_output_tokens=512)),
+        dict(length_trial=trial),
+        dict(length_trial=dict(trial, chunk=4096, eval_indices=[12, 9])),
+    ):
+        with pytest.raises(ValueError):
+            v.validate_job(dict(job, parameters=shared | patch))
     for delta in (
         dict(length_trial=trial),
         dict(pp4=dict(cfg, max_output_tokens=376)),
