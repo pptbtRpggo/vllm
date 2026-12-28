@@ -1466,3 +1466,34 @@ def test_physical_qwen_profiles(mode, candidates):
     else:
         with pytest.raises(ValueError):
             v.validate_job(explicit)
+
+
+def test_hybrid_pp4_measurement_uses_pinned_schedule(monkeypatch):
+    trial = dict(chunk=768, eval_indices=[1, 2])
+    cfg = dict(transport="gloo", max_output_tokens=256, lengths=[12, 10], checkpoint=None)
+    frozen = json.dumps([trial, cfg["lengths"]], sort_keys=True, separators=(",", ":"))
+    monkeypatch.setattr(v, "HYBRID_TRIAL", hashlib.sha256(frozen.encode()).hexdigest())
+    baseline = dict(layers=[12] * 4, parallel=[32, 64])
+    chosen = dict(layers=[18, 16, 9, 5], parallel=[48, 96])
+    spec = dict(
+        action="vlm_edgeshard", stage="matrix", topology="pair",
+        pp4=cfg, length_trial=trial, runs=[baseline, chosen], eval_count=150,
+        token_budget=4096, extra_input_tokens=0, pair_lane=2,
+        devices={"53": [6, 5], "55": [2, 5]}, source_sha256="a" * 64,
+        hybrid_pp4=True, cann_hbm=True, measure_only=True,
+        core_fractions=v.HYBRID_CORES, hbm_gbps=v.HYBRID_HBM,
+    )
+    job = dict(id="job-plan-hybrid-bench", commit="a" * 40, parameters=spec)
+    assert v.validate_job(job) == spec
+    v.validate_pp4(dict(spec, runs=[dict(chosen, parallel=[96])]))
+    for change in [
+        dict(runs=[dict(chosen, parallel=[64])]), dict(runs=[baseline, baseline]),
+        dict(runs=[dict(chosen, layers=[17, 17, 13, 1])]),
+        dict(runs=[dict(baseline, parallel=[32, 32])]),
+        dict(length_trial=dict(trial, eval_indices=[2, 1])),
+        dict(length_trial=dict(trial, chunk=512)), dict(pp4=dict(cfg, lengths=[10, 12])),
+        dict(pp4=dict(cfg, max_output_tokens=180)), dict(measure_only=False),
+        dict(hybrid_pp4=False), dict(token_budget=8192), dict(core_fractions=v.CANN_PP4),
+    ]:
+        with pytest.raises(ValueError):
+            v.validate_job(dict(job, parameters=dict(spec, **change)))

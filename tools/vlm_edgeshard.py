@@ -475,12 +475,13 @@ def workload_bundle(
     if lane is not None:
         api, master = PAIR_PORTS[lane]
         files["pair.ports"] = f"{api} {master}\n".encode()
+    hybrid_bench = vnpu and pp4 and pp4.get("max_output_tokens") == 256
     return pack_files(files), dict(
         **metadata,
         token_budget=budget,
         extra_input_tokens=None if length_trial else extra,
-        max_model_len=4608,
-        kv_blocks=(1536 if pp4 else None) if vnpu else 3456,
+        max_model_len=8192 if hybrid_bench else 4608,
+        kv_blocks=(1536 if pp4 and not hybrid_bench else None) if vnpu else 3456,
         train_sha256=train_sha,
         base_eval_sha256=hashlib.sha256(files["eval_150.jsonl"]).hexdigest(),
         eval_sha256=eval_sha,
@@ -554,6 +555,32 @@ def vnpu_pp4_matrix(params):
     return runs
 
 
+HYBRID_TRIAL = "0263e6a0b7f08a3ea0d28969497c6bf2431858ba8626506baa799ef7e431a592"
+HYBRID_TEXT = "6c52c4390f57df18703f2d3f1dc4566459b30615ee586f9d932fe47eb6f7d2da"
+
+
+def hybrid_matrix(params):
+    """Allow the frozen four-card trial and non-duplicated partial retries."""
+    runs = params.get("runs")
+    allowed = {(12, 12, 12, 12): {32, 64}, (18, 16, 9, 5): {48, 96}}
+    if not isinstance(runs, list) or not 1 <= len(runs) <= 2:
+        raise ValueError("Expected hybrid baseline or throughput runs")
+    for run in runs:
+        if not isinstance(run, dict) or set(run) != {"layers", "parallel"}:
+            raise ValueError("Invalid hybrid PP4 run")
+        cut, widths = run["layers"], run["parallel"]
+        if (
+            not isinstance(cut, list)
+            or not isinstance(widths, list)
+            or not widths
+            or any(type(i) is not int for i in cut + widths)
+            or len(widths) != len(set(widths))
+            or not set(widths) <= allowed.pop(tuple(cut), set())
+        ):
+            raise ValueError("Unexpected hybrid PP4 layers or concurrency")
+    return runs
+
+
 def validate_pp4(params):
     """Validate the fixed-output study or the separate pinned-cut EOS trial."""
     cfg = params["pp4"]
@@ -568,7 +595,8 @@ def validate_pp4(params):
         raise ValueError("Missing PP4 input or device configuration")
     transport = cfg["transport"]
     eos = "max_output_tokens" in cfg
-    serving = "vnpu55" in params and "measure_only" in params
+    hybrid_bench = params.get("hybrid_pp4") is True and "measure_only" in params
+    serving = hybrid_bench or ("vnpu55" in params and "measure_only" in params)
     mixed = (
         ("vnpu55" in params or "cann_hbm" in params)
         and not serving and params.get("token_budget") == 4096
@@ -606,7 +634,11 @@ def validate_pp4(params):
             or not 0 <= trial["chunk"] <= 4096
             or (uniform and trial["chunk"] != 4096)
             or (
-                compact
+                hybrid_bench
+                and (trial["chunk"], cfg.get("max_output_tokens")) != (768, 256)
+            )
+            or (
+                compact and not hybrid_bench
                 and (trial["chunk"], cfg.get("max_output_tokens"))
                 not in ((512, 180), (128, 376), (105, 377))
             )
@@ -614,15 +646,17 @@ def validate_pp4(params):
             raise ValueError("Invalid PP4 prefill chunk")
         # The old digest pins the entire dataset and order, including a
         # default chunk of 128. Only the per-request chunk is variable.
-        if not uniform:
+        if not uniform and not hybrid_bench:
             trial = dict(trial, chunk=128)
     frozen = json.dumps(
         [trial, cfg["lengths"]], sort_keys=True, separators=(",", ":")
     )
+    schedule = PP4_INPUT_8192 if uniform else PP4_INPUT_128 if eos else PP4_INPUT
+    if hybrid_bench:
+        schedule = HYBRID_TRIAL
     if (
         transport not in PP4_CORES
-        or hashlib.sha256(frozen.encode()).hexdigest()
-        != (PP4_INPUT_8192 if uniform else PP4_INPUT_128 if eos else PP4_INPUT)
+        or hashlib.sha256(frozen.encode()).hexdigest() != schedule
         or type(params.get("pair_lane")) is not int
         or params["pair_lane"] not in PAIR_PORTS
     ):
@@ -655,7 +689,7 @@ def validate_pp4(params):
         del expected["fixed_output_tokens"]
         expected["runs"] = pp4_runs(transport, [17, 17, 13, 1])
     if "cann_hbm" in params:
-        if not (mixed and eos and transport == "gloo"
+        if not (compact and eos and transport == "gloo"
                 and lower_hex(params.get("source_sha256"))):
             raise ValueError("Expected fresh full-device Gloo sampling")
         expected.update(
@@ -666,6 +700,8 @@ def validate_pp4(params):
             expected.update(
                 hybrid_pp4=True, core_fractions=HYBRID_CORES, hbm_gbps=HYBRID_HBM,
             )
+            if hybrid_bench:
+                expected.update(measure_only=True, runs=hybrid_matrix(params))
     elif "vnpu55" in params:
         cut = params.get("vnpu_baseline")
         rates = params.get("hbm_gbps")
@@ -2022,6 +2058,11 @@ class Experiment:
                                 "1,1/2,1" if mode == "triple" else "1/2,1/4"
                             )
                         )
+                    if self.workload.get("hybrid_pp4") and action == "serve":
+                        valid = (
+                            mode == "pair" and self.core_fractions == HYBRID_CORES
+                            and split in self.workload.get("profiled_splits", [])
+                        )
                     if not valid:
                         raise ValueError("Unsupported PP2 core fractions")
                     env = f"NPU_CORE_FRACTIONS={self.core_fractions} "
@@ -2797,10 +2838,11 @@ class Experiment:
         self.publish("pair-tokenization.log", raw)
         prepared = json.loads(raw.splitlines()[-1])
         uniform = self.workload.get("max_output_tokens") == 80
+        hybrid = self.workload.get("hybrid_pp4") and self.workload.get("profiled_splits")
         if (
             not lower_hex(prepared["sha256"])
-            or prepared["total"] != (75812 if uniform else 99011)
-            or (uniform and prepared.get("trimmed") != 0)
+            or prepared["total"] != (121852 if hybrid else 75812 if uniform else 99011)
+            or ((uniform or hybrid) and prepared.get("trimmed") != 0)
         ):
             raise ValueError("Wrong CodeLlama input lengths")
         self.workload.update(eval_sha256=prepared["sha256"], input_stats=prepared)
@@ -2808,7 +2850,7 @@ class Experiment:
         fresh = "vnpu55" in self.workload or self.workload.get("cann_hbm")
         if fresh and self.workload.get("profiled_splits"):
             if prepared["sha256"] != (
-                PP4_TEXT_8192 if uniform else
+                HYBRID_TEXT if hybrid else PP4_TEXT_8192 if uniform else
                 "77ca996da9fa4e123a817e318a942cf23906faf4544bde6c96ea697e55386a68"
             ):
                 raise ValueError("Tokenized PP4 benchmark changed")
@@ -3115,14 +3157,17 @@ class Experiment:
                     vnpu=("vnpu55" in self.workload or "cann_hbm" in self.workload),
                 )
                 self.workload.update(metadata)
-                if "vnpu55" in resume and "pp4" in resume and resume.get("measure_only"):
-                    runs = vnpu_pp4_matrix(resume)
+                if "pp4" in resume and resume.get("measure_only"):
+                    hybrid = resume.get("hybrid_pp4")
+                    runs = hybrid_matrix(resume) if hybrid else vnpu_pp4_matrix(resume)
                     self.workload.update(
                         matrix=runs,
                         profiled_splits=[",".join(map(str, r["layers"])) for r in runs],
                         kv_blocks=None,
                         max_num_seqs=96,
-                        latency_cut_source="prior-vnpu-profile",
+                        latency_cut_source=(
+                            "prior-hybrid-profile" if hybrid else "prior-vnpu-profile"
+                        ),
                     )
                     self.workload.pop("profile_max_num_seqs", None)
                 if custom:

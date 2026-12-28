@@ -72,6 +72,9 @@ if [[ -f bench.conf && $action =~ ^(serve|profile|ttft|prepare|rank|bench)$ ]]; 
   [[ $budget =~ ^(512|768|1024|1536|2048|2304|2560|3072|3584|4096|8192|16384)$ && $extra =~ ^(0|2048)$ ]] || exit 2
   [[ $train_sha =~ ^[0-9a-f]{64}$ && $eval_sha =~ ^[0-9a-f]{64}$ ]] || exit 2
   context=4608 blocks=3456
+  if [[ $pp == 4 ]] && grep -Eq '"max_output_tokens": 256[,}]' pp4.json; then
+    context=8192
+  fi
   training="$PWD/train_bench.jsonl"
   sample="$PWD/eval_bench.jsonl"
   printf '%s  %s\n' "$train_sha" "$training" "$eval_sha" "$sample" | sha256sum -c --status -
@@ -403,7 +406,12 @@ else:
 config = json.loads(Path("pp3.json" if triple else "pp4.json").read_bytes())
 targets = config["lengths"]
 uniform = not triple and config.get("max_output_tokens") == 80
-if uniform:
+hybrid = not triple and config.get("max_output_tokens") == 256
+if hybrid:
+    frozen = json.dumps(targets, separators=(",", ":")).encode()
+    if hashlib.sha256(frozen).hexdigest() != "18da0197df630af432291530a41665469915567ee94a10202f3e136f2d95c1f7":
+        raise ValueError("Unexpected hybrid input lengths")
+elif uniform:
     frozen = json.dumps(targets, separators=(",", ":")).encode()
     if hashlib.sha256(frozen).hexdigest() != "9d95fdab04edb89385fa4617181427bb947fdf16e91ec606b30f38c81112c8b4":
         raise ValueError("Unexpected shared PP4 lengths")
@@ -420,7 +428,7 @@ def fit(text, target, pos):
     text = text.strip()
     original = size(text)
     if original > target:
-        if uniform:
+        if uniform or hybrid:
             raise ValueError(f"Would truncate original question at {pos}")
         left, right = 1, len(text)
         while left < right:
@@ -460,6 +468,8 @@ PY
     expected=99011
     if [[ $pp == 4 ]] && grep -Eq '"max_output_tokens": 80[,}]' pp4.json; then
       expected=75812
+    elif [[ $pp == 4 ]] && grep -Eq '"max_output_tokens": 256[,}]' pp4.json; then
+      expected=121852
     fi
     awk -F '"original": |, "target": ' '{if(NF!=3) exit 3; total+=$3; short+=($2+0>$3+0); pad+=($2+0<$3+0)}
       END{if(NR!=150 || total!=expected) exit 4; printf "{\"total\":%d,\"trimmed\":%d,\"padded\":%d,\"sha256\":\"%s\"}\n",total,short,pad,sha}' sha="$sha" expected="$expected" llama_eval.jsonl
@@ -662,7 +672,10 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
                 --gloo-links "192.168.23.29,192.168.23.28,192.168.24.25,192.168.24.35")
     elif [[ $pp == 4 ]]; then
       [[ $mode == pair && $cards =~ ^[0-7],[0-7]$ && $layers =~ ^[0-9]+(,[0-9]+){3}$ ]]
-      if [[ $fractions == 1,1,1/2,1/4 || $fractions == 1,1,1,1/4 ]]; then
+      if [[ $fractions == 1,1,1,1/4 && $action == serve ]]; then
+        [[ $transport == gloo && -z ${VNPU55:-} && $budget == 4096 && $context == 8192 &&
+           ($layers == 12,12,12,12 || $layers == 18,16,9,5) ]] || exit 2
+      elif [[ $fractions == 1,1,1/2,1/4 || $fractions == 1,1,1,1/4 ]]; then
         [[ $transport == gloo && -z ${VNPU55:-} && $action == profile &&
            $layers == 12,12,12,12 && $budget == 4096 && $context == 4608 ]] || exit 2
       elif [[ -n ${VNPU55:-} ]]; then
@@ -728,7 +741,7 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
         args+=(--max-model-len 4096 --max-num-batched-tokens 8192 --max-num-seqs 16)
       fi
     elif [[ $pp == 4 && $fractions == 1,1,1,1/4 ]]; then
-      [[ $action == profile && $layers == 12,12,12,12 && $transport == gloo &&
+      [[ ($action == serve || $action == profile) && $transport == gloo &&
          ${cards:0:1} != "${cards:2:1}" ]] || exit 2
       # The 32 GiB template reports 30 GiB. Reserve the same KV cache and
       # keep the profiler's safety reserve when moving from 11 to 12 layers.
@@ -738,7 +751,12 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
             --simulate-hbm-bandwidth 1233.8,1118.1,1233.8 --gpu-memory-utilization 0.95
             --block-size 128 --api-port "$api" --master-port "$master" --startup-timeout 900
             --max-model-len "$context" --max-num-batched-tokens "$budget"
-            --max-num-seqs 42 --num-gpu-blocks-override 1536 --profile-mixed)
+            )
+      if [[ $action == profile ]]; then
+        args+=(--max-num-seqs 42 --num-gpu-blocks-override 1536 --profile-mixed)
+      else
+        args+=(--max-num-seqs 96)
+      fi
     elif [[ $pp == 4 && $fractions == 1,1,1/2,1/4 ]]; then
       args=(--pp-size 4 --transport gloo --model "$model" --devices "$cards"
             --name "$name" --layers "$layers" --log-dir "$dir" --head "$head_ip" --peer "$peer_ip"
@@ -1031,7 +1049,7 @@ PY
         fixed=80
       elif [[ $budget == 4096 && $transport == gloo ]]; then
         fixed=180
-        for cap in 376 377; do
+        for cap in 256 376 377; do
           if grep -Eq '"max_output_tokens": '"$cap"'[,}]' pp4.json; then fixed=$cap; fi
         done
       fi
@@ -1073,7 +1091,7 @@ if len(rows) != count:
 for i, (raw, ok, tokens) in enumerate(rows):
     request = json.loads(raw)
     if sys.argv[4] == "eos":
-        if (not ok or length not in (80, 180, 376, 377, 512) or not 1 <= tokens <= length
+        if (not ok or length not in (80, 180, 256, 376, 377, 512) or not 1 <= tokens <= length
                 or request.get("ignore_eos", False) is not False
                 or request.get("min_tokens") not in (None, 0)
                 or request.get("max_tokens") != length):
