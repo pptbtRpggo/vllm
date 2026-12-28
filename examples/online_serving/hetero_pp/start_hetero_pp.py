@@ -169,7 +169,11 @@ def argument_parser():
     parser.add_argument(
         "--profile-mixed",
         action="store_true",
-        help="Gloo 宽批与混合批采集，预算 4096，每请求每步最多预填充 512 token",
+        help="Gloo 宽批与混合批采集，预算 4096，默认每请求每步最多预填充 512 token",
+    )
+    parser.add_argument(
+        "--profile-mixed-chunk", type=int, choices=(0, 512),
+        help="混合采样的每请求预填充上限，0 表示只限制整批预算",
     )
     parser.add_argument(
         "--profile-dataset",
@@ -291,6 +295,8 @@ def validate_options(args):
         ):
             raise ValueError("--profile-ttft 的并发数、请求数和输出长度须为正整数")
         args.profile = True
+    if args.profile_mixed_chunk is not None and not args.profile_mixed:
+        raise ValueError("--profile-mixed-chunk 需要 --profile-mixed")
     if args.profile_mixed and (
         not args.profile
         or args.profile_ttft is not None
@@ -724,6 +730,8 @@ def profile_head_command(args, role):
         environment["PROFILE_DATASET"] = str(args.profile_dataset)
     if args.profile_mixed:
         environment["PROFILE_MIXED"] = "1"
+        if args.profile_mixed_chunk is not None:
+            environment["PROFILE_MIXED_CHUNK"] = str(args.profile_mixed_chunk)
     if args.profile_ttft is not None:
         environment["PROFILE_TTFT_CONCURRENCY"] = str(args.profile_ttft)
         environment["PROFILE_TTFT_METRIC"] = args.ttft_metric or "p90"

@@ -49,6 +49,12 @@ def test_mixed_shape_workload_uses_short_and_chunked_prompts():
     assert [512] * 8 in shapes
     assert any(4096 in s and 32 in s for s in shapes)
     assert max(map(len, shapes)) <= args.max_num_seqs
+    args.max_num_seqs = 14
+    args.long_prefill_token_threshold = 0
+    local = profile.mixed_shape_workload(args)
+    assert local.mixed_chunk_size == 0
+    assert max(map(len, local.iteration_prompts)) == 14
+    assert any(len(r[0]["prompt_token_ids"]) == 4096 for r in local.iteration_prompts)
     args.max_num_batched_tokens = 2048
     with pytest.raises(ValueError, match="invalid Gloo"):
         profile.mixed_shape_workload(args)

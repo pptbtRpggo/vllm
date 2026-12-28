@@ -207,7 +207,7 @@ def build_profile_workload(
 
 
 def mixed_shape_workload(args):
-    """Sample 512-token chunks alongside live decoders on a 4096-token budget.
+    """Sample prompt chunks alongside live decoders on a 4096-token budget.
 
     Release each cohort together. Short prompts enter decode before the long
     prompts finish, including with four in-flight PP batches. The trace, not
@@ -220,9 +220,9 @@ def mixed_shape_workload(args):
         or args.staggered_calibration
         or args.ttft_calibration
         or not args.enable_chunked_prefill
-        or args.long_prefill_token_threshold != 512
+        or args.long_prefill_token_threshold not in (0, 512)
         or args.max_num_batched_tokens != 4096
-        or (args.max_num_seqs or 0) < 32
+        or (args.max_num_seqs or 0) < (32 if args.long_prefill_token_threshold else 14)
         or (args.max_model_len or 0) < 4102
         or args.output_len != 6
         or args.vocab_size < 128
@@ -242,6 +242,13 @@ def mixed_shape_workload(args):
     for repeat in range(2):
         for tokens in (64, 192, 256, 512, 1024, 2048, 3072, 4096):
             rounds.append(group([min(512, tokens)] * max(1, tokens // 512)))
+        if not args.long_prefill_token_threshold:
+            # Without a per-request cap, admit the second half after the
+            # first half has produced a token. Include a full prompt as well.
+            for n, size in ((1, 256), (4, 128), (2, 512), (4, 512), (6, 512), (1, 4095)):
+                rounds.append(group([64] * n + [size] * n))
+            rounds.extend([group([4096]), group([64] * 14)])
+            continue
         for long_count in (1, 2, 3, 4, 5, 6, 7):
             short = (1, 4, 8, 16, 24, 12, 4)[long_count - 1]
             if repeat:
@@ -257,7 +264,7 @@ def mixed_shape_workload(args):
         iteration_prompts=rounds,
         warmup_iteration_prompts=warmup,
         staggered=True,
-        mixed_chunk_size=512,
+        mixed_chunk_size=args.long_prefill_token_threshold,
     )
 
 
@@ -497,7 +504,14 @@ def run_traced_generate(llm: Any, workload: ProfileWorkload, *, pp_size=4):
                 prompts,
                 params,
                 i,
-                full_prefill=workload.mixed_chunk_size is not None or i in wide_rounds,
+                full_prefill=(
+                    i in wide_rounds
+                    if workload.mixed_chunk_size is None
+                    else bool(workload.mixed_chunk_size)
+                    or warmup
+                    or len(prompts[0]["prompt_token_ids"])
+                    == len(prompts[-1]["prompt_token_ids"])
+                ),
                 **(
                     {"observations": observations}
                     if observations is not None and not warmup

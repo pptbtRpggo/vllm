@@ -389,7 +389,7 @@ width=$((tokens / 64))
 if ((slots < width)); then width=$slots; fi
 if [[ ${PROFILE_MIXED:-0} == 1 ]]; then
   output_tokens=6
-  calibration=(--mixed-shapes --long-prefill-token-threshold 512)
+  calibration=(--mixed-shapes --long-prefill-token-threshold "${PROFILE_MIXED_CHUNK:-512}")
 elif [[ -n "${PROFILE_CLOSED_LOOP:-}" ]]; then
   [[ -z "${PROFILE_TTFT_CONCURRENCY:-}" && "$PROFILE_CLOSED_LOOP" =~ ^[1-9][0-9]*:[1-9][0-9]*$ ]] || { echo '闭环规划需要独立的 并发数:请求数' >&2; exit 2; }
   IFS=: read -r concurrency requests <<< "$PROFILE_CLOSED_LOOP"
