@@ -1395,6 +1395,8 @@ def profile_pp_partition(
     ):
         raise ValueError("PP2 profile transport does not match topology")
     if transport == _NATIVE_TRANSPORT:
+        if any("hbm_gbps" in s for s in topology["stages"]):
+            raise ValueError("HBM pacing requires Gloo")
         if any("vnpu_fraction" in s for s in topology["stages"]):
             raise ValueError("vNPU profile requires Gloo")
         if any(s["soc"] != "910B" for s in topology["stages"]):

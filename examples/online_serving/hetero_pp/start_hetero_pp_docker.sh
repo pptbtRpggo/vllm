@@ -342,15 +342,21 @@ if [[ -n "$vnpu_fractions" ]]; then
   fi
   transport=gloo peer_soc="${peer_soc:-910b}"
   forward+=(--vnpu-fractions "$vnpu_fractions")
-  if [[ -n "$hbm_bandwidth" ]]; then
-    if ! [[ "$other_planner" == false && "$hbm_bandwidth" =~ ^[0-9]+([.][0-9]+)?(,[0-9]+([.][0-9]+)?){2}$ ]] ||
-      ! awk -F, '$1>0 && $2>0 && $3>0 {ok=1} END {exit !ok}' <<< "$hbm_bandwidth"; then
-      die 'HBM 补时需要三个正数，仅支持服务或普通 --profile'
-    fi
-    forward+=(--simulate-hbm-bandwidth "$hbm_bandwidth")
-  fi
-elif [[ -n "$vnpu_ids$hbm_bandwidth" || "$create_vnpus" == true ]]; then
+elif [[ -n "$vnpu_ids" || "$create_vnpus" == true ]]; then
   die '请先指定 --vnpu-fractions'
+fi
+if [[ -n "$hbm_bandwidth" ]]; then
+  if [[ -z "$vnpu_fractions" ]]; then
+    [[ "$pp_size" == 4 && "${transport:-gloo}" == gloo && "$head_soc" == 910b &&
+       "$peer_soc" == 910b && "$npu_core_fractions" =~ ^(1|1/2|1/4)(,(1|1/2|1/4)){3}$ &&
+       "$npu_core_fractions" == */* ]] ||
+      die '整卡 HBM 补时需要 910B Gloo PP4，核心比例仅支持 1、1/2、1/4'
+  fi
+  if ! [[ "$other_planner" == false && "$hbm_bandwidth" =~ ^[0-9]+([.][0-9]+)?(,[0-9]+([.][0-9]+)?){2}$ ]] ||
+    ! awk -F, '$1>0 && $2>0 && $3>0 {ok=1} END {exit !ok}' <<< "$hbm_bandwidth"; then
+    die 'HBM 补时需要三个正数，仅支持服务或普通 --profile'
+  fi
+  forward+=(--simulate-hbm-bandwidth "$hbm_bandwidth")
 fi
 single_node=false
 if [[ "$pp_size" == 1 || "$pp_size" == 2 ]]; then

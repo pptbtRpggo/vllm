@@ -50,12 +50,16 @@ def host(tmp_path, *args, local="10.0.0.1"):
     )
 
 
-def launch(result):
+def launch(result, virtual=True):
     assert result.returncode == 0, result.stderr
     cmd = shlex.split(result.stdout)
     start = cmd.index("hetero-pp") + 1
     mount = next(arg for arg in cmd if ",dst=/workspace/model," in arg)
     model = mount.split(",src=")[1].split(",dst=")[0]
+    if not virtual:
+        (Path(model) / "config.json").write_text(
+            json.dumps({"architectures": ["LlamaForCausalLM"], "num_hidden_layers": 48})
+        )
     run = subprocess.run(
         [
             sys.executable,
@@ -73,8 +77,8 @@ def launch(result):
     )
     assert run.returncode == 0, run.stderr
     data = json.loads(run.stdout)
-    plan = PipelinePlan.from_dict(data["plan"], 28)
-    assert plan.has_vnpu and data["transport"] == "gloo"
+    plan = PipelinePlan.from_dict(data["plan"], 28 if virtual else 48)
+    assert plan.has_vnpu is virtual and data["transport"] == "gloo"
     return cmd, data, plan
 
 
@@ -335,3 +339,37 @@ def test_vnpu_middle_profile(tmp_path):
         bad = list(args)
         bad[bad.index(key) + 1] = value
         assert host(tmp_path, *bad).returncode != 0
+
+
+@pytest.mark.parametrize("profile", [False, True])
+def test_gloo_physical_quota_and_delay(tmp_path, profile):
+    args = [
+        "--head", "10.0.0.1", "--peer", "10.0.0.2", "--pp-size", "4",
+        "--head-soc", "910b", "--peer-soc", "910b",
+        "--transport", "gloo", "--devices", "2,5",
+        "--simulate-hbm-bandwidth", "1233.8,1233.8,1233.8",
+    ]
+    for invalid in ("1,1,1,1", "1,1,1/3,1/4"):
+        assert host(tmp_path, *args, "--npu-core-fractions", invalid).returncode
+    args += ["--npu-core-fractions", "1,1,1/2,1/4"]
+    if profile:
+        args += ["--profile", "--profile-mixed"]
+    plans = []
+    for ip in ("10.0.0.1", "10.0.0.2"):
+        cmd, data, plan = launch(host(tmp_path, *args, local=ip), virtual=False)
+        assert "/dev/davinci2" in cmd and "/dev/davinci5" in cmd
+        assert "vdavinci" not in str(cmd) and not plan.has_vnpu
+        assert [s.npu_core_fraction for s in plan.stages] == ["1", "1", "1/2", "1/4"]
+        assert all(s.hbm_gbps is None for s in plan.stages[:2])
+        if profile and data["role"] == "head":
+            assert "PROFILE_VNPU" not in data["profile_environment"]
+            assert data["profile_environment"]["PROFILE_MIXED"] == "1"
+        plans.append(plan)
+    assert plans[0] == plans[1]
+    param = NS(numel=lambda: 500_000_000, element_size=lambda: 2)
+    model = NS(layers=[NS(parameters=lambda: [param])])
+    for i, div in [(2, 2), (3, 4)]:
+        delay = vnpu.HBMDelay.for_decoder(model, (0, 1), plan.stages[i])
+        assert delay.target_gbps == pytest.approx(1233.8 / div)
+        assert delay.target_seconds(186) == pytest.approx((div - 1) / 1233.8)
+        assert delay.target_seconds(187) == 0

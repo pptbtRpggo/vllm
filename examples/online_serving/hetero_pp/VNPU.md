@@ -50,3 +50,13 @@ ID 按本机 `--devices` 顺序填写。预分配模式不创建、不回收实�
 输出的 `hbm_target_ms`、`hbm_wait_ms` 分别是目标与实等时间。
 原始设备计时独立保留。阶段统计和 EdgeShard 每层代价只计一次实际等待。
 若所有批都超过阈值，模拟等待全部为零。此选项用于普通 EdgeShard profiling 和对应服务。
+
+## 双机四张 910B 整卡的 CANN 限核与 HBM 补时
+
+两端使用 Gloo，指定 `--head-soc 910b --peer-soc 910b --pp-size 4`，
+`--layers 12,12,12,12 --npu-core-fractions 1,1,1/2,1/4` 和
+`--simulate-hbm-bandwidth 1233.8,1233.8,1233.8`。不传任何 vNPU 参数。
+三个值分别是整卡参考带宽、半核阶段与四分之一核阶段补时前的带宽，单位 GB/s。
+示例假设限核后带宽与整卡相同，目标分别为 616.9、308.45 GB/s。
+按实测带宽替换示例值。小批补时规则与上述模板模式一致，整卡显存保留。
+`--profile --profile-mixed` 和普通服务使用相同的限核与补时开关。

@@ -86,7 +86,14 @@ class PipelinePlan:
                 raise ValueError("invalid vNPU fraction")
             speeds = item.get("hbm_gbps")
             if speeds is not None and (
-                template == "1"
+                (
+                    template == "1"
+                    and not (
+                        mode == "910b_only"
+                        and item["soc"] == "910B"
+                        and str(fraction) in ("1/2", "1/4")
+                    )
+                )
                 or not isinstance(speeds, (tuple, list))
                 or len(speeds) != 2
                 or not all(
@@ -94,7 +101,7 @@ class PipelinePlan:
                     for x in speeds
                 )
             ):
-                raise ValueError("vNPU needs positive full and measured HBM GB/s")
+                raise ValueError("HBM delay needs a valid quota and positive GB/s values")
             stages.append(
                 Stage(
                     item["node_ip"],

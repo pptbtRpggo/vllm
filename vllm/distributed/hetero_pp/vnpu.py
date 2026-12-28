@@ -60,7 +60,12 @@ class HBMDelay:
         if size <= 0:
             raise ValueError("no local decoder weights for HBM simulation")
         full, measured = stage.hbm_gbps
-        return cls(size, full * float(Fraction(stage.vnpu_fraction)), measured)
+        ratio = stage.vnpu_fraction
+        if ratio == "1":
+            ratio = stage.npu_core_fraction
+        if ratio not in ("1/2", "1/4"):
+            raise ValueError("HBM delay requires a half or quarter stage")
+        return cls(size, full * float(Fraction(ratio)), measured)
 
     def target_seconds(self, tokens: int) -> float:
         if not 0 < tokens < self.token_cutoff:

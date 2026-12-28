@@ -150,16 +150,17 @@ class PipelineActor:
             world_backend=str(torch.distributed.get_backend()),
         )
         if stage.vnpu_fraction != "1":
-            from vllm.distributed.hetero_pp.vnpu import HBMDelay
-
             report["vnpu_fraction"] = stage.vnpu_fraction
             report["vnpu_memory_bytes"] = total
             report["vnpu_cube_cores"] = cores
-            if stage.hbm_gbps:
-                delay = HBMDelay.for_decoder(model, wanted, stage)
-                self.wrapper.worker._hetero_hbm_delay = delay
-                report["hbm_gbps"] = stage.hbm_gbps
-                report["hbm_decoder_bytes"] = delay.decoder_bytes
+        if stage.hbm_gbps:
+            from vllm.distributed.hetero_pp.vnpu import HBMDelay
+
+            delay = HBMDelay.for_decoder(model, wanted, stage)
+            self.wrapper.worker._hetero_hbm_delay = delay
+            report["hbm_gbps"] = stage.hbm_gbps
+            report["hbm_decoder_bytes"] = delay.decoder_bytes
+            report["hbm_target_gbps"] = delay.target_gbps
         if stage.npu_core_fraction != "1":
             report["npu_core_limit"] = self.wrapper.worker._hetero_npu_core_limit
         if plan.gloo_links:

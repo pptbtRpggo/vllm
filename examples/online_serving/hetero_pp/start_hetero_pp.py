@@ -350,8 +350,19 @@ def validate_options(args):
         ):
             raise ValueError("vNPU 模板需要 910B")
     if args.simulate_hbm_bandwidth is not None:
-        if not args.vnpu_fractions or args.profile_ttft or args.profile_closed_loop:
-            raise ValueError("HBM 补时仅适用于 vNPU 服务或 EdgeShard --profile")
+        ratios = args.npu_core_fractions
+        physical = (
+            args.pp_size == 4
+            and args.transport in (None, "gloo")
+            and (args.head_soc or "910b") == args.peer_soc == "910b"
+            and ratios
+            and set(ratios) <= {"1", "1/2", "1/4"}
+            and any(f != "1" for f in ratios)
+        )
+        if not (args.vnpu_fractions or physical) or (
+            args.profile_ttft or args.profile_closed_loop
+        ):
+            raise ValueError("HBM 补时需 vNPU 或 Gloo PP4 限核，服务或普通 --profile")
         speeds = tuple(map(float, args.simulate_hbm_bandwidth.split(",")))
         if len(speeds) != 3 or not all(math.isfinite(x) and x > 0 for x in speeds):
             raise ValueError("--simulate-hbm-bandwidth 需要三个正数，单位 GB/s")
@@ -569,8 +580,11 @@ def make_launch(args, node_ip, python, environment, output=None):
             if ratio == "1":
                 continue
             stage["vnpu_fraction"] = ratio
-            if args.simulate_hbm_bandwidth:
-                full, half, quarter = map(float, args.simulate_hbm_bandwidth.split(","))
+    if args.simulate_hbm_bandwidth:
+        full, half, quarter = map(float, args.simulate_hbm_bandwidth.split(","))
+        ratios = args.vnpu_fractions or args.npu_core_fractions
+        for stage, ratio in zip(plan["stages"], ratios, strict=True):
+            if ratio != "1":
                 stage["hbm_gbps"] = [full, half if ratio == "1/2" else quarter]
     if args.pp_size == 2 and args.vnpu_fractions:
         plan["validation_mode"] = "gloo_pp2"
