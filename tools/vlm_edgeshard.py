@@ -625,6 +625,16 @@ def hybrid_matrix(params):
     """Allow the frozen four-card trial and non-duplicated partial retries."""
     runs = params.get("runs")
     allowed = {(12, 12, 12, 12): {32, 64}, (18, 16, 9, 5): {48, 96}}
+    if "scheduler_fill_rounds" in params:
+        rounds = params["scheduler_fill_rounds"]
+        if (
+            params.get("scheduler_trace") is not True
+            or type(rounds) is not int
+            or not 2 <= rounds <= 10
+            or runs != [dict(layers=[12] * 4, parallel=[32, 48])]
+        ):
+            raise ValueError("Expected paired equal-split PP4 fill probes")
+        allowed = {(12, 12, 12, 12): {32, 48}}
     if not isinstance(runs, list) or not 1 <= len(runs) <= 2:
         raise ValueError("Expected hybrid baseline or throughput runs")
     for run in runs:
@@ -766,6 +776,8 @@ def validate_pp4(params):
                 expected.update(measure_only=True, runs=hybrid_matrix(params))
                 if params.get("scheduler_trace") is True:
                     expected["scheduler_trace"] = True
+                    if "scheduler_fill_rounds" in params:
+                        expected["scheduler_fill_rounds"] = params["scheduler_fill_rounds"]
     elif "vnpu55" in params:
         cut = params.get("vnpu_baseline")
         rates = params.get("hbm_gbps")
@@ -2486,6 +2498,38 @@ class Experiment:
         self.status("groups-reused", groups=reused)
         return reused
 
+    def fill_probes(self, rounds):
+        """Collect paired one-token bursts on one warm, even PP4 deployment."""
+        self.workload.update(
+            scheduler_fill_rounds=rounds, probe_output_tokens=1, probe_ignore_eos=True
+        )
+        # One training-set warmup. Each subsequent client sees precisely
+        # the first C inputs and no replacements for completed requests.
+        waves = [(0, 32)]
+        for i in range(1, rounds + 1):
+            widths = (32, 48) if i % 2 else (48, 32)
+            waves.extend((i, c) for c in widths)
+        for i, width in waves:
+            self.check_cancel()
+            phase = f"pair-fill-{i:02d}-{width}"
+            count = width if i else 100
+            path = self.work / (phase + ".log")
+            self.status(phase, expected=count, logs=[path.name, *self.service_logs])
+            try:
+                raw = self.node(
+                    self.head, "pair", "bench",
+                    f"split-12-12-12-12 {width} fill-{i:02d}", timeout=900, log=path,
+                )
+                marker = f"Verified fixed output on {count} requests, 1 tokens each"
+                if marker.encode() not in raw:
+                    raise ValueError(f"{phase}: missing one-token verification")
+            except (OSError, subprocess.SubprocessError, Cancelled, ValueError):
+                if path.is_file():
+                    self.publish(phase + "-failed.log", path.read_bytes())
+                raise
+        self.archive(self.head, "pair-fill", "client/pair-split-12-12-12-12-*-fill-*")
+        self.status("pair-fill-recorded", counts_verified=True, probes=2 * rounds)
+
     def bench(self, mode, label, width):
         self.check_cancel()
         key = f"{mode}-{label}-{width}"
@@ -3067,8 +3111,11 @@ class Experiment:
                     # Match the frozen equal-split run's 263,936 token KV pool.
                     self.workload["kv_blocks"] = 2062 if split == "18,16,9,5" else None
                 with self.running(mode, "serve", split):
-                    for width in run["parallel"]:
-                        self.bench(mode, label, width)
+                    if "scheduler_fill_rounds" in params:
+                        self.fill_probes(params["scheduler_fill_rounds"])
+                    else:
+                        for width in run["parallel"]:
+                            self.bench(mode, label, width)
                 for host in hosts:
                     self.archive(
                         host,

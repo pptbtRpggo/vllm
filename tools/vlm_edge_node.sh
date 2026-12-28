@@ -1027,7 +1027,7 @@ PY
     if [[ $4 == split-* && $6 == eval && ${7:-} != 150 ]]; then exit 2; fi
     target="$mode-$4-$5"
     part=$6
-    [[ $part == warmup || $part == eval ]] || exit 2
+    [[ $part == warmup || $part == eval || $part =~ ^fill-(0[0-9]|10)$ ]] || exit 2
     fixed=${8:-}
     if [[ -n "$fixed" ]]; then
       [[ $4 == split-* && $fixed =~ ^[1-9][0-9]{0,3}$ && $fixed -le 1024 ]] || exit 2
@@ -1046,7 +1046,21 @@ PY
     if [[ $part == warmup ]]; then count=100; fi
     dest="/results/$target-$part"
     policy=fixed
-    if [[ $pp == 4 ]] && grep -q '"max_output_tokens"' pp4.json; then
+    if [[ $part == fill-* ]]; then
+      [[ $# == 6 && $pp == 4 && $transport == gloo && $budget == 4096 &&
+         $mode == pair && $4 == split-12-12-12-12 && $5 =~ ^(32|48)$ ]] || exit 2
+      fixed=1
+      if [[ $part == fill-00 ]]; then
+        dataset=warmup.jsonl
+        count=100
+      else
+        echo "$eval_sha  client/eval_150.jsonl" | sha256sum -c -
+        count=$5
+        dataset="fill-$count.jsonl"
+        head -n "$count" client/eval_150.jsonl > "client/$dataset"
+        [[ $(awk 'END{print NR}' "client/$dataset") == "$count" ]] || exit 2
+      fi
+    elif [[ $pp == 4 ]] && grep -q '"max_output_tokens"' pp4.json; then
       [[ -z "$fixed" && $4 == split-* && $mode == pair ]] || exit 2
       policy=eos
       fixed=512

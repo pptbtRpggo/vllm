@@ -1490,6 +1490,17 @@ def test_hybrid_pp4_measurement_uses_pinned_schedule(monkeypatch):
         dict(baseline, parallel=[32]), dict(chosen, parallel=[48]),
     ])
     assert v.validate_job(dict(job, parameters=traced)) == traced
+    fill = dict(traced, scheduler_fill_rounds=10, runs=[
+        dict(baseline, parallel=[32, 48]),
+    ])
+    assert v.validate_job(dict(job, parameters=fill)) == fill
+    for patch in [
+        dict(scheduler_trace=False), dict(runs=traced["runs"]),
+        dict(scheduler_fill_rounds=True), dict(scheduler_fill_rounds=11),
+        dict(scheduler_fill_rounds=0),
+    ]:
+        with pytest.raises(ValueError):
+            v.validate_job(dict(job, parameters=dict(fill, **patch)))
     with pytest.raises(ValueError):
         v.validate_pp4(dict(spec, scheduler_trace="true"))
 
@@ -1558,3 +1569,29 @@ class Scheduler:
     assert s._pp4_events == [] and s._pp4_steps == {}
     with pytest.raises(ValueError):
         v.pp4_scheduler_trace_source(new.replace(b"self.current_step = 0", b"self.current_step = 1"))
+
+def test_fill_probes_alternate_on_equal_service(tmp_path):
+    exp = object.__new__(v.Experiment)
+    exp.workload, exp.work, exp.head, exp.service_logs = {}, tmp_path, "53", []
+    calls = []
+    exp.check_cancel = lambda: None
+    exp.status = lambda *args, **kwargs: None
+    exp.archive = lambda *args: None
+
+    def node(host, mode, action, args, **kwargs):
+        assert (host, mode, action) == ("53", "pair", "bench")
+        calls.append(args)
+        _, width, label = args.split()
+        count = "100" if label == "fill-00" else width
+        return f"Verified fixed output on {count} requests, 1 tokens each".encode()
+
+    exp.node = node
+    exp.fill_probes(2)
+    assert calls == [
+        "split-12-12-12-12 " + x for x in (
+            "32 fill-00", "32 fill-01", "48 fill-01", "48 fill-02", "32 fill-02"
+        )
+    ]
+    exp.node = lambda *args, **kwargs: b"no verification"
+    with pytest.raises(ValueError, match="missing one-token"):
+        exp.fill_probes(2)
