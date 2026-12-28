@@ -446,7 +446,17 @@ def qwen_triple_serve(raw):
     if src.count(marker) != 1:
         raise ValueError("Unknown triple vNPU launcher")
     src = src.replace(marker, b"            not args.two_plus_one\n")
-    entries[key] = (mode, src)
+    entries[key] = (mode, src.replace(b"Gloo profiling", b"Gloo PP3", 1))
+
+    # The host checks the topology before it can create a temporary vNPU.
+    # Apply the same change to the outer launcher, only in the PP3 SLO bundle.
+    shell = f"{ENTRY}/start_hetero_pp_docker.sh"
+    perm, script = entries[shell]
+    guard = b'[[ "$profile" == true && "$two_plus_one" == false && "$head_soc" == 910b &&'
+    if script.count(guard) != 1:
+        raise ValueError("Unknown triple vNPU Docker launcher")
+    script = script.replace(guard, guard.replace(b'"$profile" == true && ', b""))
+    entries[shell] = (perm, script.replace(b"Gloo profiling", b"Gloo PP3", 1))
     return canonical_source(entries)
 
 

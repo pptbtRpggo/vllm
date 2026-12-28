@@ -1656,3 +1656,39 @@ def test_qwen_slo_requires_matching_workload_and_cards(mode, monkeypatch):
     ]:
         with pytest.raises(ValueError):
             v.validate_job(dict(job, parameters=dict(spec, **patch)))
+
+
+def test_triple_slo_allows_serving_in_both_launchers():
+    launcher = f"{v.ENTRY}/start_hetero_pp.py"
+    shell = f"{v.ENTRY}/start_hetero_pp_docker.sh"
+    py_guard = b"            args.profile\n            and not args.two_plus_one\n"
+    sh_guard = (
+        b'[[ "$profile" == true && "$two_plus_one" == false && "$head_soc" == 910b &&\n'
+        b'   "$middle_soc" == 910b && "$peer_soc" == 310p && '
+        b'"$vnpu_fractions" == 1,1/2,1 ]] || exit 2'
+    )
+    files = {launcher: ("100644", py_guard), shell: ("100755", sh_guard)}
+    result = v.source_entries(v.qwen_triple_serve(v.canonical_source(files)))
+    assert result[launcher] == ("100644", b"            not args.two_plus_one\n")
+    perm, script = result[shell]
+    assert perm == "100755"
+    inputs = dict(
+        profile="false", two_plus_one="false", head_soc="910b",
+        middle_soc="910b", peer_soc="310p", vnpu_fractions="1,1/2,1",
+    )
+
+    def accepts(**changes):
+        return subprocess.run(
+            ["bash", "-c", script.decode()], env={**inputs, **changes}
+        ).returncode == 0
+
+    assert accepts()
+    assert accepts(profile="true")
+    assert not accepts(two_plus_one="true")
+    assert not accepts(middle_soc="310p")
+    assert not accepts(peer_soc="910b")
+    assert not accepts(vnpu_fractions="1,1/4,1")
+    for variant in (b"", sh_guard + b"\n" + sh_guard):
+        files[shell] = ("100755", variant)
+        with pytest.raises(ValueError, match="Docker launcher"):
+            v.qwen_triple_serve(v.canonical_source(files))
