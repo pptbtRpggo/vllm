@@ -131,6 +131,7 @@ if [[ $run == service_pair || $run == release_replica ]]; then
     fi
     scan_pair() {
         local info rows idx pid cid all top meta parent mounts live service matches
+        local leader standalone runtime
         info=$(timeout 10s npu-smi info </dev/null)
         rows=$(awk -F'|' '
             $2 ~ /^ *[0-9]+ +[0-9]+ *$/ && $3 ~ /^ *[0-9]+ *$/ {
@@ -152,7 +153,7 @@ if [[ $run == service_pair || $run == release_replica ]]; then
                 parent=$(awk -v p="$pid" '$1==p {print $2}' <<< "$top")
                 [[ -n $parent ]] || continue
                 matches=$((matches+1))
-                meta=$(timeout 5s docker inspect -f '{{.Id}} {{.Name}} {{.State.Pid}} {{.State.StartedAt}} {{.State.Running}} {{.HostConfig.AutoRemove}} {{.HostConfig.RestartPolicy.Name}}{{range .HostConfig.Devices}} {{.PathOnHost}}{{end}}' "$cid" </dev/null)
+                meta=$(timeout 5s docker inspect -f '{{.Id}} {{.Name}} {{.State.Pid}} {{.State.StartedAt}} {{.State.Running}} {{.HostConfig.AutoRemove}} {{.HostConfig.RestartPolicy.Name}}{{range .HostConfig.Devices}} {{.PathOnHost}}{{end}}{{range .Mounts}}{{if or (eq (printf "%.12s" .Source) "/dev/davinci") (eq (printf "%.13s" .Source) "/dev/vdavinci")}} {{.Source}}{{end}}{{end}}' "$cid" </dev/null)
                 echo "container $meta"
                 echo "process tree (PID PPID name)"
                 head -30 <<< "$top"
@@ -161,13 +162,29 @@ if [[ $run == service_pair || $run == release_replica ]]; then
                 echo "NPU processes in container: $live"
                 mounts=$(awk '{for(i=8;i<=NF;i++)if ($i~/^\/dev\/v?davinci[0-9]+$/)print $i}' <<< "$meta")
                 service=$(awk -v p="$parent" '$1==p {print $3}' <<< "$top")
-                if [[ $live != "$idx $pid" || $mounts != "/dev/davinci$idx" ||
-                      $meta != "$cid "* || $(awk '{print $5}' <<< "$meta") != true ||
+                leader=$(awk '{print $3}' <<< "$meta")
+                # Ascend runtimes may inject devices without Docker --device.
+                # Only accept a dedicated top-level vLLM server whose engine
+                # owns exactly one NPU, and never a shell, sidecar or TP pair.
+                standalone=$(awk -v l="$leader" -v e="$pid" '
+                    NR==1 {next}
+                    $1==l {main++; next}
+                    $2!=l {extra++; next}
+                    $1==e && $3~/^VLLM(::)?EngineCor(e)?$/ {eng++; next}
+                    $3~/^python[0-9.]*$/ {helpers++; next}
+                    {extra++}
+                    END {print (main==1 && eng==1 && !extra && helpers<=1)?"yes":"no"}' <<< "$top")
+                runtime=$(timeout 5s docker inspect -f '{{range .Config.Env}}{{if eq (printf "%.23s" .) "ASCEND_VISIBLE_DEVICES="}}{{println .}}{{end}}{{end}}' "$cid" </dev/null)
+                echo "direct_parent=$parent leader=$leader standalone=$standalone"
+                if [[ $live != "$idx $pid" || $standalone != yes || $parent != "$leader" ||
+                      ( -n $mounts && $mounts != "/dev/davinci$idx" ) ||
+                      ( -n $runtime && $runtime != "ASCEND_VISIBLE_DEVICES=$idx" ) ||
+                      $meta != "$cid "* || $(awk '{print $5,$6,$7}' <<< "$meta") != "true false no" ||
                       ! $service =~ ^(vllm|python[0-9.]*)$ ]]; then
                     eligible=no
                 fi
                 ids[$idx]=$cid
-                stamps[$idx]=$(printf '%s\n' "$meta" "$idx $pid $parent" "$top" | sha256sum | cut -d' ' -f1)
+                stamps[$idx]=$(printf '%s\n' "$meta" "$runtime" "$idx $pid $parent" "$top" | sha256sum | cut -d' ' -f1)
             done
             if [[ $matches != 1 ]]; then eligible=no; fi
         done

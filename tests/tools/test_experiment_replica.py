@@ -47,10 +47,16 @@ case "$1" in
     ps) echo "$LEFT"; echo "$RIGHT" ;;
     inspect)
         if test "$4" = "$LEFT"; then n=0; else n=1; fi
-        echo "$4 /service 99 $START true false no /dev/davinci$n" ;;
+        case "$3" in
+        *ASCEND_VISIBLE_DEVICES*)
+            if test "$CONFLICT" = yes; then echo ASCEND_VISIBLE_DEVICES=6; fi ;;
+        *)
+            echo "$4 /service 99 $START true false no" ;;
+        esac ;;
     top)
         echo 'PID PPID COMMAND'
         echo '99 1 vllm'
+        if test "$SHELL_JOB" = yes; then echo '123 99 bash'; fi
         if test "$2" = "$LEFT"; then
             echo '1212 99 VLLMEngineCore'
             if test "$BOTH" = yes; then echo '3434 99 VLLMEngineCore'; fi
@@ -87,6 +93,8 @@ esac
     valid = [*args, str(now + 240)]
     assert run(*args, str(now - 1)).returncode
     assert run(*valid, BOTH="yes").returncode
+    assert run(*valid, CONFLICT="yes").returncode
+    assert run(*valid, SHELL_JOB="yes").returncode
     assert run(*valid, START="replaced").returncode
     assert run(*valid[:2], "1", *valid[3:]).returncode
     stops = tmp_path / "stops"
