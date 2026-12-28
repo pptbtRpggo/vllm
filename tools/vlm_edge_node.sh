@@ -47,10 +47,16 @@ if [[ -f cann_profile ]]; then
   model="${model%/*}/Qwen2-VL-7B-Instruct"
   cann_profile=true transport=gloo
 fi
+slo=false
+if [[ -f slo_qwen ]]; then
+  [[ -f bench.conf && ($mode == local || $(cat slo_qwen) == "$mode") ]] || exit 2
+  slo=true transport=gloo
+fi
 virtual_profile=false
 if [[ -f vnpu_profile ]]; then
-  [[ $(cat vnpu_profile) == "$mode" && ( ($pp == 2 && $mode == pair) ||
-      ($pp == 3 && $mode == triple) ) ]] || exit 2
+  [[ ($slo == true && $mode == local && $host == "$head") ||
+      ( $(cat vnpu_profile) == "$mode" && ( ($pp == 2 && $mode == pair) ||
+        ($pp == 3 && $mode == triple) ) ) ]] || exit 2
   model="${model%/*}/Qwen2-VL-7B-Instruct"
   virtual_profile=true transport=gloo
 fi
@@ -72,13 +78,14 @@ if [[ -f bench.conf && $action =~ ^(serve|profile|ttft|prepare|rank|bench)$ ]]; 
   [[ $budget =~ ^(512|768|1024|1536|2048|2304|2560|3072|3584|4096|8192|16384)$ && $extra =~ ^(0|2048)$ ]] || exit 2
   [[ $train_sha =~ ^[0-9a-f]{64}$ && $eval_sha =~ ^[0-9a-f]{64}$ ]] || exit 2
   context=4608 blocks=3456
+  if "$slo"; then context=8192; fi
   if [[ $pp == 4 ]] && grep -Eq '"max_output_tokens": 256[,}]' pp4.json; then
     context=8192
   fi
   training="$PWD/train_bench.jsonl"
   sample="$PWD/eval_bench.jsonl"
   printf '%s  %s\n' "$train_sha" "$training" "$eval_sha" "$sample" | sha256sum -c --status -
-  if [[ $pp -ge 3 && $action =~ ^(prepare|bench)$ ]]; then
+  if [[ $pp -ge 3 && $slo == false && $action =~ ^(prepare|bench)$ ]]; then
     sample="$PWD/llama_eval.jsonl"
     read -r eval_sha <llama.sha256
     echo "$eval_sha  $sample" | sha256sum -c --status -
@@ -547,7 +554,7 @@ PY
     if ! is_idle "$card" <<< "$info"; then
       echo "NPU $card no longer idle"; exit 4
     fi
-    if [[ $host == 55 && $pp == 4 && $transport == gloo ]] || "$virtual_profile" || "$cann_profile"; then
+    if [[ $host == 55 && $pp == 4 && $transport == gloo ]] || "$virtual_profile" || "$cann_profile" || "$slo"; then
       for ((vid=100+16*card; vid<=115+16*card; vid++)); do
         [[ ! -e /dev/vdavinci$vid ]] || { echo "Existing vNPU on $card"; exit 4; }
       done
@@ -646,15 +653,16 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
                   --gloo-links "192.168.23.29,192.168.23.28,192.168.24.25,192.168.24.35")
       fi
     elif "$virtual_profile"; then
-      [[ $action == profile && $cards =~ ^[0-7]$ &&
-         ! -f bench.conf && -z ${NPU_CORE_FRACTIONS:-}${VNPU55:-} ]] || exit 2
+      [[ $cards =~ ^[0-7]$ && -z ${NPU_CORE_FRACTIONS:-}${VNPU55:-} &&
+         ( ($action == profile && ! -f bench.conf) ||
+           ($slo == true && $action == serve && $context == 8192) ) ]] || exit 2
       if [[ $pp == 2 ]]; then
-        [[ $layers == 14,14 ]] || exit 2
+        [[ $layers == 14,14 || ($slo == true && ($layers == 19,9 || $layers == 27,1)) ]] || exit 2
         ratios=1/2,1/4
         pp4_network
         net_args+=(--peer "$peer_ip" --head-soc 910b --peer-soc 910b)
       else
-        [[ $layers == 10,9,9 ]] || exit 2
+        [[ $layers == 10,9,9 || ($slo == true && ($layers == 16,9,3 || $layers == 26,1,1)) ]] || exit 2
         ratios=1,1/2,1
         net_args=(--head-soc 910b --middle 141.147.135.53 --middle-soc 910b
                   --peer "$peer_ip" --peer-soc 310p --ray-port "$((api+2500))"
@@ -740,12 +748,15 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
             "${net_args[@]}" --vnpu-fractions "$ratios" --create-vnpus
             --simulate-hbm-bandwidth 1233.8,1118.1,801.8 --gpu-memory-utilization 0.9
             --block-size 128 --api-port "$api" --master-port "$master" --startup-timeout 900
-            --num-gpu-blocks-override 512)
-      if [[ ${PP2_MIXED:-0} == 1 ]]; then
+            )
+      if "$slo"; then
+        args+=(--max-model-len "$context" --max-num-batched-tokens "$budget" --max-num-seqs 96)
+      elif [[ ${PP2_MIXED:-0} == 1 ]]; then
+        args+=(--num-gpu-blocks-override 512)
         args+=(--max-model-len 4608 --max-num-batched-tokens 4096 --max-num-seqs 14
                --profile-mixed --profile-mixed-chunk 0)
       else
-        args+=(--max-model-len 4096 --max-num-batched-tokens 8192 --max-num-seqs 16)
+        args+=(--max-model-len 4096 --max-num-batched-tokens 8192 --max-num-seqs 16 --num-gpu-blocks-override 512)
       fi
     elif [[ $pp == 4 && $fractions == 1,1,1,1/4 ]]; then
       [[ ($action == serve || $action == profile) && $transport == gloo &&
@@ -809,6 +820,9 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
         elif [[ $action == profile && $layers == 14,14 && ! -f bench.conf ]]; then
           args+=(--max-model-len 4096 --max-num-batched-tokens 8192
                  --max-num-seqs 16 --num-gpu-blocks-override 512)
+        elif [[ $action == serve && $slo == true && $context == 8192 &&
+                ($layers == 14,14 || $layers == 19,9 || $layers == 27,1) ]]; then
+          args+=(--max-model-len "$context" --max-num-batched-tokens "$budget" --max-num-seqs 96)
         elif [[ $action == serve && -f bench.conf && $context == 4608 &&
                 ($budget == 4096 || $budget == 8192 || $budget == 16384) &&
                 ($layers == 14,14 || $layers == 27,1) ]]; then

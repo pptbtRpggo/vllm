@@ -437,9 +437,22 @@ def pp4_gloo_source(raw, *, triple=False):
     return canonical_source(entries), source_digest(entries)
 
 
+def qwen_triple_serve(raw):
+    """Permit the same profiled 910B/half-910B/310P layout in serving mode."""
+    entries = source_entries(raw)
+    key = f"{ENTRY}/start_hetero_pp.py"
+    mode, src = entries[key]
+    marker = b"            args.profile\n            and not args.two_plus_one\n"
+    if src.count(marker) != 1:
+        raise ValueError("Unknown triple vNPU launcher")
+    src = src.replace(marker, b"            not args.two_plus_one\n")
+    entries[key] = (mode, src)
+    return canonical_source(entries)
+
+
 def workload_bundle(
     blob, budget, extra, lane=None, length_trial=None, pp4=None, pp3=None,
-    *, vnpu=False, scheduler_trace=False,
+    *, vnpu=False, scheduler_trace=False, slo_qwen=None,
 ):
     """Prepare identical training, warmup and evaluation inputs for both hosts."""
     with tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz") as pkg:
@@ -456,6 +469,19 @@ def workload_bundle(
     ):
         raise ValueError("Unexpected base dataset")
     metadata = {}
+    if slo_qwen is not None:
+        validate_slo_qwen(slo_qwen)
+        if not vnpu or pp3 or pp4 or scheduler_trace:
+            raise ValueError("Unexpected Qwen SLO mode")
+        mode = slo_qwen["topology"]
+        files["slo_qwen"] = mode.encode()
+        if mode != "local":
+            files["vnpu_profile"] = mode.encode()
+        if mode == "triple":
+            files["pp3.json"] = b"{}"
+            files["source.tar"] = qwen_triple_serve(files["source.tar"])
+        metadata.update(slo_mode=mode, transport="gloo", max_num_seqs=96,
+                        matrix=slo_qwen["runs"])
     if length_trial is not None:
         if "eval_indices" in length_trial:
             sample, ids = sample_150(files["source.tar"], length_trial["eval_indices"])
@@ -517,7 +543,7 @@ def workload_bundle(
                 sample,
                 length_trial["eval"],
                 tokens=exact,
-                shared_qwen=vnpu and budget == 8192 and chunk == 4096,
+                shared_qwen=bool(slo_qwen) or (vnpu and budget == 8192 and chunk == 4096),
             )
             files["source.tar"], sha = pp4_chunk_source(
                 files["source.tar"], "gloo" if vnpu else "hccl", chunk
@@ -529,6 +555,10 @@ def workload_bundle(
         raise ValueError("Unsupported input extension")
     train_sha = hashlib.sha256(train).hexdigest()
     eval_sha = hashlib.sha256(sample).hexdigest()
+    if slo_qwen:
+        preset = SLO_TRIALS[slo_key(length_trial, slo_qwen["slo_qwen"])]
+        if (budget, chunk, eval_sha) != (preset[0], preset[1], preset[4]):
+            raise ValueError("Qwen SLO input changed")
     files["train_bench.jsonl"] = train
     files["eval_bench.jsonl"] = sample
     files["bench.conf"] = f"{budget} {extra} {train_sha} {eval_sha}\n".encode()
@@ -545,7 +575,7 @@ def workload_bundle(
         **metadata,
         token_budget=budget,
         extra_input_tokens=None if length_trial else extra,
-        max_model_len=8192 if hybrid_bench else 4608,
+        max_model_len=8192 if hybrid_bench or slo_qwen else 4608,
         kv_blocks=(1536 if pp4 and not hybrid_bench else None) if vnpu else 3456,
         train_sha256=train_sha,
         base_eval_sha256=hashlib.sha256(files["eval_150.jsonl"]).hexdigest(),
@@ -1004,8 +1034,66 @@ def validate_selected(params):
         raise ValueError("Changed selected-rank experiment controls")
 
 
+def validate_slo_qwen(params):
+    """Restrict Qwen requests to the matched PP4 inputs and profiled layouts."""
+    mode = params.get("topology")
+    hosts = {"local": ("55",), "pair": ("53", "55"), "triple": PP3_HOSTS}
+    required = {"local": {8, 16}, "pair": {8, 64}, "triple": {8, 16, 32}}
+    if not isinstance(mode, str) or mode not in hosts:
+        raise ValueError("Unknown Qwen deployment")
+    preset = SLO_TRIALS.get(slo_key(params.get("length_trial"), params["slo_qwen"]))
+    cards = params.get("devices")
+    if (
+        not preset or not lower_hex(params.get("source_sha256"))
+        or not isinstance(cards, dict) or set(cards) != set(hosts[mode])
+    ):
+        raise ValueError("Missing frozen Qwen source, inputs or hosts")
+    for devices in cards.values():
+        if (not isinstance(devices, list) or len(devices) != (2 if mode == "local" else 1)
+                or any(type(n) is not int or n not in range(8) for n in devices)
+                or len(set(devices)) != len(devices)):
+            raise ValueError("Invalid Qwen card allocation")
+    runs = params.get("runs")
+    if not isinstance(runs, list) or not 1 <= len(runs) <= 2:
+        raise ValueError("Expected one or two Qwen splits")
+    base = required[mode]
+    high = {3 * width // 2 for width in base}
+    allowed = (
+        {(10, 9, 9): base, (16, 9, 3): high, (26, 1, 1): high}
+        if mode == "triple"
+        else {(14, 14): base, (19, 9): high, (27, 1): high}
+    )
+    seen = set()
+    for run in runs:
+        if not isinstance(run, dict) or set(run) != {"layers", "parallel"}:
+            raise ValueError("Unexpected Qwen run")
+        split, widths = run["layers"], run["parallel"]
+        if (not isinstance(split, list) or not isinstance(widths, list) or not widths
+                or any(type(n) is not int for n in split + widths)
+                or len(set(widths)) != len(widths) or seen.intersection(widths)
+                or not set(widths) <= allowed.pop(tuple(split), set())):
+            raise ValueError("Invalid Qwen split or concurrency")
+        seen.update(widths)
+    expected = dict(
+        action="vlm_edgeshard", topology=mode, stage="matrix",
+        source_sha256=params["source_sha256"],
+        devices=cards, length_trial=params["length_trial"], runs=runs,
+        slo_qwen=params["slo_qwen"], eval_count=150, fixed_output_tokens=32,
+        token_budget=preset[0], extra_input_tokens=0,
+        hbm_gbps=[1233.8, 1118.1, 801.8],
+    )
+    if mode == "local":
+        expected.update(local_host="55", vnpu55=cards["55"])
+    else:
+        expected.update(vnpu_nodes={h: c[0] for h, c in cards.items()})
+    if json.dumps(params, sort_keys=True) != json.dumps(expected, sort_keys=True):
+        raise ValueError("Unexpected Qwen SLO controls")
+
+
 def validate_matrix(params):
     """Check the PP2 workload before allocating a server or contacting SSH."""
+    if "slo_qwen" in params:
+        return validate_slo_qwen(params)
     if "selected_ranks" in params:
         return validate_selected(params)
     if "pp3" in params or params.get("topology") == "triple":
@@ -1218,6 +1306,9 @@ def validate_job(job):
         keys.add("source_sha256")
     elif job["commit"] != SOURCE:
         raise ValueError("Expected the installed source or an explicit source digest")
+    if "slo_qwen" in params:
+        validate_slo_qwen(params)
+        return params
     if "cann_nodes" in params:
         cards = params["cann_nodes"]
         mode = params.get("topology")
@@ -2193,7 +2284,14 @@ class Experiment:
                     env = f"NPU_CORE_FRACTIONS={self.core_fractions} "
                     if "vnpu_nodes" in self.workload:
                         expected = {"pair": EQUAL, "triple": "10,9,9"}
-                        if action != "profile" or expected.get(mode) != split:
+                        serving = (
+                            action == "serve" and self.workload.get("slo_mode") == mode
+                            and split in [
+                                ",".join(map(str, row["layers"]))
+                                for row in self.workload["matrix"]
+                            ]
+                        )
+                        if not serving and (action != "profile" or expected.get(mode) != split):
                             raise ValueError("Unexpected dual-host vNPU execution")
                         env = "PP2_MIXED=1 " if self.workload.get("mixed_profile") else ""
                     if "vnpu55" in self.workload:
@@ -2302,7 +2400,7 @@ class Experiment:
                     clean = False
                 raw = log.read_bytes()
                 self.publish(log.name, raw)
-                if host in self.workload.get("vnpu_nodes", {}) and (
+                if action != "client" and host in self.workload.get("vnpu_nodes", {}) and (
                     mode == "pair" or host == "53"
                 ):
                     vid = 100 + 16 * self.workload["vnpu_nodes"][host]
@@ -2320,7 +2418,8 @@ class Experiment:
                         and (action == "serve" or self.workload.get("pp4"))):
                     for card in self.workload["vnpu55"]:
                         vid = 100 + 16 * card
-                        if f"Destroy vnpu {vid} success".encode() not in raw:
+                        if (f"Destroy vnpu {vid} success".encode() not in raw
+                                and f"已回收本轮 vNPU {vid}".encode() not in raw):
                             clean = False
                             print("Check vNPU cleanup", host, vid, flush=True)
             if not clean:
@@ -3118,7 +3217,7 @@ class Experiment:
             if (
                 mode == "triple"
                 and host == "63"
-                and "idle_peer_sha256" in params["pp3"]
+                and "idle_peer_sha256" in params.get("pp3", {})
             ):
                 pin = params["pp3"]["idle_peer_sha256"]
                 if not lower_hex(pin) or cards != "7":
@@ -3137,7 +3236,7 @@ class Experiment:
                 cfg.get("resume"),
                 pinned=cfg if "max_output_tokens" in cfg else None,
             )
-        if mode == "triple":
+        if mode == "triple" and "slo_qwen" not in params:
             runs = self.pp3_profile(params["pp3"]["uniform"])
         if params.get("edgeshard"):
             runs = self.profiled_runs(mode, runs[0])
@@ -3318,7 +3417,9 @@ class Experiment:
                     resume.get("length_trial"),
                     resume.get("pp4"),
                     resume.get("pp3"),
-                    vnpu=("vnpu55" in self.workload or "cann_hbm" in self.workload),
+                    vnpu=("vnpu55" in self.workload or "cann_hbm" in self.workload
+                          or "slo_qwen" in resume),
+                    slo_qwen=resume if "slo_qwen" in resume else None,
                     scheduler_trace=resume.get("scheduler_trace", False),
                 )
                 self.workload.update(metadata)

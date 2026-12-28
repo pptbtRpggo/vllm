@@ -1609,3 +1609,39 @@ def test_fill_probes_alternate_on_equal_service(tmp_path):
     exp.node = lambda *args, **kwargs: b"no verification"
     with pytest.raises(ValueError, match="missing one-token"):
         exp.fill_probes(2)
+
+
+@pytest.mark.parametrize("mode", ["local", "pair", "triple"])
+def test_qwen_slo_requires_matching_workload_and_cards(mode, monkeypatch):
+    trial = dict(chunk=528, eval_indices=[1, 2])
+    lengths = [100, 200]
+    key = v.slo_key(trial, lengths)
+    monkeypatch.setitem(v.SLO_TRIALS, key, (2048, 528, 300, "b" * 64, "c" * 64))
+    cards = {"55": [2, 5]} if mode == "local" else {"53": [5], "55": [5]}
+    if mode == "triple":
+        cards["63"] = [7]
+    eq, tp = ([10, 9, 9], [16, 9, 3]) if mode == "triple" else ([14, 14], [19, 9])
+    spec = dict(
+        action="vlm_edgeshard", topology=mode, stage="matrix",
+        devices=cards, length_trial=trial, slo_qwen=lengths, source_sha256="1" * 64,
+        runs=[dict(layers=eq, parallel=[8]), dict(layers=tp, parallel=[12])],
+        eval_count=150, fixed_output_tokens=32, token_budget=2048,
+        extra_input_tokens=0, hbm_gbps=[1233.8, 1118.1, 801.8],
+    )
+    if mode == "local":
+        spec.update(local_host="55", vnpu55=cards["55"])
+    else:
+        spec.update(vnpu_nodes={h: c[0] for h, c in cards.items()})
+    job = dict(id="job-plan-qwen-slo", commit="a" * 40, parameters=spec)
+    assert v.validate_job(job) == spec
+    v.validate_matrix(spec)
+    for patch in [
+        dict(token_budget=1024), dict(extra_input_tokens=2048),
+        dict(length_trial=dict(trial, eval_indices=[2, 1])),
+        dict(slo_qwen=[200, 100]), dict(devices={"55": [2, 2]}),
+        dict(fixed_output_tokens=31), dict(hbm_gbps=[1, 2, 3]),
+        dict(runs=[dict(layers=eq, parallel=[12])]),
+        dict(runs=[dict(layers=tp, parallel=[8])]), dict(vnpu_nodes={}),
+    ]:
+        with pytest.raises(ValueError):
+            v.validate_job(dict(job, parameters=dict(spec, **patch)))
