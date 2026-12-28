@@ -1081,6 +1081,10 @@ def validate_job(job):
         ):
             raise ValueError("Expected two distinct physical cards for 55 profiling")
         keys.update(("vnpu55", "local_host"))
+        if "mixed_profile" in params:
+            if params["stage"] != "profile" or params["mixed_profile"] is not True:
+                raise ValueError("Expected a Gloo PP2 mixed profile")
+            keys.add("mixed_profile")
         if "hbm_gbps" in params:
             values = params["hbm_gbps"]
             if (
@@ -1931,6 +1935,8 @@ class Experiment:
                             raise ValueError("Only 55 local vNPU PP2 is supported")
                         rates = self.workload.get("hbm_gbps", [])
                         env = "VNPU55=" + (",".join(map(str, rates)) or "native") + " "
+                        if self.workload.get("mixed_profile"):
+                            env += "PP2_MIXED=1 "
                     if action == "ttft":
                         args += " " + str(self.fixed_output_tokens or 1024)
                 cmd = (
@@ -2871,6 +2877,10 @@ class Experiment:
         if source_job and "vnpu55" in params:
             self.head = "55"
             self.workload.update(vnpu55=params["vnpu55"], vnpu_fractions="1/2,1/4")
+            if params.get("mixed_profile"):
+                self.workload.update(mixed_profile=True, profile_max_num_seqs=14,
+                                     token_budget=4096, long_prefill_token_threshold=0,
+                                     max_model_len=4608, kv_blocks=512)
             if "pp4" in params:
                 self.workload.update(
                     vnpu_fractions="1,1,1/2,1/4",

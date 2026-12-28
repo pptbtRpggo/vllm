@@ -711,7 +711,11 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
               --name "$name" --layers "$layers" --log-dir "$dir" --head "$head_ip"
               --vnpu-fractions 1/2,1/4 --create-vnpus --gpu-memory-utilization 0.9
               --block-size 128 --api-port "$api" --ray-port "$master" --startup-timeout 900)
-        if [[ $action == profile && $layers == 14,14 && ! -f bench.conf ]]; then
+        if [[ $action == profile && $layers == 14,14 && ! -f bench.conf && ${PP2_MIXED:-0} == 1 ]]; then
+          args+=(--max-model-len 4608 --max-num-batched-tokens 4096
+                 --max-num-seqs 14 --num-gpu-blocks-override 512
+                 --profile-mixed --profile-mixed-chunk 0)
+        elif [[ $action == profile && $layers == 14,14 && ! -f bench.conf ]]; then
           args+=(--max-model-len 4096 --max-num-batched-tokens 8192
                  --max-num-seqs 16 --num-gpu-blocks-override 512)
         elif [[ $action == serve && -f bench.conf && $context == 4608 &&
@@ -747,7 +751,9 @@ print("NPU_OPEN_OK")' "$chip" "$card" 2>&1; then
     fi
     if [[ $action == profile ]]; then
       args+=(--profile)
-      if [[ $pp == 2 ]] || "$virtual_profile"; then args+=(--profile-dataset "$training"); fi
+      if [[ $pp == 2 && ${PP2_MIXED:-0} != 1 ]] || "$virtual_profile"; then
+        args+=(--profile-dataset "$training")
+      fi
     fi
     timeout -k 90s 6h bash "$entry/start_hetero_pp_docker.sh" "${args[@]}" 2>&1 | tee "$dir/launch.log"
     ;;

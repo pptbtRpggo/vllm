@@ -1024,6 +1024,10 @@ def test_vnpu55_pinned_profile():
         hbm_gbps=[1000, 950, 900],
     )
     job = dict(id="job-plan-vnpu55-001", commit="a" * 40, parameters=params)
+    mixed = dict(params, mixed_profile=True)
+    assert v.validate_job(dict(job, parameters=mixed)) == mixed
+    with pytest.raises(ValueError):
+        v.validate_job(dict(job, parameters=dict(params, mixed_profile="true")))
     assert v.validate_job(job) == params
     for patch in (
         dict(local_host="53"),
