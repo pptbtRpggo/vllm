@@ -361,6 +361,174 @@ bash examples/online_serving/hetero_pp/start_hetero_pp_docker.sh \
 省略目标长度时按参考轮的输入、输出长度顺序循环取样。新并发超过实测并发时，
 首轮多出的请求按实测平均发送间隔外推。跨并发的分层排名需要独立压测核对。
 
+如需定位 TTFT 误差，在 `TABLE` 中准备至少两种分层、两轮不同提示词的普通服务记录，
+相同输入轮使用相同 `label`。在项目根运行下列命令。这里每种分层在同一并发下采集。
+
+```bash
+.venv/bin/python -m examples.online_serving.hetero_pp.diagnose_ttft_batches \
+  "$TRACE" "$TABLE" ttft_diagnosis.json --host-timing "$HOST_TIMING"
+```
+
+每次使用其他分层、其他轮次的记录拟合，再独立预测目标轮。`HOST_TIMING` 是规划时使用的
+主机时间参数，应独立于目标轮采集。若规划使用零主机延迟，可省去该选项。
+在结果的 `waves[].scenarios[]` 中，`components` 逐请求对齐发送、引擎入队、
+最后一块 prompt 派发、引擎读到结果和客户端收到首 token 五个时刻。
+`bias_ms` 为预测减实测，`mae_ms` 为逐请求绝对误差的均值。
+四段偏差之和等于平均 TTFT 偏差。分块 prefill 时，入队到最后一块派发这一段也包含前面各块的处理。
+`first_token_batch_shapes` 显示产生首 token 的批中，请求数、prefill token 数、
+decode 请求数和已有上下文的预测误差。精确批形状匹配按每条请求的
+本步 token 数、之前处理的 token 数和 prefill token 数比较，允许请求 ID 和排列顺序不同。
+
+要检验派发时机对分层排序的影响，可在上述诊断或 `--replan-ttft` 命令末尾加
+`--fit-dispatch`。该选项在 CPU 上用参考轮拟合四类等待，分别对应新请求入队、
+上一个 token 返回、前一批已派发和流水线腾出一个在途批位置。候选分层用自身算出的
+事件时间重新组批。结果中的 `dispatch_gate_samples` 给出各类参考样本数，少于 3 个时
+使用本轮合并估计。参考轮须逐批满足完整 prompt 且所有就绪请求均能入批，
+目标并发不得超过活动序列上限（请求数较小时按实际数量）。输出文件带
+`_fit_dispatch` 后缀，可直接与默认方案比较。
+
+模型按采集时的设备顺序和显存限制筛选可行切分。小规模情况默认搜索全部切分，
+大规模情况可用 `--search-budget 256` 指定离线评估次数。
+需要求出模型内的最优值时，可改用 `--exact-model`。这两个参数互斥。
+搜索先计算每个未完成切分的平均 TTFT 下界，包括首 token 必经的各段耗时，
+以及单个 stage 或链路处理这些请求至少需要的时间。如果某一组切分的下界
+已达到手头最优切分的预测值，就可以一起跳过。下界较松时仍可能评估全部可行切分。
+在主机延迟全为零、请求等长、一次能放入所有当前可运行请求的 prompt 时，
+同批请求会同时收到首 token 和结束。此时可从并发数、请求数和活动序列上限
+直接算出每批有多少请求在等待它完成。规划器将对应时间按请求数加权，
+再按 stage 求和。`used_synchronized_cohort_cost` 表示本次是否使用了这个简化。
+采集到明显的请求到达间隔时，请传入实测的主机计时。
+`model_optimality_gap_ms` 为当前推荐与模型最优值之间的误差上界，
+零表示已找到该模型内的最优值。实机比较使用同一批输入、相同输出长度及客户端并发，
+对候选分层分别运行压测，按每条请求从发送到首 token 的时间求均值。
+
+已有压测原始结果时，可以用一轮独立请求复核推荐分层。下面的命令支持任意
+stage 数。在模型前六名中，以训练轮的实测平均 TTFT 选一个，再读取它的留出轮。
+
+```bash
+.venv/bin/python examples/online_serving/hetero_pp/select_measured_ttft.py confirm \
+  --plan closed_loop_c24_n96_i64_o8.json --measurements waves.json --top 6
+```
+
+`waves.json` 包含 `concurrency`、`input_tokens`、`output_tokens`、
+`train_folds`、`holdout_fold`、各轮按发送次序排列的 `source_ids_by_fold`，
+以及 `runs`。每个 run 的 `partition` 给出层数，`waves` 把轮名映射到含
+`path` 和 `sha256` 的对象。原始请求行使用 `i`、`source`、`tokens` 和毫秒时间
+`a`（发送）、`f`（首 token）、`d`（完整响应）。同一轮的所有切分使用相同输入，
+训练轮与留出轮使用不同输入。
+
+在同一条 `confirm` 命令后加 `--adaptive`，可以用六种切分的预算覆盖模型排名中的候选。
+第一种选预测平均 TTFT 最低的切分，后续根据已测误差和各 stage 的层边界选择下一种。
+预算用尽后，从已测切分中按校正后的预测选一个，再读取它的留出轮。
+`calibration` 列出实际用到的每个分层和各训练轮的实测平均 TTFT。
+预算覆盖整个候选集时直接取训练轮实测平均 TTFT 的最小值。
+想按需上机测，可先写好 `waves.json` 的负载、输入 ID 和轮次，令 `runs` 为空列表，
+在命令末尾加 `--next`。每次读取已有数据后，`next_partition` 和 `next_fold`
+给出下一组需要实测的层数和轮次。把那一轮原始文件及 SHA256 加入 `runs`，再次执行同一命令。
+到 `role=holdout` 时推荐层数已定，独立验证结束后输出 `status=complete` 和实测平均 TTFT。
+使用逐请求长度时，清单中的 `request_lengths` 与规划结果一致，原始行另提供实际的 `input_tokens`。
+
+同一分层在两轮请求中的平均 TTFT 排名可能不同。可以分别输入两轮的平均值，
+找出在任意两轮权重下可能最快的切分，作为下一轮的实测候选。在项目根运行
+
+```bash
+.venv/bin/python -m examples.online_serving.hetero_pp.scenario_partition scenarios.json
+```
+
+例如 `{"placements":[{"layers":[1,3],"means_ms":[12,4]},{"layers":[2,2],"means_ms":[7,7]},{"layers":[3,1],"means_ms":[4,12]}]}`。
+每项的两个值按相同轮次顺序填写。第一轮权重为 `w`，第二轮为 `1-w`。
+即使两端分别由 1/3 和 3/1 最快，中间权重 3/8 到 5/8 仍由 2/2 最快。
+`intervals` 给出各区间的一个最优代表。`pilot_layers` 给出用于估计权重的两种实测切分。
+把实测结果写为 `"pilot_means":[{"layers":[1,3],"mean_ms":8},{"layers":[3,1],"mean_ms":8}]` 再运行，
+即可得到该权重下的推荐。此估计假设新一轮相对耗时可由旧两轮加权描述。
+
+多卡时可只提供一批实测切分，再加 `total_layers` 和每卡的 `bounds`（含上下限），
+用同一命令加 `--fit`。程序分别拟合两轮的分段线性凸函数，在给定内存边界内做整数优化。
+`max_model_gap_ms` 是当前候选集与拟合最优值在所有权重下的数值误差上界。
+`--max-queries` 限制加权优化次数。`within_tolerance` 表示是否达到模型内的误差要求。
+部署排名仍需以独立请求轮的平均 TTFT 检验。
+
+如果已有一个推荐分层，想知道把某个 stage 的一层移给另一个 stage 会不会更快，
+可以用同一组请求比较这些切分。以下示例从两卡的 20/28 开始，最多比较三种部署。
+
+```bash
+.venv/bin/python examples/online_serving/hetero_pp/refine_ttft.py compare.json
+```
+
+```json
+{
+  "model": "batch-study",
+  "concurrency": 24,
+  "inputs": "inputs.json",
+  "folds": ["D20"],
+  "bounds": [[20, 28], [20, 28]],
+  "start": [20, 28],
+  "budget": 3,
+  "benchmarks": {"20,28": "cut20"}
+}
+```
+
+`inputs.json` 按轮名保存请求列表，每条包含 `source`、输入 token ID 列表 `ids`
+和固定输出长度 `output`。路径相对于清单文件。每个切分目录包含部署的
+`launch.json`、`complete.json`、各 stage 的 `rank0.json` 等实际配置，以及
+各轮的逐请求记录（本例为 `D20.json`）。运行后，`next_partition` 给出下一种需要测量的切分。
+加入它的目录后再运行同一条命令。结果中的 `mean_ttft_ms` 按所有指定轮次的请求等权计算。
+`scope` 说明比较范围。`measured_only` 表示已测切分，`one_layer_neighbors` 表示还测齐了
+推荐切分的一层移动邻居，`all_feasible` 表示已测遍层数上下限允许的全部切分。
+这些名次对应清单中的压测记录。另留一轮相同负载的新请求，可以检验名次能否复现。
+
+**多个负载共用少量实机部署。** 如果并发 24、32、48 各有一份闭环规划，又只想启动六种分层，
+可以从同一份 profiling 派生的规划中一并选候选。每次服务启动后，依次测各负载。
+
+```bash
+.venv/bin/python examples/online_serving/hetero_pp/select_ttft_portfolio.py \
+  --max-deployments 6 --output-dir shared-cuts \
+  closed_loop_c24_n96_i64_o8.json closed_loop_c32_n128_i64_o12.json \
+  closed_loop_c48_n192_i64_o20.json
+```
+
+`shared-cuts/portfolio.json` 的 `partitions` 列出要部署的切分。对每个负载，用候选中
+最低的预测 TTFT 除以该负载规划表中最低的预测 TTFT。程序让这些比值中最大的一个尽量小，
+并将其写入 `worst_ratio`。例如 1.05 表示每个负载在候选中都能找到预测耗时距其表中最低值
+至多 5% 的切分。实际 TTFT 仍由独立压测确定。若规划表只保存了部分切分，上述最优性也只覆盖已评分条目。
+
+按输入文件顺序，每个负载都有 `case-01.json` 等候选表。实测时把它传给上述 `confirm --plan`，
+将 `--top` 设为该文件 `ranking` 中的切分数。每个负载使用自己的 `waves.json`，各自选择
+训练轮最快的分层并验证在独立请求上的表现。
+
+**根据实测逐次选择下一种分层。** 对同一负载、同一份 profiling 的一份或多份闭环规划，
+可用已测切分校正预测，再决定下一次部署。下面的系数来自两张 910B3 的一组历史校准。
+换硬件或负载时，应在独立数据上核对系数。可行切分范围取各输入表的交集。
+
+```bash
+.venv/bin/python examples/online_serving/hetero_pp/compare_ttft_partitions.py \
+  closed_loop_c24_n96_i64_o8.json --measurements waves.json \
+  --max-deployments 6 --cut-slope 0.313 --repeat-factor 1.441 --grade-holdout
+```
+
+`--cut-slope` 限制每移动一层边界时，实测与预测 TTFT 比值的自然对数最多改变多少。
+`--repeat-factor` 限制两个切分的 TTFT 比值在校准轮与目标轮之间能相差多少倍。
+两个界限都成立时，`worst_ratio` 才给出推荐相对最快切分的上界。
+当 `status=measurement_needed` 时，用 `next_partition` 启动服务并采集 `next_fold`。
+当预算用尽且 `certified=false` 时，输出仍是候选推荐。相同入口也支持用
+`--model-factor` 代替 `--cut-slope`，按整条曲线的最大相对误差比较多种预测。
+
+**用同一批请求实测两个已启动的切分。** 准备有序的 `requests.json` 列表，每项包含唯一
+`source`、输入 token ID 列表 `ids`、固定输出长度 `output`。两次都用相同并发和预热方式。
+下面第一条在参考分层服务上运行，第二条在另一分层启动后运行。
+
+```bash
+client=examples/online_serving/hetero_pp/race_ttft_client.py
+args=(--url http://127.0.0.1:8000/v1/completions --model hetero-model --workload requests.json --concurrency 24)
+.venv/bin/python "$client" "${args[@]}" --output ref
+.venv/bin/python "$client" "${args[@]}" --incumbent ref --output trial
+```
+
+`receipt.json` 中 `complete` 表示整轮已完成，可以比较 `mean_ttft_ms`。
+`excluded_on_ttft` 表示已经发生的首 token 等待时间之和已严格超过参考整轮总和，
+客户端停止补发并收完在途请求。添加 `--shadow` 可以保留首次淘汰判据，同时发送全部请求，
+用最终总和核对判据。这个判据适用于本轮固定请求序列，每个切分在未来轮次的表现仍需独立验证。
+
 ### 只进入 Bash 调试
 
 在原宿主机命令后加 `--shell`，或执行（IP 改成实际值）：
