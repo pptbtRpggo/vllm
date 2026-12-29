@@ -245,7 +245,9 @@ CLI 退出码为 0 不一定意味着全部请求成功，仍须检查 Success/F
   不是内部 stage/kernel 的运行时间。
 - TPOT 是每请求首 token 后的平均耗时；ITL 基于客户端流式块间隔，
   流式块不一定严格等于一个 token。
-- `max-tokens=128` 是上限，不强制所有回复相同长度。正常 EOS 会提前停止。
+- 默认的 `--max-tokens 128` 仅限制输出上限，遇到 EOS 会提前停止。
+  若要固定输出 32 个 token，使用 `--max-tokens 32 --fixed-output`。
+  脚本会同时传入 `--min-tokens 32` 和 `--extra-args '{"ignore_eos":true}'`。
   对比策略时需同时看实际输入/输出 token 分布，不能把长短不同回复直接当同等工作量。
 - 性能压测不评 GSM8K 正确率；准确率需另用 `evalscope eval`。
 - 所有策略应使用同一份题目、模板、生成设置及一致的缓存策略。
@@ -258,3 +260,54 @@ CLI 退出码为 0 不一定意味着全部请求成功，仍须检查 Success/F
 
 验证范围：脚本用隔离的 CLI 替身检查参数转发、日志、错误码、路径空格、
 不覆盖、dry-run 及 sh→bash；没有用这些测试冒充真实 EvalScope/HTTP/NPU 压测。
+
+## 5. Qwen2.5-7B 两机各一卡，遍历全部 PP 切分
+
+在两台 910B 宿主机上各执行一次。两端用同一版本项目和同一份模型，使用原生 HCCL。
+第一个层数属于 head，第二个属于 peer。脚本从 `1,27` 遍历到 `27,1`，
+每个切分只部署一次，依次测并发 12 和 96，一共 54 个测点。
+
+在 head 保持一个现有的 EvalScope 客户端容器运行。首次创建可在另一个终端执行
+`bash examples/online_serving/hetero_pp/start_evalscope_docker.sh --name evalscope-client`。
+以下命令在**宿主机项目根目录**执行。把示例 IP 换成两端实际地址，每台分别填自己的模型路径和卡号。
+
+```bash
+# head
+.venv/bin/python examples/online_serving/hetero_pp/sweep_qwen_pp2.py head \
+  --head 192.0.2.10 --peer 192.0.2.20 --model /data/Qwen2.5-7B-Instruct --devices 0
+
+# peer
+.venv/bin/python examples/online_serving/hetero_pp/sweep_qwen_pp2.py peer \
+  --head 192.0.2.10 --peer 192.0.2.20 --model /data/Qwen2.5-7B-Instruct --devices 0
+```
+
+两端均可先启动。peer 通过 TCP 连接 head 的 29601 端口，等 head 通知换分层。
+换控制端口时在两端加相同的 `--control-port`。head 自动选择唯一的
+`evalscope-client*` 运行容器，也可用 `--client 容器名` 指定。每轮默认 150 条正式 GSM8K
+请求、固定输出 256 token、seed 42、无预热。Qwen 使用 tokenizer 自带的对话模板。
+
+**对齐手测配置。** 服务的 token budget、最大并行序列数和上下文长度默认沿用现有部署入口。
+若手测显式设置了这些参数，在 head 加上相同的值，如 `--max-num-batched-tokens 2048`。
+如果两台分别限半核、四分之一核，head 加 `--npu-core-fractions 1/2,1/4`，顺序为 head、peer。
+压测也在 head 配置，例如 `--warmup-12 32`，或 `--max-tokens 256 --allow-eos` 允许提前结束。
+
+**只补缺的点。** 将下列任选的参数追加到 head 命令。也可先用 `plan` 查看此次会测哪些点。
+
+```bash
+# 示例：14,14 两档都测过，20,8 只测过并发 12
+.venv/bin/python examples/online_serving/hetero_pp/sweep_qwen_pp2.py plan \
+  --skip 14,14 20,8@12
+
+# 有 EvalScope 原始报告时，可向 head 传入下列参数合并其数值，允许重复传此选项
+# --import-result '20,8@12=/data/results/parallel_12_number_150'
+```
+
+导入目录应包含该点的一份 `benchmark_summary.json` 和 `benchmark_percentile.json`。
+请按实际的设备、切分及配置指定对应关系。只有并发、请求数和成功数吻合，才计入 TTFT；
+有 `benchmark_args.json` 时还核对其中的生成与压测参数。`--skip` 只登记手测点，数值留空。
+如需改变配置另开一轮，使用新的 `--out`。
+
+head 的 `~/vllm_hetero_pp_logs/qwen_pp2_sweep/summary.csv` 每完成一点就更新，
+列出 TTFT 均值、P50、P90、P99（毫秒）和原报告路径。结束时终端分别打印并发 12、96
+下已收录结果中均值、P90、P99 最低的切分。中断后在两端重用原命令和结果目录，
+已完成的测点自动跳过，失败或未完成的单独补测。

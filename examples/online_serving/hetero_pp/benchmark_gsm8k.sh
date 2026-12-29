@@ -24,6 +24,7 @@ usage() {
   --number N            每个并发的正式请求数，默认 512
   --warmup-num N        每轮预热数，默认 64；0 关闭，否则至少等于最大并发
   --max-tokens N        每请求输出上限，默认 128；保留正常 EOS 停止
+  --fixed-output        每请求固定输出 --max-tokens 指定的长度，忽略 EOS
   --tokenizer-path DIR  可选，本机模型 tokenizer 路径
   --evalscope PATH      已安装的 EvalScope 可执行文件，默认 evalscope
   --output-dir DIR      新建结果目录；默认 HOME/vllm_hetero_pp_logs 下唯一目录
@@ -43,13 +44,14 @@ url="http://127.0.0.1:8000" model="hetero-model"
 number=512 warmup=64 max_tokens=128 tokenizer=""
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 dataset="$script_dir/data/gsm8k/test.jsonl"
-evalscope_bin="" python_bin="" output_dir="" dry_run=0
+evalscope_bin="" python_bin="" output_dir="" dry_run=0 fixed_output=0
 parallel=(8 16 32 64)
 
 while (($#)); do
   case "$1" in
     -h|--help) usage; exit 0 ;;
     --dry-run) dry_run=1; shift ;;
+    --fixed-output) fixed_output=1; shift ;;
     --parallel)
       shift
       parallel=()
@@ -139,6 +141,9 @@ command=("${evalscope_command[@]}" perf
   --connect-timeout 10 --read-timeout 600 --total-timeout 1800
   --outputs-dir "$output_dir/results")
 if [[ -n "$tokenizer" ]]; then command+=(--tokenizer-path "$tokenizer"); fi
+if ((fixed_output)); then
+  command+=(--min-tokens "$max_tokens" --extra-args '{"ignore_eos":true}')
+fi
 
 if ((dry_run)); then printf '%q ' "${command[@]}"; echo; exit 0; fi
 { echo '#!/usr/bin/env bash'; printf '%q ' "${command[@]}"; echo; } > "$output_dir/command.sh"

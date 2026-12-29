@@ -62,6 +62,16 @@ def read_args(capture):
     return capture.read_bytes().decode().rstrip("\0").split("\0")
 
 
+def test_fixed_output_passes_exact_length_to_evalscope(benchmark):
+    invoke, _, _, capture = benchmark
+    result = invoke("--max-tokens", "256", "--fixed-output")
+    assert result.returncode == 0, result.stderr
+    args = read_args(capture)
+    assert values(args, "--min-tokens") == ["256"]
+    assert values(args, "--max-tokens") == ["256"]
+    assert values(args, "--extra-args") == ['{"ignore_eos":true}']
+
+
 def values(args, name):
     following = args[args.index(name) + 1 :]
     result = []

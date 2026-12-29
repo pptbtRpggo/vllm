@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Launch planning and failure handling without Ray, TorchNPU or model loading."""
 
+import errno
 import importlib.util
 import json
 import os
@@ -438,7 +439,9 @@ def test_main_checks_configured_local_soc_before_starting_ray(
     network = {"node_ip": ip, "interface": "eth0"}
     monkeypatch.setattr(launcher, "ipv4_interfaces", lambda: [])
     monkeypatch.setattr(launcher, "select_network", lambda *a, **kw: network)
-    route = SimpleNamespace(connect=lambda *a: None, bind=lambda *a: None)
+    route = SimpleNamespace(
+        connect=lambda *a: None, bind=lambda *a: None, setsockopt=lambda *a: None
+    )
     monkeypatch.setattr(launcher.socket, "socket", lambda *a: nullcontext(route))
     monkeypatch.setattr(
         launcher, "discover_runtime", lambda *a: (sys.executable, {}, {"soc": actual})
@@ -488,7 +491,9 @@ def test_hccl_replay_rejects_a_different_checkpoint_before_start(
         "select_network",
         lambda *a, **kw: {"node_ip": ip, "interface": "eth0"},
     )
-    route = SimpleNamespace(connect=lambda *a: None, bind=lambda *a: None)
+    route = SimpleNamespace(
+        connect=lambda *a: None, bind=lambda *a: None, setsockopt=lambda *a: None
+    )
     monkeypatch.setattr(launcher.socket, "socket", lambda *a: nullcontext(route))
     monkeypatch.setattr(
         launcher, "discover_runtime", lambda *a: (sys.executable, {}, {"soc": "910B"})
@@ -793,6 +798,24 @@ def test_ray_head_port_does_not_overlap_reserved_worker_ports(
         max_worker_port=int(ports.get("max-worker-port", "19999")),
     )
     params.update_pre_selected_port()
+
+
+@pytest.mark.parametrize("address", ["127.0.0.1", "0.0.0.0"])
+def test_restart_port_probe_after_server_closes_first(launcher, address):
+    with socket.socket() as server:
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        server.bind((address, 0))
+        port = server.getsockname()[1]
+        server.listen()
+        with pytest.raises(OSError, match=f"API.*{port}") as busy:
+            launcher.check_startup_port(address, port, "API")
+        assert busy.value.errno == errno.EADDRINUSE
+        with socket.create_connection(("127.0.0.1", port), timeout=2) as client:
+            connection, _ = server.accept()
+            connection.close()
+            assert client.recv(1) == b""
+    launcher.check_startup_port(address, port, "API")
 
 
 def test_automatic_role_rejects_unrelated_machine_and_wrong_interface(launcher):

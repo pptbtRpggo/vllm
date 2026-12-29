@@ -8,6 +8,7 @@ the finite internal collection workload instead of an HTTP service.
 """
 
 import argparse
+import errno
 import ipaddress
 import json
 import math
@@ -172,7 +173,9 @@ def argument_parser():
         help="Gloo 宽批与混合批采集，预算 4096，默认每请求每步最多预填充 512 token",
     )
     parser.add_argument(
-        "--profile-mixed-chunk", type=int, choices=(0, 512),
+        "--profile-mixed-chunk",
+        type=int,
+        choices=(0, 512),
         help="混合采样的每请求预填充上限，0 表示只限制整批预算",
     )
     parser.add_argument(
@@ -359,12 +362,17 @@ def validate_options(args):
         ratios = args.npu_core_fractions
         physical = (
             (
-                (args.pp_size in (2, 4)
-                 and (args.head_soc or "910b") == (args.peer_soc or "910b") == "910b")
-                or (args.pp_size == 3 and not args.two_plus_one
+                (
+                    args.pp_size in (2, 4)
+                    and (args.head_soc or "910b") == (args.peer_soc or "910b") == "910b"
+                )
+                or (
+                    args.pp_size == 3
+                    and not args.two_plus_one
                     and args.head_soc == (args.middle_soc or "910b") == "910b"
                     and args.peer_soc == "310p"
-                    and tuple(ratios or ()) == ("1", "1/2", "1"))
+                    and tuple(ratios or ()) == ("1", "1/2", "1")
+                )
             )
             and args.transport in (None, "gloo")
             and ratios
@@ -1177,6 +1185,24 @@ finally:
     return rc if rc >= 0 else 128 - rc
 
 
+def check_startup_port(address, port, service):
+    """Permit restart after a closed connection, while detecting live listeners."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        # Skip reusable TIME_WAIT sockets, but never join an active SO_REUSEPORT
+        # listener (vLLM's HTTP server enables that option).
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind((address, port))
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE:
+                raise
+            raise OSError(
+                error.errno,
+                f"{service} 预检无法绑定 {address}:{port}；"
+                f"在 head 宿主机查看：ss -ltnp 'sport = :{port}'",
+            ) from error
+
+
 def main(argv=None):
     parser = argument_parser()
     args = parser.parse_args(argv)
@@ -1261,14 +1287,14 @@ def main(argv=None):
     print(f"本机日志目录：{output}", flush=True)
     try:
         if node_ip == args.head:
-            port = args.master_port if args.transport == "hccl" else args.ray_port
-            ports = [(node_ip, port)] if args.peer else []
+            if args.peer:
+                if args.transport == "hccl":
+                    check_startup_port(node_ip, args.master_port, "HCCL master")
+                else:
+                    check_startup_port(node_ip, args.ray_port, "Ray GCS")
             if not args.profile:
                 host = "0.0.0.0" if args.transport == "hccl" else "127.0.0.1"
-                ports.append((host, args.api_port))
-            for address, port in ports:
-                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as check:
-                    check.bind((address, port))
+                check_startup_port(host, args.api_port, "vLLM API")
         python, env, inventory = discover_runtime(
             args,
             output,
