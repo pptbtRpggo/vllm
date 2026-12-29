@@ -248,8 +248,18 @@ def mixed_shape_workload(args):
             # The first decode can also coincide with a small prompt or
             # the tail of a chunk. Sample both sides of the HBM threshold.
             for n, size in (
-                (1, 4), (1, 32), (2, 32), (4, 32), (4, 45), (4, 47),
-                (1, 256), (4, 128), (2, 512), (4, 512), (6, 512), (1, 4095),
+                (1, 4),
+                (1, 32),
+                (2, 32),
+                (4, 32),
+                (4, 45),
+                (4, 47),
+                (1, 256),
+                (4, 128),
+                (2, 512),
+                (4, 512),
+                (6, 512),
+                (1, 4095),
             ):
                 rounds.append(group([64] * n + [size] * n))
             rounds.extend([group([4096]), group([64] * 14)])
@@ -503,7 +513,8 @@ def run_traced_generate(llm: Any, workload: ProfileWorkload, *, pp_size=4):
         warmup = i < len(warmup_batches)
         # The staged executor drains previously admitted RPCs before these
         # worker control calls. generate() returning alone is not the barrier.
-        result = llm.collective_rpc("set_pp_profile_warmup", args=(warmup,))
+        rpc_args = (warmup, True) if workload.ttft_calibration else (warmup,)
+        result = llm.collective_rpc("set_pp_profile_warmup", args=rpc_args)
         if not isinstance(result, list) or len(result) != pp_size:
             raise ValueError("warmup RPC must return every worker receipt")
         if observations is not None and i == len(warmup_batches):

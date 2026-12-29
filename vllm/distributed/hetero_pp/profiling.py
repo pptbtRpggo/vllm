@@ -34,6 +34,7 @@ import queue
 import threading
 import time
 import traceback
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -42,6 +43,7 @@ from typing import Any
 import torch
 import torch.distributed as dist
 
+from vllm.distributed.hetero_pp.worker import observe_method
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -133,6 +135,7 @@ class _Capture:
         self.pairs = {}
         self.order = []
         self.handles = []
+        self.terminal_rows = None
         self.stream_ids: set[str] = set()
         self.record_thread_ids: set[int] = set()
         self._events = []
@@ -179,6 +182,32 @@ class _Capture:
         if isinstance(name, int):
             self.order.append(name)
 
+    def _terminal_timing(self):
+        runner = self.profiler.tail_runner
+        if runner is None:
+            return nullcontext()
+        if self.kind == "execute":
+            owner, method, arg, key = (
+                runner.model,
+                "compute_logits",
+                "hidden_states",
+                "logits_compute",
+            )
+        else:
+            owner, method, arg, key = runner, "_sample", "logits", "sampler_compute"
+        if not callable(getattr(owner, method, None)):
+            return nullcontext()
+
+        def timed(original, *args, **kwargs):
+            tensor = args[0] if args else kwargs[arg]
+            self.before(key, None, ())
+            output = original(*args, **kwargs)
+            self.after(key, None, (), output)
+            self.terminal_rows = int(tensor.shape[0])
+            return output
+
+        return observe_method(owner, method, timed)
+
     def run(self, fn):
         p = self.profiler
         try:
@@ -189,11 +218,12 @@ class _Capture:
                 self.handles.append(
                     module.register_forward_hook(partial(self.after, name))
                 )
-            self.host_start_ns = time.perf_counter_ns()
-            self.start = self.mark()
-            result = fn()
-            self.end = self.mark()
-            self.host_end_ns = time.perf_counter_ns()
+            with self._terminal_timing():
+                self.host_start_ns = time.perf_counter_ns()
+                self.start = self.mark()
+                result = fn()
+                self.end = self.mark()
+                self.host_end_ns = time.perf_counter_ns()
             wanted = list(p.layers) if self.kind == "execute" else []
             if self.order != wanted:
                 raise ValueError(
@@ -609,6 +639,7 @@ class StageProfiler:
         self.manifest_path = directory / f"pp_manifest_pp{rank}_tp0.json"
         self._fp = self.path.open("x", encoding="utf-8")
         self.is_warmup = False
+        self.tail_runner = None
         self.pending = None
         self.zero_steps = self.unassociated_sample_calls = 0
         self.records = self.warmup_records = self.sample_records = 0
@@ -824,6 +855,13 @@ class StageProfiler:
         row["raw_runner_overhead_ms"] = overhead
         residual = max(0.0, residual)
         overhead = max(0.0, overhead)
+        if "logits_compute" in modules or "sampler_compute" in modules:
+            row.update(
+                logits_rows=step.execute.terminal_rows,
+                sampler_rows=step.sample.terminal_rows if step.sample else None,
+                logits_compute_ms=modules.get("logits_compute"),
+                sampler_compute_ms=modules.get("sampler_compute"),
+            )
         row.update(
             send_ack=step.send_ack,
             recv_ack=step.recv_ack,

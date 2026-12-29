@@ -14,7 +14,8 @@ import math
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import astuple, dataclass
-from statistics import fmean
+from itertools import combinations
+from statistics import fmean, median
 
 
 @dataclass(frozen=True)
@@ -102,6 +103,86 @@ class DispatchLags:
     free_pipeline_slot: float = 0
 
 
+@dataclass(frozen=True)
+class PipelineFillWindow:
+    """One interval between scheduler calls before any result has returned.
+
+    Width refers to the previous dispatch. Arrivals and their prompt tokens
+    count newly registered requests, including ones still waiting for budget.
+    """
+
+    width: int
+    elapsed_ms: float
+    arrivals: int
+    prompt_tokens: int
+    burst_ended: bool = False
+
+
+@dataclass(frozen=True)
+class PipelineFillTiming:
+    """Host clock for an initial burst before the first pipeline retirement.
+
+    Approximate arrivals in the engine inbox by a rate. The scheduler drains
+    that inbox at the next dispatch, so several requests can become visible
+    together. The CPU gap depends on the width of the batch just submitted.
+    """
+
+    initial_admit_gap_ms: float
+    single_dispatch_ms: float
+    extra_request_ms: float
+    initial_prompt_token_ms: float = 0.0
+
+    def __post_init__(self) -> None:
+        if any(not math.isfinite(v) or v < 0 for v in astuple(self)):
+            raise ValueError("pipeline fill timings must be finite and nonnegative")
+
+    @classmethod
+    def fit(cls, windows: Sequence[PipelineFillWindow]) -> PipelineFillTiming:
+        """Estimate shared timing coefficients without using a TTFT label.
+
+        A blocked host can introduce a large gap even for a small batch.
+        Use median pair slopes and a median intercept to limit its impact.
+        Only fit the admission rate where the incoming burst has not ended.
+        """
+        ingress = []
+        dispatch = []
+        for window in windows:
+            count = window.arrivals
+            if (
+                type(window.width) is not int
+                or window.width < 1
+                or not math.isfinite(window.elapsed_ms)
+                or window.elapsed_ms <= 0
+                or type(count) is not int
+                or count < 0
+                or type(window.prompt_tokens) is not int
+                or window.prompt_tokens < count
+                or (not count and window.prompt_tokens)
+            ):
+                raise ValueError("invalid pipeline fill window")
+            dispatch.append((window.width - 1, window.elapsed_ms))
+            if count and not window.burst_ended:
+                ingress.append(
+                    (window.prompt_tokens / count, window.elapsed_ms / count)
+                )
+        if not ingress:
+            raise ValueError("need uncensored inbox arrivals during pipeline fill")
+
+        def robust_line(points: Sequence[tuple[float, float]]) -> tuple[float, float]:
+            slopes = [
+                (b - a) / (v - u)
+                for (u, a), (v, b) in combinations(points, 2)
+                if u != v
+            ]
+            slope = max(0.0, median(slopes)) if slopes else 0.0
+            intercept = max(0.0, median(y - slope * x for x, y in points))
+            return intercept, slope
+
+        gap, per_token = robust_line(ingress)
+        single, extra = robust_line(dispatch)
+        return cls(gap, single, extra, per_token)
+
+
 Shape = tuple[tuple[int, int, int], ...]  # scheduled, preceding, prefill tokens
 
 
@@ -143,6 +224,7 @@ def simulate(
     observed_arrivals: Sequence[tuple[float, float]] | None = None,
     dispatch_ticks: Sequence[float] | None = None,
     dispatch_lags: DispatchLags | None = None,
+    fill_timing: PipelineFillTiming | None = None,
     explain_batches: bool = False,
 ) -> Simulation:
     """Replay a workload with FIFO links and optional blocking Gloo workers.
@@ -177,6 +259,17 @@ def simulate(
         raise ValueError("host delays must be finite and nonnegative")
     n = len(workload)
     cohort = min(n, limits.concurrency)
+    if fill_timing is not None and any(
+        option is not None
+        for option in (
+            admission,
+            ingress_pattern,
+            observed_arrivals,
+            dispatch_ticks,
+            dispatch_lags,
+        )
+    ):
+        raise ValueError("pipeline fill timing requires the default event clock")
     if dispatch_lags is not None and (
         dispatch_ticks is not None
         or limits.max_seqs < cohort
@@ -251,7 +344,14 @@ def simulate(
             admit = when + delay
         elif ingress_pattern is None:
             admit = max(when + host.ingress_ms, admit_ready)
-            admit_ready = admit + host.admit_gap_ms
+            gap = host.admit_gap_ms
+            if fill_timing is not None and issued < cohort:
+                # The serial front end must finish processing this prompt
+                # before it becomes visible at a subsequent queue drain.
+                admit += workload[issued].prompt * fill_timing.initial_prompt_token_ms
+                if issued + 1 < cohort:
+                    gap = fill_timing.initial_admit_gap_ms
+            admit_ready = admit + gap
         else:
             admit = when + ingress_pattern.ready_delay_ms[issued]
         heapq.heappush(arrivals, (admit, issued))
@@ -449,6 +549,18 @@ def simulate(
                 dispatch_pending = False
             widths.append(len(shape))
             dispatch_ready = now + host.dispatch_ms
+            if (
+                fill_timing is not None
+                and len(widths) == len(inflight)
+                and len(inflight) < limits.inflight
+            ):
+                # Before the first retirement the host can submit multiple
+                # independent batches. Drain all accumulated arrivals on the
+                # next scheduler call, subject to token and sequence limits.
+                dispatch_ready = now + (
+                    fill_timing.single_dispatch_ms
+                    + fill_timing.extra_request_ms * (len(shape) - 1)
+                )
             if dispatch_ticks is not None:
                 tick = next(ticks, math.inf)
             continue

@@ -442,6 +442,50 @@ class ProfilingTests(unittest.TestCase):
         self.assertEqual(row["compute_wall_ms"], 100)
         self.assertEqual(row["runner_overhead_ms"], 100)
 
+    def test_ttft_terminal_observes_actual_rows_and_only_times_the_two_calls(self):
+        from vllm.distributed.hetero_pp.worker import ProfileWorkerMixin
+
+        clock = [0]
+
+        def logits(hidden_states):
+            clock[0] += 3_000_000
+            return hidden_states + 1
+
+        def sample(logits, spec):
+            clock[0] += 2_000_000
+            return logits.argmax(-1)
+
+        self.model.compute_logits = logits
+        self.runner._sample = sample
+        worker = NS(
+            rank=0, model_runner=self.runner, _get_hetero_profiler=lambda: self.prof
+        )
+        ProfileWorkerMixin.set_pp_profile_warmup(worker, False, True)
+        self.assertIsNone(self.prof.tail_runner)
+        worker.rank = self.prof.pp_size - 1
+        ProfileWorkerMixin.set_pp_profile_warmup(worker, False, True)
+        with patch.object(self.mod.time, "perf_counter_ns", lambda: clock[0]):
+            step = self.prof.begin(schedule(), self.runner, 0)
+
+            def execute():
+                x = self.model(torch.ones(4, 2))
+                clock[0] += 1_000_000
+                return self.model.compute_logits(hidden_states=x)
+
+            x = self.prof.execute(step, execute)
+            clock[0] += 50_000_000  # The gap between RPCs does not count.
+            result = self.prof.sample(lambda: self.runner._sample(x, None))
+            self.prof.flush()
+        self.assertEqual(len(result), 4)
+        row = self.rows()[0]
+        self.assertEqual(row["logits_rows"], 4)
+        self.assertEqual(row["sampler_rows"], 4)
+        self.assertEqual(row["logits_compute_ms"], 3)
+        self.assertEqual(row["sampler_compute_ms"], 2)
+        self.assertEqual(row["non_layer_compute_ms"], 6)
+        self.assertIs(self.model.compute_logits, logits)
+        self.assertIs(self.runner._sample, sample)
+
     def test_warmup_and_layer_records_are_snapshotted_before_next_step(self):
         self.prof.is_warmup = True
         first = self.prof.begin(schedule(), self.runner, 0)

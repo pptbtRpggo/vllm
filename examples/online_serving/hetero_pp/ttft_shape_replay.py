@@ -75,18 +75,25 @@ class ShapeCost:
     fixed: np.ndarray
     links: np.ndarray
     sender: np.ndarray | None = None
+    tail_slopes: np.ndarray | None = None
 
     def __post_init__(self):
         # The C ABI receives flat buffers without dimension metadata.
         self.weights = np.ascontiguousarray(self.weights, dtype=np.float64)
         self.fixed = np.ascontiguousarray(self.fixed, dtype=np.float64)
         self.links = np.ascontiguousarray(self.links, dtype=np.float64)
+        self.tail_slopes = np.ascontiguousarray(
+            np.zeros(len(PHASES)) if self.tail_slopes is None else self.tail_slopes,
+            dtype=np.float64,
+        )
         if self.sender is not None:
             self.sender = np.ascontiguousarray(self.sender, dtype=np.float64)
             if self.sender.shape != self.links.shape:
                 raise ValueError("Gloo sender costs must match handoff dimensions")
             active = np.isfinite(self.fixed[:, 0])
-            if not np.all(np.isfinite(self.sender[active]) & (self.sender[active] >= 0)):
+            if not np.all(
+                np.isfinite(self.sender[active]) & (self.sender[active] >= 0)
+            ):
                 raise ValueError("invalid Gloo sender costs")
         ranks = len(self.weights)
         if (
@@ -94,6 +101,9 @@ class ShapeCost:
             or self.weights.shape != (ranks, len(FEATURES))
             or self.fixed.shape != (len(PHASES), ranks)
             or self.links.shape != (len(PHASES), ranks - 1, 2)
+            or self.tail_slopes.shape != (len(PHASES),)
+            or not np.isfinite(self.tail_slopes).all()
+            or np.any(self.tail_slopes < 0)
             or not np.isfinite(self.weights).all()
         ):
             raise ValueError("invalid shape model coefficients")
@@ -111,8 +121,10 @@ class ShapeCost:
         if self.sender is not None:
             sender = self.sender[phase]
             busy = tuple(np.minimum(hops, sender[:, 0] + sender[:, 1] * total))
+        stages = self.fixed[phase] + parts * layer
+        stages[-1] += self.tail_slopes[phase] * len(shape)
         return Durations(
-            tuple(self.fixed[phase] + parts * layer),
+            tuple(stages),
             tuple(hops),
             busy,
         )
@@ -147,6 +159,7 @@ def fit_shape_cost(tables, stages, fits):
     sender = None
     if any("sender_ms" in fit["stages"][0] for fit in fits.values()):
         sender = np.full_like(links, np.nan)
+    tail_slopes = np.zeros(len(PHASES))
     for idx, phase in enumerate(PHASES):
         if phase in fits:
             for rank, stage in enumerate(fits[phase]["stages"]):
@@ -155,7 +168,14 @@ def fit_shape_cost(tables, stages, fits):
                     links[idx, rank] = stage["handoff_ms"]
                     if sender is not None:
                         sender[idx, rank] = stage["sender_ms"]
-    return ShapeCost(np.array(weights), fixed, links, sender=sender)
+                else:
+                    tail = stage.get("terminal_cost", {})
+                    if tail.get("mode") == "linear_logits_and_sampler":
+                        fixed[idx, rank] = tail["other_fixed_ms"] + tail["intercept_ms"]
+                        tail_slopes[idx] = tail["ms_per_row"]
+    return ShapeCost(
+        np.array(weights), fixed, links, sender=sender, tail_slopes=tail_slopes
+    )
 
 
 @cache
@@ -200,6 +220,7 @@ def _native_library():
         integer,
         integer,
         integer,
+        doubles,
         doubles,
         doubles,
         doubles,
@@ -281,6 +302,7 @@ def fast_scorer(cost, work, limits, host):
             cost.weights,
             cost.fixed,
             cost.links,
+            cost.tail_slopes,
             None if cost.sender is None else cost.sender.ctypes.data,
             ttft,
         )

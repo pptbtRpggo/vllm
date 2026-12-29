@@ -35,13 +35,11 @@ enum Feature {
 };
 }  // namespace
 
-extern "C" int simulate_split_with_sender(int n, const int* prompts, const int* outputs,
-                              int concurrency, int stages, const int* layers,
-                              int budget, int slots, int chunk,
-                              const double* host, const double* weights,
-                              const double* fixed, const double* links,
-                              const double* sender,
-                              double* ttft) {
+extern "C" int simulate_split_with_sender(
+    int n, const int* prompts, const int* outputs, int concurrency, int stages,
+    const int* layers, int budget, int slots, int chunk, const double* host,
+    const double* weights, const double* fixed, const double* links,
+    const double* tail_slopes, const double* sender, double* ttft) {
   std::vector<int> consumed(n), generated(n), running;
   std::vector<double> sent(n), arrivals(n), resource_free(2 * stages - 1);
   std::deque<int> waiting;
@@ -123,8 +121,9 @@ extern "C" int simulate_split_with_sender(int n, const int* prompts, const int* 
         for (int col = 0; col < NumFeatures; ++col) {
           layer_ms += weights[rank * NumFeatures + col] * x[col];
         }
-        const double compute = fixed[phase * stages + rank] +
-                               layers[rank] * std::max(0.01, layer_ms);
+        double compute = fixed[phase * stages + rank] +
+                         layers[rank] * std::max(0.01, layer_ms);
+        if (rank == stages - 1) compute += tail_slopes[phase] * x[Requests];
         double& stage = resource_free[2 * rank];
         end = stage = std::max(end, stage) + compute;
         if (rank + 1 < stages) {

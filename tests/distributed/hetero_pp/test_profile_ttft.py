@@ -120,6 +120,14 @@ def test_live_capture_to_tail_plan_and_offline_replan(tmp_path, output_tokens):
                 num_reqs=len(shape),
                 num_tokens=sum(s.num_scheduled_tokens.values()),
             )
+        if output_tokens > 1:
+            # New last-stage receipts; retain the one-token legacy fixture.
+            engine.rows[-1][-1].update(
+                logits_rows=len(shape),
+                sampler_rows=len(shape),
+                logits_compute_ms=0.1 * len(shape),
+                sampler_compute_ms=0.05 * len(shape),
+            )
         for k, q in s.num_scheduled_tokens.items():
             r = active[k]
             r.num_computed_tokens += q
@@ -180,7 +188,12 @@ def test_live_capture_to_tail_plan_and_offline_replan(tmp_path, output_tokens):
     )
     out = trace / "ttft_plan.json"
     report = plan(trace, out, 2, 18, "p90")
-    assert report["strategy"] == "batch_shape_ridge_closed_loop_v2"
+    if output_tokens > 1:
+        assert report["strategy"] == "batch_shape_ridge_terminal_closed_loop_v3"
+        tail = report["fit"]["prefill"]["stages"][-1]["terminal_cost"]
+        assert tail["ms_per_row"] == pytest.approx(0.15)
+    else:
+        assert report["strategy"] == "batch_shape_ridge_closed_loop_v2"
     assert report["replay_backend"] in ("cpp", "python")
     assert (
         report["evaluated_count"] == report["feasible_count"]

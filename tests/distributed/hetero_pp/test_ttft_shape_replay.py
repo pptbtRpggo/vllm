@@ -44,7 +44,7 @@ def test_compiled_replay_tracks_each_request_under_sequence_and_token_limits(var
     weights = np.arange(stages * 13).reshape(stages, 13) * 0.001
     fixed = np.arange(3 * stages).reshape(3, stages) + 0.3
     links = np.full((3, stages - 1, 2), 0.13)
-    cost = ShapeCost(weights, fixed, links)
+    cost = ShapeCost(weights, fixed, links, tail_slopes=[0.25, 0.5, 0.75])
     work = [RequestSize(n, 3) for n in (9, 1, 3, 12, 1, 7, 2, 8)]
     if variable:
         work = [RequestSize(w.prompt, 1 + i % 5) for i, w in enumerate(work)]
@@ -108,6 +108,48 @@ def test_layers_with_equal_token_counts_can_cost_different_times():
     narrow = cost((2,), ((8, 0, 8),))
     wide = cost((2,), ((2, 0, 2),) * 4)
     assert wide.stages[0] > narrow.stages[0] > 1
+
+
+def test_tail_cost_replaces_measured_part_of_residual_and_tracks_logits_rows():
+    from examples.online_serving.hetero_pp.profile_ttft import fit_terminal_cost
+    from examples.online_serving.hetero_pp.ttft_shape_replay import fit_shape_cost
+
+    def row(n):
+        return dict(
+            num_reqs=n,
+            num_tokens=n,
+            batch_shape=[dict(query_tokens=1, context_tokens=0, prompt_tokens=1)] * n,
+            layer_compute_ms={0: 1.0},
+            non_layer_compute_ms=2.0 + 3.0 * n,
+            logits_rows=n,
+            sampler_rows=n,
+            logits_compute_ms=2.0 * n,
+            sampler_compute_ms=1.0 * n,
+        )
+
+    rows = [row(1), row(3)]
+    table = dict(enumerate(rows))
+    tail = fit_terminal_cost(rows)
+    fits = {
+        "prefill": {
+            "stages": [
+                {"fixed_ms": 11.0, "handoff_ms": [1.0, 0.0]},
+                {"fixed_ms": 8.0, "terminal_cost": tail},
+            ]
+        }
+    }
+    cost = fit_shape_cost([table, table], [{}, {}], fits)
+    for width in (1, 2, 3):
+        assert cost((4, 5), ((1, 0, 1),) * width).stages == pytest.approx(
+            (15, 5 + 2 + 3 * width)
+        )
+    assert fit_terminal_cost([row(3)])["mode"] == "fixed_residual"
+    assert fit_terminal_cost([{"num_reqs": 2}])["mode"] == "fixed_residual"
+    assert fit_terminal_cost([row(1), {**row(3), "logits_rows": 4}])["mode"] == (
+        "fixed_residual"
+    )
+    with pytest.raises(ValueError, match="residual"):
+        fit_terminal_cost([row(1), {**row(3), "non_layer_compute_ms": 5}])
 
 
 def test_missing_compiler_keeps_python_scoring_available(monkeypatch):

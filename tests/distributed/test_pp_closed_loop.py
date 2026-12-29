@@ -6,9 +6,93 @@ from vllm.distributed.pp_closed_loop import (
     Durations,
     HostTiming,
     Limits,
+    PipelineFillTiming,
+    PipelineFillWindow,
     RequestSize,
     simulate,
 )
+
+
+class TestPipelineFill(unittest.TestCase):
+    @staticmethod
+    def cost(layers, shape):
+        return Durations((10,) * len(layers), (1,) * (len(layers) - 1))
+
+    def test_fit_ignores_end_of_burst_and_resists_one_stall(self):
+        fit = PipelineFillTiming.fit(
+            [
+                PipelineFillWindow(1, 2, 1, 10),
+                PipelineFillWindow(2, 4, 1, 30),
+                PipelineFillWindow(3, 6, 1, 50),
+                PipelineFillWindow(4, 8, 1, 70),
+                PipelineFillWindow(5, 110, 1, 90),
+                PipelineFillWindow(6, 12, 2, 10, burst_ended=True),
+            ]
+        )
+        self.assertEqual(fit, PipelineFillTiming(1, 2, 2, 0.1))
+
+    def test_inbox_drains_at_predicted_dispatch(self):
+        result = simulate(
+            (1, 1, 1, 1),
+            [RequestSize(1, 1)] * 10,
+            Limits(10, 64, 10, 4),
+            HostTiming(),
+            self.cost,
+            fill_timing=PipelineFillTiming(1, 2, 1),
+            explain_batches=True,
+        )
+        self.assertEqual(result.widths, [1, 2, 3, 4])
+        self.assertEqual([b["dispatch_ms"] for b in result.batches], [0, 2, 5, 9])
+
+    def test_new_prompts_compete_with_partial_prefill_for_budget(self):
+        result = simulate(
+            (1, 1, 1),
+            [RequestSize(n, 1) for n in (4, 2, 3, 1)],
+            Limits(4, 3, 4, 3, 2),
+            HostTiming(),
+            self.cost,
+            fill_timing=PipelineFillTiming(1, 2, 0, 0.5),
+            explain_batches=True,
+        )
+        self.assertEqual(result.batches[0]["dispatch_ms"], 2)
+        self.assertEqual(result.batches[1]["request_indices"], [0, 1])
+        self.assertEqual(result.batches[1]["query_tokens"], [2, 1])
+        self.assertTrue(all(sum(b["query_tokens"]) <= 3 for b in result.batches))
+
+    def test_refill_uses_normal_clock_even_for_a_long_prompt(self):
+        result = simulate(
+            (1, 1),
+            [RequestSize(1, 1), RequestSize(1, 1), RequestSize(20, 1)],
+            Limits(2, 64, 2, 2),
+            HostTiming(ingress_ms=1, dispatch_ms=0.5),
+            self.cost,
+            fill_timing=PipelineFillTiming(1, 4, 1, 1),
+            explain_batches=True,
+        )
+        self.assertEqual(result.batches[2]["dispatch_ms"], result.done_ms[0] + 1)
+
+    def test_reject_invalid_windows_or_observed_clock(self):
+        with self.assertRaises(ValueError):
+            PipelineFillTiming.fit([PipelineFillWindow(1, 1, 1, 10, True)])
+        with self.assertRaises(ValueError):
+            PipelineFillTiming.fit([PipelineFillWindow(1, 0, 2, 10)])
+        with self.assertRaises(ValueError):
+            PipelineFillTiming(1, float("nan"), 0)
+        overrides: list[dict] = [
+            {"dispatch_ticks": [0.0]},
+            {"observed_arrivals": [(0.0, 0.0)]},
+        ]
+        for override in overrides:
+            with self.assertRaisesRegex(ValueError, "default event clock"):
+                simulate(
+                    (1,),
+                    [RequestSize(1, 1)],
+                    Limits(1, 1, 1, 1),
+                    HostTiming(),
+                    self.cost,
+                    fill_timing=PipelineFillTiming(1, 1, 0),
+                    **override,
+                )
 
 
 class TestReplay(unittest.TestCase):

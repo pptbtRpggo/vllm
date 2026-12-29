@@ -5,31 +5,19 @@
 import hashlib
 import json
 import os
-from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
 from vllm.distributed.hetero_pp.config import PipelinePlan, worker_for_soc_name
-from vllm.distributed.hetero_pp.worker import ProfileWorkerMixin, apply_npu_core_limit
+from vllm.distributed.hetero_pp.worker import (
+    ProfileWorkerMixin,
+    apply_npu_core_limit,
+    observe_method,
+)
 from vllm.logger import init_logger
 
 NATIVE_WORKER = __name__ + ".Native910BWorker"
 logger = init_logger(__name__)
-
-
-@contextmanager
-def _observe_method(owner, name, observe):
-    original = getattr(owner, name)
-    overrides = vars(owner)
-    inherited = name not in overrides
-    setattr(owner, name, lambda *a, **kw: observe(original, *a, **kw))
-    try:
-        yield
-    finally:
-        if inherited:
-            delattr(owner, name)
-        else:
-            setattr(owner, name, original)
 
 
 class _NativeLink:
@@ -307,17 +295,17 @@ class NativeWorkerMixin(ProfileWorkerMixin):
             link = _NativeLink(group, lambda: torch.npu.synchronize(self.device))
             timed = _AckTraceLink(step, link, profiler.timeout_s)
             with (
-                _observe_method(
+                observe_method(
                     group,
                     "irecv_tensor_dict",
                     lambda *a, **kw: handoff("receive", link.receive, *a, **kw),
                 ),
-                _observe_method(
+                observe_method(
                     group,
                     "isend_tensor_dict",
                     lambda *a, **kw: handoff("send", link.transmit, *a, **kw),
                 ),
-                _observe_method(self.model_runner, "execute_model", compute),
+                observe_method(self.model_runner, "execute_model", compute),
             ):
                 return execute(scheduler_output)
         except BaseException as error:

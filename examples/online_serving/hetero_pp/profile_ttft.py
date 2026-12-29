@@ -34,6 +34,39 @@ from vllm.distributed.pp_partition_search import rank_partitions
 from vllm.distributed.pp_shape_cost import batch_shape_key
 
 
+def fit_terminal_cost(rows):
+    """Fit last-stage logits plus sampling against verified, unpadded batch width."""
+    widths, elapsed, remaining = [], [], []
+    for row in rows:
+        logits = row.get("logits_compute_ms")
+        sampler = row.get("sampler_compute_ms")
+        if logits is None or sampler is None:
+            return dict(mode="fixed_residual", reason="missing_terminal_timing")
+        width = row["num_reqs"]
+        if row.get("logits_rows") != width or row.get("sampler_rows") != width:
+            return dict(mode="fixed_residual", reason="row_counts_differ_from_width")
+        residual = row["non_layer_compute_ms"]
+        if (
+            not all(math.isfinite(t) and t >= 0 for t in (logits, sampler, residual))
+            or logits + sampler > residual + 0.01
+        ):
+            raise ValueError("invalid terminal timing within the stage residual")
+        widths.append(width)
+        elapsed.append(logits + sampler)
+        remaining.append(max(0.0, residual - logits - sampler))
+    if len(set(widths)) < 2:
+        return dict(mode="fixed_residual", reason="single_observed_width")
+    intercept, slope = _nonnegative_line(widths, elapsed)
+    return dict(
+        mode="linear_logits_and_sampler",
+        samples=len(widths),
+        measured_rows=[min(widths), max(widths)],
+        intercept_ms=intercept,
+        ms_per_row=slope,
+        other_fixed_ms=median(remaining),
+    )
+
+
 def fit_cost(records, *, paired=None):
     layers, indexed = paired if paired is not None else paired_profile_batches(records)
     measured_layer_rank_costs([records], workload="all", warmup_steps=0)
@@ -91,6 +124,8 @@ def fit_cost(records, *, paired=None):
                     if min(xs) < max(xs)
                     else (fmean(hops), 0.0)
                 )
+            else:
+                stages[-1]["terminal_cost"] = fit_terminal_cost(rows)
         fits[phase] = dict(
             samples=len(xs),
             query_token_counts=dict(sorted(Counter(xs).items())),
@@ -433,9 +468,17 @@ def plan(
         flush=True,
     )
     for phase, fit in fits.items():
+        tail = fit["stages"][-1]["terminal_cost"]
+        if tail["mode"] == "linear_logits_and_sampler":
+            terminal_info = (
+                f"末级 logits 与采样每行 {tail['ms_per_row']:.3f} ms，"
+                f"实测行数范围 {tail['measured_rows']}"
+            )
+        else:
+            terminal_info = f"末级沿用固定开销（{tail['reason']}）"
         print(
             f"{phase} 实测 {fit['samples']} 批，批宽及次数 {fit['widths']}，"
-            f"总 query token 范围 {fit['token_range']}",
+            f"总 query token 范围 {fit['token_range']}，{terminal_info}",
             flush=True,
         )
     scores = {}
@@ -516,7 +559,14 @@ def plan(
 
     winner = detail(best)
     report = dict(
-        strategy="batch_shape_ridge_closed_loop_v2",
+        strategy=(
+            "batch_shape_ridge_terminal_closed_loop_v3"
+            if any(
+                f["stages"][-1]["terminal_cost"]["mode"] == "linear_logits_and_sampler"
+                for f in fits.values()
+            )
+            else "batch_shape_ridge_closed_loop_v2"
+        ),
         replay_backend=backend,
         layer_model=dict(
             features=FEATURES,

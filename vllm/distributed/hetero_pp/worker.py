@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Local Ascend subclasses, created lazily in each Ray actor after SoC checks."""
 
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -9,6 +10,21 @@ if TYPE_CHECKING:
 
     from vllm.config import CacheConfig, ParallelConfig, VllmConfig
     from vllm.distributed.hetero_pp.profiling import StageProfiler
+
+
+@contextmanager
+def observe_method(owner, name, observe):
+    """Wrap a runner method for one RPC and restore its original binding."""
+    original = getattr(owner, name)
+    inherited = name not in vars(owner)
+    setattr(owner, name, lambda *a, **kw: observe(original, *a, **kw))
+    try:
+        yield
+    finally:
+        if inherited:
+            delattr(owner, name)
+        else:
+            setattr(owner, name, original)
 
 
 def apply_npu_core_limit(soc: str, fraction: str) -> dict:
@@ -112,13 +128,18 @@ class ProfileWorkerMixin:
             )
         return self._hetero_profiler
 
-    def set_pp_profile_warmup(self, enabled):
+    def set_pp_profile_warmup(self, enabled, measure_terminal=False):
         if type(enabled) is not bool:
             raise ValueError("profile warmup flag must be a bool")
         self._hetero_profile_warmup = enabled
         profiler = self._get_hetero_profiler()
         if profiler is not None:
             profiler.is_warmup = enabled
+            profiler.tail_runner = (
+                self.model_runner
+                if measure_terminal and self.rank == profiler.pp_size - 1
+                else None
+            )
 
     def flush_pp_profile(self):
         profiler = self._get_hetero_profiler()
