@@ -1692,3 +1692,51 @@ def test_triple_slo_allows_serving_in_both_launchers():
         files[shell] = ("100755", variant)
         with pytest.raises(ValueError, match="Docker launcher"):
             v.qwen_triple_serve(v.canonical_source(files))
+
+
+def test_recover_slo_verifies_both_sides_before_stopping(tmp_path):
+    parent = "job-plan-qwen-slo-failed"
+    run = "vlm-123456abcdef"
+    exp = v.Experiment(tmp_path, "53", "55")
+    folder = tmp_path / parent
+    folder.mkdir()
+    logs = tmp_path / run
+    logs.mkdir()
+    cards = {"53": 5, "55": 4}
+    spec = dict(vnpu_nodes=cards, token_budget=2048)
+    record = dict(
+        job_id=parent, phase="failed", failed_step="pair-serve-14-14-starting",
+        run=run, vnpu_nodes=cards, npus={"pair": {"53": "5", "55": "4"}},
+    )
+    status = dict(
+        id=parent, status="failed", commit=exp.source,
+        experiment=record, parameters=spec,
+    )
+    (folder / "status.json").write_text(json.dumps(status))
+    (folder / "experiment.json").write_text(json.dumps(record))
+    prior = {"parent": parent, "53": "a" * 12, "55": "b" * 12}
+    retry = dict(spec, recover_slo=prior)
+    calls = []
+
+    def fake(host, mode, action, args, **kwargs):
+        calls.append((host, action))
+        assert mode == "pair" and args == f"{run} {cards[host]} {prior[host]}"
+        return b"OK"
+
+    exp.node = fake
+    with pytest.raises(ValueError, match="Unverified"):
+        exp.recover_slo(dict(retry, token_budget=4096))
+    for host, template in (("53", "vir10_3c_16g"), ("55", "vir05_1c_16g")):
+        log = logs / f"pair-serve-14-14-{host}.log"
+        vid = 100 + cards[host] * 16
+        log.write_bytes(f"已创建并核对本轮 vNPU {vid} ({template})".encode())
+    log.write_bytes(log.read_bytes() + "\n已回收本轮".encode())
+    with pytest.raises(ValueError, match="creation"):
+        exp.recover_slo(retry)
+    assert not calls
+    log.write_bytes(log.read_bytes().splitlines()[0])
+    exp.recover_slo(retry)
+    assert calls == [
+        ("53", "check-slo"), ("55", "check-slo"),
+        ("53", "recover-slo"), ("55", "recover-slo"),
+    ]

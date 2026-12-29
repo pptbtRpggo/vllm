@@ -1096,6 +1096,19 @@ def validate_slo_qwen(params):
         expected.update(local_host="55", vnpu55=cards["55"])
     else:
         expected.update(vnpu_nodes={h: c[0] for h, c in cards.items()})
+    if "recover_slo" in params:
+        prior = params["recover_slo"]
+        if (
+            mode != "pair"
+            or runs[0]["layers"] != [14, 14]
+            or not isinstance(prior, dict)
+            or set(prior) != {"parent", "53", "55"}
+            or not valid_parent(prior["parent"])
+            or not prior["parent"].startswith("job-plan-qwen-slo-")
+            or not all(lower_hex(prior[h], 12) for h in ("53", "55"))
+        ):
+            raise ValueError("Invalid failed pair or container identities")
+        expected["recover_slo"] = prior
     if json.dumps(params, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise ValueError("Unexpected Qwen SLO controls")
 
@@ -2174,6 +2187,8 @@ class Experiment:
             "pp3-link",
             "pp3-retire-idle",
             "recover-peer",
+            "check-slo",
+            "recover-slo",
         ):
             cmd += " 2>&1"
             try:
@@ -2506,6 +2521,47 @@ class Experiment:
             raise ValueError("Unverified virtual device owner")
         self.status("verifying-previous-peer", previous_run=run)
         self.node("55", "pair", "recover-peer", f"{run} {cards['55']}", timeout=125)
+
+    def recover_slo(self, params):
+        """Retry only a matching failed PP2 startup, checking both hosts first."""
+        original = params.copy()
+        prior = original.pop("recover_slo")
+        parent = prior["parent"]
+        directory = self.out.parent / parent
+        receipt = json.loads((directory / "status.json").read_bytes())
+        record = json.loads((directory / "experiment.json").read_bytes())
+        run = record["run"]
+        cards = original["vnpu_nodes"]
+        if (
+            receipt["id"] != parent
+            or receipt["status"] != "failed"
+            or receipt["commit"] != self.source
+            or receipt["parameters"] != original
+            or receipt["experiment"] != record
+            or record["job_id"] != parent
+            or record["phase"] != "failed"
+            or record["failed_step"] != "pair-serve-14-14-starting"
+            or record["vnpu_nodes"] != cards
+            or record["npus"] != {"pair": {h: str(i) for h, i in cards.items()}}
+            or not re.fullmatch(r"vlm-[0-9a-f]{12}", run)
+            or run == self.run
+            or any(self.out.glob(run + "-pair-split-*-recorded.json"))
+        ):
+            raise ValueError("Unverified failed PP2 startup")
+        for host, template in (("53", "vir10_3c_16g"), ("55", "vir05_1c_16g")):
+            log = self.out.parent / run / f"pair-serve-14-14-{host}.log"
+            vid = 100 + 16 * cards[host]
+            raw = log.read_bytes()
+            expected = f"已创建并核对本轮 vNPU {vid} ({template})".encode()
+            if expected not in raw.splitlines() or "已回收本轮".encode() in raw:
+                raise ValueError("Missing exclusive PP2 creation evidence")
+        for action in ("check-slo", "recover-slo"):
+            self.status(action, previous_run=run)
+            for host in ("53", "55"):
+                self.check_cancel()
+                args = f"{run} {cards[host]} {prior[host]}"
+                result = self.node(host, "pair", action, args, timeout=185)
+                self.publish(f"{action}-{host}.log", result)
 
     def profile(self, mode):
         hosts = [self.head] if mode == "local" else ["53", "55"]
@@ -3467,6 +3523,8 @@ class Experiment:
                 self.upload(host, blob)
             if source_job and "recover_peer" in params:
                 self.recover_peer(params["recover_peer"], params["vnpu_nodes"])
+            if source_job and "recover_slo" in params:
+                self.recover_slo(params)
             if topology == "triple":
                 self.pp3_preflight()
             elif self.workload.get("pp3") == "single":

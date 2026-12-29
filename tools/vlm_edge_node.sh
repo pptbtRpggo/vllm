@@ -1162,18 +1162,28 @@ FIXED
       --url "http://127.0.0.1:$api" --parallel "$5" --number "$count" --warmup-num 0 \
       --dataset-path "/results/$dataset" --max-tokens 1024 --output-dir "$dest"
     ;;
-  recover-peer)
-    [[ $virtual_profile == true && $mode == pair && $host == 55 &&
+  recover-peer|check-slo|recover-slo)
+    [[ $virtual_profile == true && $mode == pair &&
        $4 =~ ^vlm-[a-f0-9]{12}$ && $5 =~ ^[0-7]$ ]] || exit 2
     previous=$4 card=$5 vid=$((100 + 16*$5))
     prev_dir="${PWD%/*}/$previous"
     [[ $previous != "$run" && ! -L "$prev_dir" && -O "$prev_dir" &&
        $(cat "$prev_dir/vnpu_profile") == pair ]] || exit 2
+    template=vir05_1c_16g
+    if [[ $action == recover-peer ]]; then
+      [[ $host == 55 ]] || exit 2
+    else
+      [[ $slo == true && ${6:-} =~ ^[0-9a-f]{12}$ &&
+         $(cat "$prev_dir/slo_qwen") == pair ]] || exit 2
+      if [[ $host == 53 ]]; then template=vir10_3c_16g; fi
+    fi
     node=/dev/vdavinci$vid
-    [[ -e $node ]] || exit 0
-    prev_name="$previous-pair-55"
+    if [[ ! -e $node && $action == recover-peer ]]; then exit 0; fi
+    [[ -c $node ]] || exit 3
+    prev_name="$previous-pair-$host"
     cid=$(docker inspect -f '{{.Id}}' "$prev_name")
     [[ $cid =~ ^[a-f0-9]{64}$ ]] || exit 3
+    [[ $action == recover-peer || ${cid:0:12} == "${6:-}" ]] || exit 3
     [[ $(docker inspect -f '{{.Name}} {{.State.Running}}' "$cid") == "/$prev_name true" ]]
     [[ $(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/work/vllm"}}{{.Source}}{{end}}{{end}}' "$cid") == "$prev_dir" ]]
     docker inspect -f '{{range .HostConfig.Devices}}{{println .PathOnHost}}{{end}}' "$cid" |
@@ -1182,10 +1192,23 @@ FIXED
     source "$entry/vnpu.sh"
     finger=$(stat -Lc '%d:%i:%t:%T:%z' "$node")
     vnpu_smi info -t info-vnpu -i "$card" -c 0 |
-      awk -F'|' -v id="$vid" -v c="${cid:0:12}" '
+      awk -F'|' -v id="$vid" -v c="${cid:0:12}" -v t="$template" '
         {gsub(/[[:space:]]/, "")}
-        $2==id && $4==c && $6=="vir05_1c_16g" {ok=1}
+        $2==id && $4==c && $5=="1" && $6==t {ok=1}
         END {exit !ok}'
+    if [[ $host == 53 ]]; then
+      # Only the client with this exact run's results bind mount.
+      client_id=$(docker inspect -f '{{.Id}}' "$previous-eval")
+      [[ $client_id =~ ^[a-f0-9]{64}$ ]]
+      [[ $(docker inspect -f '{{.Name}}' "$client_id") == "/$previous-eval" ]]
+      [[ $(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/results"}}{{.Source}}{{end}}{{end}}' "$client_id") == "$prev_dir/client" ]]
+    fi
+    echo "Verified $prev_name ${cid:0:12} on card $card vNPU $vid"
+    if [[ $action == check-slo ]]; then exit 0; fi
+    if [[ $host == 53 ]]; then
+      timeout 55s docker stop --time 40 "$client_id"
+      docker rm "$client_id"
+    fi
     timeout 60s docker stop --time 40 "$cid"
     for ((n=0;n<20;n++)); do
       [[ -e "$node" ]] || exit 0
@@ -1194,7 +1217,7 @@ FIXED
     # The original SSH launcher may have ended before its EXIT trap.
     # Reuse its cleanup checks only for the exact node captured while bound.
     vnpu_owned=1 owned_cards=("$card") owned_ids=("$vid")
-    owned_nodes=("$finger") owned_templates=(vir05_1c_16g)
+    owned_nodes=("$finger") owned_templates=("$template")
     vnpu_cleanup
     ;;
   stop|stopclient)
